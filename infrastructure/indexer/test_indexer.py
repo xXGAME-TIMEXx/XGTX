@@ -1,9 +1,12 @@
+import http.client
 import tempfile
+import threading
+from http.server import BaseHTTPRequestHandler
 import unittest
 import sqlite3
 from pathlib import Path
 
-from xgtx_indexer import EXPECTED_CHAIN, Indexer, NATIVE_ID, validate_state
+from xgtx_indexer import EXPECTED_CHAIN, Indexer, IndexerHTTPServer, NATIVE_ID, validate_state
 
 TOKEN = "1" * 64
 POOL = "2" * 64
@@ -85,6 +88,43 @@ class IndexerTests(unittest.TestCase):
         with self.assertRaises(ValueError): validate_state(wrong)
         wrong = state(); wrong["pools"][0]["asset_b"] = "a" * 64
         with self.assertRaises(ValueError): validate_state(wrong)
+
+
+class ConnectionLimitTests(unittest.TestCase):
+    def test_rejects_excess_connections_and_recovers(self):
+        entered = threading.Event()
+        release = threading.Event()
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                entered.set()
+                release.wait(timeout=5)
+                self.send_response(200)
+                self.end_headers()
+
+        with IndexerHTTPServer(("127.0.0.1", 0), Handler, max_connections=1) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            connections = [http.client.HTTPConnection(*server.server_address, timeout=3)
+                           for _ in range(3)]
+            first, excess, next_request = connections
+            try:
+                first.request("GET", "/")
+                self.assertTrue(entered.wait(timeout=3))
+                excess.request("GET", "/")
+                self.assertEqual(excess.getresponse().status, 503)
+                release.set()
+                self.assertEqual(first.getresponse().status, 200)
+                self.assertTrue(server.connections.acquire(timeout=3))
+                server.connections.release()
+                next_request.request("GET", "/")
+                self.assertEqual(next_request.getresponse().status, 200)
+            finally:
+                release.set()
+                for connection in connections:
+                    connection.close()
+                server.shutdown()
+                worker.join(timeout=5)
 
 
 if __name__ == "__main__":

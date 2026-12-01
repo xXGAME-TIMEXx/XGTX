@@ -18,7 +18,7 @@ jobs:
       SOURCE_SHA256: fa9d5f5f140afbdf09d0418f4aac8cec550243c81456f74f781c7bdf2c70d89b
       SOURCE_URL: https://github.com/xXGAME-TIMEXx/XGTX/releases/download/v0.18.1.0-xgtx-p16/source.tar.gz
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Install build dependencies
         timeout-minutes: 15
@@ -79,7 +79,7 @@ jobs:
           cp build/bin/xgtxd xgtxd-public-metrics
           sha256sum xgtxd-public-metrics | tee xgtxd-public-metrics.SHA256SUMS
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: xgtxd-public-metrics-ubuntu24-x86_64
           path: |
