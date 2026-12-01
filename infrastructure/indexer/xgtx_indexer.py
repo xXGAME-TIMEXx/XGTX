@@ -215,6 +215,37 @@ def fetch_json(url: str, timeout: int = 10) -> dict:
         return json.load(response)
 
 
+class IndexerHTTPServer(ThreadingHTTPServer):
+    def __init__(self, address, handler, max_connections=16):
+        self.connections = threading.BoundedSemaphore(max_connections)
+        super().__init__(address, handler)
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            try:
+                request.settimeout(0.1)
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\n"
+                                b"Connection: close\r\nRetry-After: 1\r\n"
+                                b"Content-Length: 0\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(15)
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
+
+
 class API(BaseHTTPRequestHandler):
     indexer: Indexer
 
@@ -288,7 +319,7 @@ def main() -> None:
     thread = threading.Thread(target=poll, args=(indexer, args.source_url, args.interval, stop), daemon=True)
     thread.start()
     API.indexer = indexer
-    server = ThreadingHTTPServer((args.listen, args.port), API)
+    server = IndexerHTTPServer((args.listen, args.port), API)
     try:
         server.serve_forever(poll_interval=.5)
     except KeyboardInterrupt:

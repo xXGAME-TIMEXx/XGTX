@@ -2,7 +2,6 @@
 set -Eeuo pipefail
 
 EXPECTED_SHA256=3264dbf5e71141dbdaa8fa7c42ee1c5df45117458b96529d7c8869fd0988812b
-CANDIDATE=/tmp/xgtxd-public-metrics.new
 UNIT=xgtxd.service
 MARKETS_UNIT=xgtx-native-markets.service
 MARKETS=/opt/xgtx-native-dex-web/markets.py
@@ -15,6 +14,22 @@ if [[ ${EUID} -ne 0 ]]; then
   echo "ERROR: run as root" >&2
   exit 1
 fi
+
+STAGE=${1:-}
+if [[ ! "$STAGE" =~ ^/run/xgtx-public-metrics\.[A-Za-z0-9]{10}$ ||
+      ! -d "$STAGE" || -L "$STAGE" || "$(stat -c '%u:%a' -- "$STAGE")" != 0:700 ]]; then
+  echo "ERROR: expected private root-owned deployment staging directory" >&2
+  exit 1
+fi
+CANDIDATE="$STAGE/xgtxd-public-metrics"
+INDEXER_NEW="$STAGE/xgtx_indexer.py"
+cleanup_stage() {
+  rm -rf -- "$STAGE"
+}
+trap cleanup_stage EXIT
+for staged_file in "$CANDIDATE" "$INDEXER_NEW"; do
+  [[ -f "$staged_file" && ! -L "$staged_file" && "$(stat -c '%u' -- "$staged_file")" = 0 ]]
+done
 
 revoke_temp_key() {
   if [[ -f /root/.ssh/authorized_keys ]]; then
@@ -78,7 +93,7 @@ rollback() {
   systemctl restart "${INDEXER_UNIT}"
   systemctl is-active --quiet "${INDEXER_UNIT}"
   revoke_temp_key
-  rm -f "${INDEXER_NEW:-}" /run/xgtx-public-metrics-rollback
+  rm -f /run/xgtx-public-metrics-rollback
   exit "${rc}"
 }
 trap 'rollback $?' ERR
@@ -101,13 +116,7 @@ path.write_text(text.replace(old,new))
 PY
 python3 -m py_compile "${MARKETS}"
 
-# Install the immutable, tested indexer revision. Production previously ran an
-# older serializer that could not expose treasury-balance coverage.
-INDEXER_REF=d0aa3865809b37503b98c1e1e5900419c50f4429
-INDEXER_NEW=/tmp/xgtx_indexer.public-metrics.py
-curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
-  "https://raw.githubusercontent.com/xXGAME-TIMEXx/XGTX/${INDEXER_REF}/infrastructure/indexer/xgtx_indexer.py" \
-  -o "${INDEXER_NEW}"
+# Install the indexer from the same reviewed checkout as the deployment script.
 grep -q 'has_treasury.*treasury_balance_atomic' "${INDEXER_NEW}"
 grep -q 'duplicate snapshot asset set differs' "${INDEXER_NEW}"
 python3 -m py_compile "${INDEXER_NEW}"
@@ -185,7 +194,7 @@ done
 [[ "${coverage_ok}" -eq 1 ]]
 
 trap - ERR INT TERM
-rm -f "${CANDIDATE}" "${INDEXER_NEW}" /run/xgtx-public-metrics-rollback
+rm -f /run/xgtx-public-metrics-rollback
 revoke_temp_key
 echo "PASS: XGTX daemon public metrics deployed"
 echo "Backup: ${BACKUP}"

@@ -4,6 +4,7 @@ name: Encrypted daemon startup diagnostics
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths:
       - ".github/workflows/encrypted-daemon-diagnostics.yml"
 
@@ -17,17 +18,15 @@ jobs:
     env:
       DEPLOY_HOST: 5.78.219.248
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+
       - name: Configure temporary SSH access
         env:
           XGTX_DEPLOY_KEY: ${{ secrets.XGTX_DEPLOY_KEY }}
-        run: |
-          set -euo pipefail
-          test -n "$XGTX_DEPLOY_KEY"
-          install -d -m 0700 ~/.ssh
-          printf '%s\n' "$XGTX_DEPLOY_KEY" > ~/.ssh/xgtx-github-deploy
-          chmod 0600 ~/.ssh/xgtx-github-deploy
-          ssh-keyscan -T 10 -H "$DEPLOY_HOST" > ~/.ssh/known_hosts
-          test -s ~/.ssh/known_hosts
+          XGTX_PRODUCTION_HOST_KEY: ${{ secrets.XGTX_PRODUCTION_HOST_KEY }}
+        run: bash infrastructure/daemon-public-metrics/configure-production-ssh.sh
 
       - name: Capture and encrypt diagnostics
         run: |
@@ -59,7 +58,7 @@ jobs:
           rO+PGTTa8840OFPNvbdL
           -----END CERTIFICATE-----
           CERT
-          ssh -i ~/.ssh/xgtx-github-deploy root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE' |
+          ssh -F ~/.ssh/xgtx-production-config xgtx-production 'bash -se' <<'REMOTE' |
           set -euo pipefail
           echo SERVICE_STATE
           systemctl is-active xgtxd.service
@@ -70,14 +69,6 @@ jobs:
           test -x "$binary"
           "$binary" --version
           sha256sum "$binary"
-          echo CANDIDATE_FILE
-          if test -x /tmp/xgtxd-public-metrics.new; then
-            /tmp/xgtxd-public-metrics.new --version
-            sha256sum /tmp/xgtxd-public-metrics.new
-            ldd /tmp/xgtxd-public-metrics.new
-          else
-            echo absent
-          fi
           echo SERVICE_DEFINITION
           systemctl cat xgtxd.service
           echo FAILURE_WINDOW
@@ -89,7 +80,7 @@ jobs:
           rm -f diagnostic-cert.pem
 
       - name: Upload encrypted diagnostics
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: xgtx-daemon-diagnostics-encrypted
           path: xgtx-daemon-diagnostics.p7m
@@ -98,4 +89,4 @@ jobs:
 
       - name: Remove runner key copy
         if: always()
-        run: rm -f ~/.ssh/xgtx-github-deploy
+        run: rm -f ~/.ssh/xgtx-github-deploy ~/.ssh/xgtx-known-hosts ~/.ssh/xgtx-production-config

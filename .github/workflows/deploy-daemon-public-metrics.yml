@@ -20,10 +20,12 @@ jobs:
       CANDIDATE_RUN_ID: "45331229498"
       CANDIDATE_SHA256: 3264dbf5e71141dbdaa8fa7c42ee1c5df45117458b96529d7c8869fd0988812b
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
 
       - name: Download verified candidate
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           name: xgtxd-public-metrics-ubuntu24-x86_64
           path: candidate
@@ -39,19 +41,13 @@ jobs:
       - name: Configure temporary SSH access
         env:
           XGTX_DEPLOY_KEY: ${{ secrets.XGTX_DEPLOY_KEY }}
-        run: |
-          set -euo pipefail
-          test -n "$XGTX_DEPLOY_KEY"
-          install -d -m 0700 ~/.ssh
-          printf '%s\n' "$XGTX_DEPLOY_KEY" > ~/.ssh/xgtx-github-deploy
-          chmod 0600 ~/.ssh/xgtx-github-deploy
-          ssh-keyscan -T 10 -H "$DEPLOY_HOST" > ~/.ssh/known_hosts
-          test -s ~/.ssh/known_hosts
+          XGTX_PRODUCTION_HOST_KEY: ${{ secrets.XGTX_PRODUCTION_HOST_KEY }}
+        run: bash infrastructure/daemon-public-metrics/configure-production-ssh.sh
 
       - name: Preflight production host
         run: |
           set -euo pipefail
-          ssh -i ~/.ssh/xgtx-github-deploy root@"$DEPLOY_HOST" 'bash -se' <<'REMOTE'
+          ssh -F ~/.ssh/xgtx-production-config xgtx-production 'bash -se' <<'REMOTE'
           set -euo pipefail
           systemctl is-active --quiet xgtxd.service
           systemctl is-active --quiet xgtx-indexer.service
@@ -67,22 +63,23 @@ jobs:
           "$binary" --version
           REMOTE
 
-      - name: Upload candidate
+      - name: Stage and install with automatic rollback
         run: |
           set -euo pipefail
-          scp -i ~/.ssh/xgtx-github-deploy candidate/xgtxd-public-metrics root@"$DEPLOY_HOST":/tmp/xgtxd-public-metrics.new
-
-      - name: Install with automatic rollback
-        run: |
-          set -euo pipefail
-          ssh -i ~/.ssh/xgtx-github-deploy root@"$DEPLOY_HOST" \
-            'bash -se' < infrastructure/daemon-public-metrics/finish-production-deploy.sh
+          ssh_config="$HOME/.ssh/xgtx-production-config"
+          stage="$(ssh -F "$ssh_config" xgtx-production 'umask 077; mktemp -d /run/xgtx-public-metrics.XXXXXXXXXX')"
+          [[ "$stage" =~ ^/run/xgtx-public-metrics\.[A-Za-z0-9]{10}$ ]]
+          trap 'ssh -F "$ssh_config" xgtx-production "rm -rf -- $stage" || true' EXIT
+          scp -F "$ssh_config" candidate/xgtxd-public-metrics \
+            infrastructure/indexer/xgtx_indexer.py "xgtx-production:$stage/"
+          ssh -F "$ssh_config" xgtx-production "bash -se -- $stage" \
+            < infrastructure/daemon-public-metrics/finish-production-deploy.sh
 
       - name: Revoke temporary deployment key
         if: always()
         run: |
           if test -s ~/.ssh/xgtx-github-deploy; then
-            ssh -i ~/.ssh/xgtx-github-deploy root@"$DEPLOY_HOST" \
+            ssh -F ~/.ssh/xgtx-production-config xgtx-production \
               "sed -i '/xgtx-github-actions/d' /root/.ssh/authorized_keys" || true
           fi
-          rm -f ~/.ssh/xgtx-github-deploy
+          rm -f ~/.ssh/xgtx-github-deploy ~/.ssh/xgtx-known-hosts ~/.ssh/xgtx-production-config

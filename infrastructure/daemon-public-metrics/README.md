@@ -17,3 +17,12 @@ g++ -std=c++17 -Wall -Wextra -Werror -Isrc tests/xgtx_exchange/test_public_metri
 ```
 
 Expected output: `4 checks passed: public holder and treasury metrics`.
+
+## Production SSH host key
+
+Set the repository secret `XGTX_PRODUCTION_HOST_KEY` before using the deployment or
+diagnostics workflow. Its value is the key type and base64 key from the server's
+OpenSSH public host key, without the hostname or trailing comment. Verify the
+key fingerprint through the production console or another independently trusted
+channel before setting the secret. Repeat that verification when rotating the key.
+Both workflows require the pinned key and the existing `XGTX_DEPLOY_KEY` secret.

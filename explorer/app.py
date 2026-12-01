@@ -1,4 +1,5 @@
 """XGTX public explorer. Run with gunicorn on loopback behind nginx."""
+import json
 import re
 import time
 from datetime import datetime, timezone
@@ -15,19 +16,21 @@ RPC = 'http://127.0.0.1:48081'
 GENESIS = '6cc86a50eca6febe795dc25490d02f29fe8a5590e93daf03d1e0c368191d7435'
 HASH = re.compile(r'[0-9a-fA-F]{64}\Z')
 _identity_until = 0
+MAX_RPC_RESPONSE_BYTES = 8_000_000
 
 
 def call(path, payload=None):
     with requests.Session() as session:
         session.trust_env = False
-        if payload is None:
-            response = session.get(RPC + path, timeout=(2, 8))
-        else:
-            response = session.post(RPC + path, json=payload, timeout=(2, 8))
-        response.raise_for_status()
-        if len(response.content) > 8_000_000:
-            abort(502, 'Node response too large.')
-        data = response.json()
+        method = "GET" if payload is None else "POST"
+        with session.request(method, RPC + path, json=payload, timeout=(2, 8), stream=True) as response:
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_content(chunk_size=64 * 1024):
+                if len(body) + len(chunk) > MAX_RPC_RESPONSE_BYTES:
+                    abort(502, 'Node response too large.')
+                body.extend(chunk)
+            data = json.loads(body)
     if data.get('error'):
         abort(404, 'Block not found on this node.')
     result = data.get('result', data)
