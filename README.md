@@ -18,7 +18,7 @@ XGTX is open for public participation as of October 16, 2026. Download the nativ
 
 **Windows users:** follow the [Windows / WSL 2 setup guide](WINDOWS-WSL.md) for Ubuntu 24.04, verified public downloads, a new local wallet, and desktop shortcuts. This is a Linux application running through WSL, not a native Windows installer.
 
-**Public block explorer:** http://5.78.219.248/ — browse recent blocks and look up native block heights, block hashes and transaction hashes. This read-only beta reflects one node’s chain view. It currently uses HTTP; do not enter wallet credentials or recovery words. Hidden transfer amounts and wallet balances are not exposed by the explorer.
+**Public indexer health:** https://xgtxchain.com/indexer/health — confirms whether the read-only indexer is responding. The previously advertised IP-based block explorer is offline and must not be treated as an available service. A replacement explorer should use a stable HTTPS address. Never enter wallet credentials or recovery words into an explorer.
 
 1. **Mine XGTX:** [download the Ubuntu 24.04 x86_64 native release](https://github.com/xXGAME-TIMEXx/XGTX/releases/tag/v0.18.1.0-xgtx-p16), then follow the mining setup below.
 2. **Use the experimental local wallet interface:** [download the guided setup edition](https://github.com/xXGAME-TIMEXx/XGTX/releases/tag/wallet-ui-20261016-setup) and follow its included README.
@@ -140,6 +140,6 @@ CmS3B2SaPyCfwGAB7bsaqm6jT4qd5MHkPByjW5Db5jECQ7YkKw9A69rjAe8LZaXfHjQuyrybaKTa5S9c
 
 The local wallet-control interface is separate from this public page. Keep daemon/wallet RPC and wallet controls bound to localhost. Never publish the interface session token or expose the founder wallet to visitors.
 
-## Source and licensing
+## Security and project readiness\n\n- Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.\n- Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.\n- Track evidence required before real-funds use in the [project readiness checklist](docs/project-readiness-checklist.md).\n\nThe public indexer can be responsive while its node has zero connected peers. An advancing height or synchronized index alone does not prove network decentralization, connectivity, or transaction finality.\n\n## Source and licensing
 
 The corresponding complete release source is supplied as `source.tar.gz`, including the existing source LICENSE and third-party components and notices. Preserve those licenses and notices when redistributing. No replacement license is asserted by this README.

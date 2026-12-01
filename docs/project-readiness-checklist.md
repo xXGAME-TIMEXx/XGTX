@@ -1,0 +1,64 @@
+# Project readiness checklist
+
+This checklist defines minimum evidence before XGTX is described as ready for real customer funds. Completing an item requires recorded evidence; checking a box without evidence is not sufficient.
+
+## Network resilience
+
+- [ ] At least two independently operated public or seed nodes are online across different providers or regions.
+- [ ] Public nodes show healthy peer connectivity over an observation window.
+- [ ] Peer-loss, block-stall, disk, memory, certificate, and service-health alerts are active.
+- [ ] A documented bootstrap and peer-discovery process works from a clean host.
+- [ ] Reorganization, partition, replay, and restart behavior has been tested and recorded.
+
+## Wallet and custody
+
+- [ ] Native wallet creation, restore, balance, history, send, fee display, confirmation, and broadcast work in a supported release.
+- [ ] Mobile signing uses an audited on-device or explicit deep-link protocol; seed phrases and private keys never reach the public app backend.
+- [ ] Treasury and founder keys use documented offline or multisignature custody with tested recovery.
+- [ ] Backup and recovery drills have been completed without exposing secrets.
+- [ ] Destructive and irreversible actions require clear user confirmation.
+
+## Exchange and market data
+
+- [ ] Quotes are authoritative, time-bounded, and include slippage and all fees.
+- [ ] Transaction construction and broadcast APIs are authenticated, rate-limited, monitored, and independently reviewed.
+- [ ] Pool, asset, supply, holder, volume, price, and chain-wide metrics are labeled by their actual scope.
+- [ ] External cryptocurrencies are clearly separated from native XGTX assets and handled only by approved providers.
+- [ ] Trading remains disabled when signing, quotes, liquidity, peer connectivity, or required confirmations are unavailable.
+
+## Releases and source
+
+- [ ] One canonical source commit maps to each release.
+- [ ] CI passes on the exact release commit.
+- [ ] Release artifacts include signed checksums, provenance, an SBOM, and matching documentation.
+- [ ] Clean reproducible-build instructions have been independently exercised.
+- [ ] Dependency, secret, and artifact scanning is enabled.
+- [ ] The supported platforms and limitations are explicit.
+- [ ] A top-level license is selected and reviewed by the owner or counsel.
+
+## Public infrastructure
+
+- [ ] Explorer and indexer are available through stable HTTPS URLs.
+- [ ] Indexer, explorer, and public API have redundancy, backups, rate limits, and restore tests.
+- [ ] A public status page and incident-response process exist.
+- [ ] Logs and metrics avoid secrets and personal data.
+- [ ] Database backup retention and restoration are tested.
+
+## App and operations
+
+- [ ] Admin accounts require multifactor authentication.
+- [ ] Support requests generate monitored notifications without exposing secrets.
+- [ ] Abuse controls, accessibility checks, and end-to-end account tests pass.
+- [ ] Privacy, terms, disclosures, support, and account-deletion URLs are public and accurate.
+- [ ] Store developer identity, support contact, data-safety declarations, and review credentials are complete.
+- [ ] Error monitoring and provider fallback behavior are tested.
+
+## Independent review and launch
+
+- [ ] Consensus, wallet, exchange, RPC, public services, and release engineering have received independent security review.
+- [ ] Critical and high-severity findings are remediated or explicitly accepted and disclosed.
+- [ ] Independent miners, nodes, and wallet testers have completed documented beta tests.
+- [ ] Legal, tax, sanctions, money-transmission, consumer-protection, and geographic requirements have been reviewed for the intended launch regions.
+- [ ] No public claim exceeds the evidence recorded for the current release.
+
+Until the applicable sections are complete, describe XGTX as public beta and do not enable the app to custody funds or execute native trades.
