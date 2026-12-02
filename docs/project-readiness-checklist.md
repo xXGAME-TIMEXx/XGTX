@@ -61,4 +61,8 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 - [ ] Legal, tax, sanctions, money-transmission, consumer-protection, and geographic requirements have been reviewed for the intended launch regions.
 - [ ] No public claim exceeds the evidence recorded for the current release.
 
+## Recorded evidence
+
+- [December 1, 2026 targeted security remediation](security-remediation-2026-12-01.md) — partial repository review, five findings remediated, and post-merge workflow verification. This does not satisfy the full independent-review requirement.
+
 Until the applicable sections are complete, describe XGTX as public beta and do not enable the app to custody funds or execute native trades.

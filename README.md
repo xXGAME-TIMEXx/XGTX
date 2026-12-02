@@ -140,6 +140,15 @@ CmS3B2SaPyCfwGAB7bsaqm6jT4qd5MHkPByjW5Db5jECQ7YkKw9A69rjAe8LZaXfHjQuyrybaKTa5S9c
 
 The local wallet-control interface is separate from this public page. Keep daemon/wallet RPC and wallet controls bound to localhost. Never publish the interface session token or expose the founder wallet to visitors.
 
-## Security and project readiness\n\n- Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.\n- Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.\n- Track evidence required before real-funds use in the [project readiness checklist](docs/project-readiness-checklist.md).\n\nThe public indexer can be responsive while its node has zero connected peers. An advancing height or synchronized index alone does not prove network decentralization, connectivity, or transaction finality.\n\n## Source and licensing
+## Security and project readiness
+
+- Read [SECURITY.md](SECURITY.md) before reporting a vulnerability.
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.
+- Track evidence required before real-funds use in the [project readiness checklist](docs/project-readiness-checklist.md).
+- Review the [December 2026 security remediation record](docs/security-remediation-2026-12-01.md).
+
+The public indexer can be responsive while its node has zero connected peers. An advancing height or synchronized index alone does not prove network decentralization, connectivity, or transaction finality.
+
+## Source and licensing
 
 The corresponding complete release source is supplied as `source.tar.gz`, including the existing source LICENSE and third-party components and notices. Preserve those licenses and notices when redistributing. No replacement license is asserted by this README.
