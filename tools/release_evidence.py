@@ -111,7 +111,7 @@ def generate(requirements: Path, artifacts: list[Path], output_dir: Path, commit
     evidence_path = output_dir / "release-evidence.json"
     evidence_path.write_text(json.dumps(evidence, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    checksummed = [*artifacts, sbom_path, evidence_path]
+    checksummed = [*evidence_files, evidence_path]
     checksum_path = output_dir / "SHA256SUMS"
     checksum_path.write_text(
         "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(checksummed, key=lambda item: item.name)),

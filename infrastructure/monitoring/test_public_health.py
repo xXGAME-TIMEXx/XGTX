@@ -3,7 +3,7 @@ import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from check_public_health import check_indexer, check_site
+from check_public_health import HTTPSRedirectHandler, check_indexer, check_site
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -61,6 +61,12 @@ class PublicHealthTests(unittest.TestCase):
             check_site(f"{self.base}/empty", 2, allow_http=True)
         with self.assertRaises(RuntimeError):
             check_site(f"{self.base}/large", 2, allow_http=True)
+
+    def test_rejects_https_redirect_to_http(self):
+        with self.assertRaisesRegex(RuntimeError, "redirects must use HTTPS"):
+            HTTPSRedirectHandler().redirect_request(
+                None, None, 302, "Found", {}, self.base
+            )
 
     def test_public_checks_require_https(self):
         with self.assertRaises(ValueError):

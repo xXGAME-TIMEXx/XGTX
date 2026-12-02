@@ -19,6 +19,7 @@ from pathlib import Path
 
 getcontext().prec = 80
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+MAX_SOURCE_RESPONSE_BYTES = 8_000_000
 NATIVE_ID = "0" * 64
 EXPECTED_CHAIN = "6cc86a50eca6febe795dc25490d02f29fe8a5590e93daf03d1e0c368191d7435"
 
@@ -100,6 +101,7 @@ CREATE INDEX IF NOT EXISTS pools_identity ON pools(pool_id, snapshot_id);
 @dataclass
 class Indexer:
     database: Path
+    last_successful_poll: float | None = None
 
     def connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(self.database, timeout=15)
@@ -144,6 +146,13 @@ class Indexer:
                 [(snapshot_id, p["id"], p["asset_a"], p["asset_b"], p["reserve_a"], p["reserve_b"], p["shares"]) for p in state["pools"]],
             )
         return True
+
+    def health(self, max_poll_age: int) -> dict:
+        with self.connect() as db:
+            row = db.execute("SELECT height FROM snapshots ORDER BY observed_at DESC,id DESC LIMIT 1").fetchone()
+        last_poll = self.last_successful_poll
+        fresh = last_poll is not None and time.monotonic() - last_poll <= max_poll_age
+        return {"ok": row is not None and fresh, "latest_height": row["height"] if row else None}
 
     def latest(self) -> dict | None:
         with self.connect() as db:
@@ -212,7 +221,10 @@ def fetch_json(url: str, timeout: int = 10) -> dict:
     with urllib.request.urlopen(request, timeout=timeout) as response:
         if response.status != 200 or response.headers.get_content_type() != "application/json":
             raise RuntimeError("market source returned an unexpected response")
-        return json.load(response)
+        body = response.read(MAX_SOURCE_RESPONSE_BYTES + 1)
+        if len(body) > MAX_SOURCE_RESPONSE_BYTES:
+            raise RuntimeError("market source response exceeded 8 MB")
+        return json.loads(body)
 
 
 class IndexerHTTPServer(ThreadingHTTPServer):
@@ -248,6 +260,7 @@ class IndexerHTTPServer(ThreadingHTTPServer):
 
 class API(BaseHTTPRequestHandler):
     indexer: Indexer
+    max_poll_age: int
 
     def send_json(self, status: int, value: object) -> None:
         body = json.dumps(value, separators=(",", ":")).encode()
@@ -265,8 +278,8 @@ class API(BaseHTTPRequestHandler):
         params = urllib.parse.parse_qs(parsed.query)
         try:
             if parsed.path == "/health":
-                latest = self.indexer.latest()
-                self.send_json(200 if latest else 503, {"ok": bool(latest), "latest_height": latest and latest["height"]})
+                health = self.indexer.health(self.max_poll_age)
+                self.send_json(200 if health["ok"] else 503, health)
             elif parsed.path == "/v1/summary":
                 latest = self.indexer.latest()
                 self.send_json(200 if latest else 503, latest or {"error": "no snapshots recorded"})
@@ -294,6 +307,7 @@ def poll(indexer: Indexer, source_url: str, interval: int, stop: threading.Event
     while not stop.is_set():
         try:
             indexer.record(fetch_json(source_url))
+            indexer.last_successful_poll = time.monotonic()
         except Exception as error:
             print(f"indexer poll failed: {error}", flush=True)
         stop.wait(interval)
@@ -317,15 +331,21 @@ def main() -> None:
     stop = threading.Event()
     signal.signal(signal.SIGTERM, lambda *_: stop.set())
     thread = threading.Thread(target=poll, args=(indexer, args.source_url, args.interval, stop), daemon=True)
-    thread.start()
     API.indexer = indexer
-    server = IndexerHTTPServer((args.listen, args.port), API)
-    try:
-        server.serve_forever(poll_interval=.5)
-    except KeyboardInterrupt:
-        pass
-    finally:
-        stop.set(); server.shutdown(); thread.join(timeout=5)
+    API.max_poll_age = max(60, args.interval * 3)
+    with IndexerHTTPServer((args.listen, args.port), API) as server:
+        http_worker = threading.Thread(target=server.serve_forever)
+        http_worker.start()
+        thread.start()
+        try:
+            stop.wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            server.shutdown()
+            http_worker.join()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":
