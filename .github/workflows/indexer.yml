@@ -36,7 +36,7 @@ jobs:
         run: python -m unittest -v test_indexer.py test_maintenance.py
       - name: Test explorer response limits
         run: |
-          python -m pip install Flask requests
+          python -m pip install --requirement explorer/requirements.txt
           python -m unittest discover -s explorer -p test_app.py
       - name: Test production SSH configuration
         run: bash infrastructure/daemon-public-metrics/test-production-ssh.sh
