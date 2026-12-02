@@ -38,6 +38,7 @@ class ReleaseEvidenceTests(unittest.TestCase):
         )
         checksums = (output / "SHA256SUMS").read_text(encoding="utf-8")
         expected = hashlib.sha256(self.artifact.read_bytes()).hexdigest()
+        self.assertEqual((output / "source.tar.gz").read_bytes(), self.artifact.read_bytes())
         self.assertIn(f"{expected}  source.tar.gz", checksums)
         self.assertIn("requirements.lock.txt", checksums)
         self.assertIn("sbom.spdx.json", checksums)
@@ -47,6 +48,12 @@ class ReleaseEvidenceTests(unittest.TestCase):
         self.requirements.write_text("Flask>=3\n", encoding="utf-8")
         with self.assertRaises(ValueError):
             parse_requirements(self.requirements)
+
+    def test_rejects_duplicate_evidence_filename(self):
+        duplicate = self.root / "requirements.lock.txt"
+        duplicate.write_text("collision", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "duplicate evidence filename"):
+            generate(self.requirements, [duplicate], self.root / "out", COMMIT)
 
     def test_rejects_short_commit_and_missing_artifact(self):
         with self.assertRaises(ValueError):
