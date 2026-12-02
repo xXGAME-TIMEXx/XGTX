@@ -3,10 +3,11 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler
 import unittest
+from unittest.mock import MagicMock, patch
 import sqlite3
 from pathlib import Path
 
-from xgtx_indexer import EXPECTED_CHAIN, Indexer, IndexerHTTPServer, NATIVE_ID, validate_state
+from xgtx_indexer import EXPECTED_CHAIN, Indexer, IndexerHTTPServer, NATIVE_ID, fetch_json, validate_state
 
 TOKEN = "1" * 64
 POOL = "2" * 64
@@ -29,6 +30,28 @@ class IndexerTests(unittest.TestCase):
 
     def tearDown(self):
         self.temp.cleanup()
+
+    def test_health_requires_recent_successful_poll_even_with_saved_snapshot(self):
+        self.indexer.record(state(), 1000)
+        self.assertEqual(self.indexer.health(90), {"ok": False, "latest_height": 100})
+        self.indexer.last_successful_poll = 100
+        with patch("xgtx_indexer.time.monotonic", return_value=190):
+            self.assertTrue(self.indexer.health(90)["ok"])
+        with patch("xgtx_indexer.time.monotonic", return_value=191):
+            self.assertFalse(self.indexer.health(90)["ok"])
+
+    def test_source_response_is_bounded_before_json_parsing(self):
+        response = MagicMock()
+        response.status = 200
+        response.headers.get_content_type.return_value = "application/json"
+        response.read.return_value = b"12345"
+        with patch("xgtx_indexer.MAX_SOURCE_RESPONSE_BYTES", 4), patch(
+            "xgtx_indexer.urllib.request.urlopen"
+        ) as urlopen:
+            urlopen.return_value.__enter__.return_value = response
+            with self.assertRaisesRegex(RuntimeError, "response exceeded"):
+                fetch_json("https://example.com")
+        response.read.assert_called_once_with(5)
 
     def test_records_exact_snapshot_and_rejects_duplicate(self):
         self.assertTrue(self.indexer.record(state(), 1000))

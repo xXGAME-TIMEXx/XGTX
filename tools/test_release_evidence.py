@@ -39,6 +39,7 @@ class ReleaseEvidenceTests(unittest.TestCase):
         checksums = (output / "SHA256SUMS").read_text(encoding="utf-8")
         expected = hashlib.sha256(self.artifact.read_bytes()).hexdigest()
         self.assertIn(f"{expected}  source.tar.gz", checksums)
+        self.assertIn("requirements.lock.txt", checksums)
         self.assertIn("sbom.spdx.json", checksums)
         self.assertIn("release-evidence.json", checksums)
 

@@ -59,9 +59,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.retain < 1 or args.retain > 365:
         parser.error("retain must be between 1 and 365")
+    backup_path = backup(Path(args.database), Path(args.backup_dir), args.retain)
     result = {
         "health": health(args.health_url),
-        "backup": str(backup(Path(args.database), Path(args.backup_dir), args.retain)),
+        "backup": str(backup_path),
     }
     print(json.dumps(result, separators=(",", ":")))
 

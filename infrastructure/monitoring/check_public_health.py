@@ -10,6 +10,13 @@ import urllib.request
 MAX_RESPONSE_BYTES = 1024 * 1024
 
 
+class HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlparse(newurl).scheme != "https":
+            raise RuntimeError("public health redirects must use HTTPS")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch(url: str, timeout: float, allow_http: bool = False) -> tuple[int, bytes]:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ({"http", "https"} if allow_http else {"https"}):
@@ -19,7 +26,11 @@ def fetch(url: str, timeout: float, allow_http: bool = False) -> tuple[int, byte
         headers={"Accept": "application/json,text/html;q=0.8", "User-Agent": "XGTX-health-monitor/1"},
     )
     context = ssl.create_default_context()
-    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+    handlers = [urllib.request.HTTPSHandler(context=context)]
+    if not allow_http:
+        handlers.append(HTTPSRedirectHandler())
+    opener = urllib.request.build_opener(*handlers)
+    with opener.open(request, timeout=timeout) as response:
         payload = response.read(MAX_RESPONSE_BYTES + 1)
         if len(payload) > MAX_RESPONSE_BYTES:
             raise RuntimeError("health response exceeded 1 MiB")
