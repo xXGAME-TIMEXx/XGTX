@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -88,7 +89,9 @@ def generate(requirements: Path, artifacts: list[Path], output_dir: Path, commit
     sbom_path = output_dir / "sbom.spdx.json"
     sbom_path.write_text(json.dumps(sbom, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    evidence_files = [requirements, sbom_path, *artifacts]
+    requirements_snapshot = output_dir / "requirements.lock.txt"
+    shutil.copy2(requirements, requirements_snapshot)
+    evidence_files = [requirements_snapshot, sbom_path, *artifacts]
     file_records = [
         {"path": path.name, "sha256": sha256(path), "size": path.stat().st_size}
         for path in evidence_files
