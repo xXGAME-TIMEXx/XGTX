@@ -6,6 +6,9 @@ on:
       - "explorer/requirements.txt"
       - "tools/release_evidence.py"
       - "tools/test_release_evidence.py"
+      - "tools/capture_build_environment.py"
+      - "tools/test_capture_build_environment.py"
+      - "docs/release-verification.md"
       - ".github/workflows/release-evidence.yml"
   push:
     tags:
@@ -30,26 +33,61 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Test evidence generator
+      - name: Test evidence generators
         working-directory: tools
-        run: python -m unittest -v test_release_evidence.py
+        run: python -m unittest -v test_release_evidence.py test_capture_build_environment.py
 
       - name: Create source archive
         run: git archive --format=tar.gz --output=xgtx-source-${GITHUB_SHA}.tar.gz HEAD
+
+      - name: Capture evidence runner environment
+        run: |
+          python tools/capture_build_environment.py \
+            --commit "${GITHUB_SHA}" \
+            --output release-evidence/build-environment.json
 
       - name: Generate SBOM, evidence, and checksums
         run: |
           python tools/release_evidence.py \
             --commit "${GITHUB_SHA}" \
             --artifact "xgtx-source-${GITHUB_SHA}.tar.gz" \
+            --artifact "release-evidence/build-environment.json" \
             --output-dir release-evidence
+
+      - name: Verify self-contained checksum bundle
+        working-directory: release-evidence
+        run: sha256sum --check SHA256SUMS
 
       - name: Upload release evidence
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: xgtx-release-evidence-${{ github.sha }}
-          path: |
-            release-evidence/
-            xgtx-source-${{ github.sha }}.tar.gz
+          path: release-evidence/
           if-no-files-found: error
           retention-days: 30
+
+  attest:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: evidence
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - name: Download exact evidence bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: xgtx-release-evidence-${{ github.sha }}
+          path: attestation-subjects
+
+      - name: Verify checksums before attestation
+        working-directory: attestation-subjects
+        run: sha256sum --check SHA256SUMS
+
+      - name: Create signed GitHub provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: attestation-subjects/*
