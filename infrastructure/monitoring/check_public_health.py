@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import ssl
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+MAX_RESPONSE_BYTES = 1024 * 1024
+
+
+def fetch(url: str, timeout: float, allow_http: bool = False) -> tuple[int, bytes]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme not in ({"http", "https"} if allow_http else {"https"}):
+        raise ValueError("public health URLs must use HTTPS")
+    request = urllib.request.Request(
+        url,
+        headers={"Accept": "application/json,text/html;q=0.8", "User-Agent": "XGTX-health-monitor/1"},
+    )
+    context = ssl.create_default_context()
+    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
+        payload = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(payload) > MAX_RESPONSE_BYTES:
+            raise RuntimeError("health response exceeded 1 MiB")
+        return response.status, payload
+
+
+def check_indexer(url: str, timeout: float, allow_http: bool = False) -> dict:
+    status, raw = fetch(url, timeout, allow_http)
+    if status != 200:
+        raise RuntimeError(f"indexer returned HTTP {status}")
+    try:
+        payload = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("indexer returned invalid JSON") from error
+    height = payload.get("latest_height")
+    if payload.get("ok") is not True or not isinstance(height, int) or isinstance(height, bool) or height < 0:
+        raise RuntimeError("indexer health payload is invalid")
+    return {"ok": True, "latest_height": height}
+
+
+def check_site(url: str, timeout: float, allow_http: bool = False) -> dict:
+    status, raw = fetch(url, timeout, allow_http)
+    if status != 200:
+        raise RuntimeError(f"site returned HTTP {status}")
+    if not raw.strip():
+        raise RuntimeError("site returned an empty response")
+    return {"ok": True, "bytes": len(raw)}
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Check public XGTX HTTPS endpoints")
+    parser.add_argument("--indexer-url", default="https://xgtxchain.com/indexer/health")
+    parser.add_argument("--site-url", default="https://xgtxchain.com/about/")
+    parser.add_argument("--timeout", type=float, default=15)
+    args = parser.parse_args()
+    if args.timeout <= 0 or args.timeout > 60:
+        parser.error("timeout must be greater than 0 and no more than 60 seconds")
+
+    started = time.monotonic()
+    result = {
+        "indexer": check_indexer(args.indexer_url, args.timeout),
+        "site": check_site(args.site_url, args.timeout),
+        "elapsed_ms": round((time.monotonic() - started) * 1000),
+    }
+    print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+
+
+if __name__ == "__main__":
+    main()
