@@ -20,7 +20,7 @@ jobs:
       CANDIDATE_RUN_ID: "45331229498"
       CANDIDATE_SHA256: 3264dbf5e71141dbdaa8fa7c42ee1c5df45117458b96529d7c8869fd0988812b
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
