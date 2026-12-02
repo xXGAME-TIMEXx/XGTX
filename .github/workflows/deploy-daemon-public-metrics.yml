@@ -20,12 +20,12 @@ jobs:
       CANDIDATE_RUN_ID: "45331229498"
       CANDIDATE_SHA256: 3264dbf5e71141dbdaa8fa7c42ee1c5df45117458b96529d7c8869fd0988812b
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
 
       - name: Download verified candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: xgtxd-public-metrics-ubuntu24-x86_64
           path: candidate
