@@ -1,0 +1,55 @@
+name: Release evidence
+
+on:
+  pull_request:
+    paths:
+      - "explorer/requirements.txt"
+      - "tools/release_evidence.py"
+      - "tools/test_release_evidence.py"
+      - ".github/workflows/release-evidence.yml"
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: "3.12"
+
+      - name: Test evidence generator
+        working-directory: tools
+        run: python -m unittest -v test_release_evidence.py
+
+      - name: Create source archive
+        run: git archive --format=tar.gz --output=xgtx-source-${GITHUB_SHA}.tar.gz HEAD
+
+      - name: Generate SBOM, evidence, and checksums
+        run: |
+          python tools/release_evidence.py \
+            --commit "${GITHUB_SHA}" \
+            --artifact "xgtx-source-${GITHUB_SHA}.tar.gz" \
+            --output-dir release-evidence
+
+      - name: Upload release evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xgtx-release-evidence-${{ github.sha }}
+          path: |
+            release-evidence/
+            xgtx-source-${{ github.sha }}.tar.gz
+          if-no-files-found: error
+          retention-days: 30
