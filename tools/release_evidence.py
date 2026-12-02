@@ -91,7 +91,17 @@ def generate(requirements: Path, artifacts: list[Path], output_dir: Path, commit
 
     requirements_snapshot = output_dir / "requirements.lock.txt"
     shutil.copy2(requirements, requirements_snapshot)
-    evidence_files = [requirements_snapshot, sbom_path, *artifacts]
+    artifact_snapshots = []
+    used_names = {requirements_snapshot.name, sbom_path.name}
+    for artifact in artifacts:
+        if artifact.name in used_names:
+            raise ValueError(f"duplicate evidence filename: {artifact.name}")
+        used_names.add(artifact.name)
+        snapshot = output_dir / artifact.name
+        if artifact.resolve() != snapshot.resolve():
+            shutil.copy2(artifact, snapshot)
+        artifact_snapshots.append(snapshot)
+    evidence_files = [requirements_snapshot, sbom_path, *artifact_snapshots]
     file_records = [
         {"path": path.name, "sha256": sha256(path), "size": path.stat().st_size}
         for path in evidence_files
