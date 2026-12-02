@@ -1,22 +1,42 @@
 #!/usr/bin/env python3
 import argparse
 import json
+import os
 import sqlite3
 import time
 import urllib.request
 from pathlib import Path
 
 
+def verify_database(database: Path) -> None:
+    if not database.is_file():
+        raise RuntimeError(f"database does not exist: {database}")
+    uri = f"file:{database.resolve().as_posix()}?mode=ro"
+    with sqlite3.connect(uri, uri=True) as connection:
+        row = connection.execute("PRAGMA integrity_check").fetchone()
+    if not row or row[0] != "ok":
+        raise RuntimeError("database integrity check failed")
+
+
 def backup(database: Path, backup_dir: Path, retain: int) -> Path:
+    if retain < 1 or retain > 365:
+        raise ValueError("retain must be between 1 and 365")
+    verify_database(database)
     backup_dir.mkdir(parents=True, exist_ok=True)
-    destination = backup_dir / time.strftime("index-%Y%m%dT%H%M%SZ.sqlite3", time.gmtime())
-    with sqlite3.connect(database) as source, sqlite3.connect(destination) as target:
-        source.backup(target)
-        row = target.execute("PRAGMA integrity_check").fetchone()
-        if not row or row[0] != "ok":
-            raise RuntimeError("backup integrity check failed")
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    destination = backup_dir / f"index-{stamp}-{time.time_ns()}.sqlite3"
+    partial = destination.with_suffix(".sqlite3.partial")
+    try:
+        with sqlite3.connect(database) as source, sqlite3.connect(partial) as target:
+            source.backup(target)
+        verify_database(partial)
+        os.chmod(partial, 0o600)
+        os.replace(partial, destination)
+    finally:
+        partial.unlink(missing_ok=True)
+
     backups = sorted(backup_dir.glob("index-*.sqlite3"), reverse=True)
-    for expired in backups[max(1, retain):]:
+    for expired in backups[retain:]:
         expired.unlink()
     return destination
 
@@ -39,7 +59,10 @@ def main() -> None:
     args = parser.parse_args()
     if args.retain < 1 or args.retain > 365:
         parser.error("retain must be between 1 and 365")
-    result = {"health": health(args.health_url), "backup": str(backup(Path(args.database), Path(args.backup_dir), args.retain))}
+    result = {
+        "health": health(args.health_url),
+        "backup": str(backup(Path(args.database), Path(args.backup_dir), args.retain)),
+    }
     print(json.dumps(result, separators=(",", ":")))
 
 
