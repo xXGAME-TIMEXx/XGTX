@@ -1,0 +1,42 @@
+name: Public health monitoring
+
+on:
+  pull_request:
+    paths:
+      - "infrastructure/monitoring/**"
+      - "docs/incident-response.md"
+      - ".github/workflows/public-health.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "infrastructure/monitoring/**"
+      - "docs/incident-response.md"
+      - ".github/workflows/public-health.yml"
+  schedule:
+    - cron: "17,47 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Compile monitor
+        run: python3 -m py_compile infrastructure/monitoring/check_public_health.py infrastructure/monitoring/test_public_health.py
+
+      - name: Test monitor
+        working-directory: infrastructure/monitoring
+        run: python3 -m unittest -v test_public_health.py
+
+      - name: Check live public endpoints
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: python3 infrastructure/monitoring/check_public_health.py
