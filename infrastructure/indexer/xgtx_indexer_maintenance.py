@@ -56,7 +56,8 @@ def health(url: str) -> dict:
     except (UnicodeDecodeError, json.JSONDecodeError) as error:
         raise RuntimeError("indexer health response is invalid JSON") from error
     height = payload.get("latest_height") if isinstance(payload, dict) else None
-    if payload.get("ok") is not True or not isinstance(height, int) or isinstance(height, bool) or height < 0:
+    if (not isinstance(payload, dict) or payload.get("ok") is not True
+            or not isinstance(height, int) or isinstance(height, bool) or height < 0):
         raise RuntimeError("indexer health response is invalid")
     return payload
 
