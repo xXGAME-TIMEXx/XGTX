@@ -63,6 +63,7 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 
 ## Recorded evidence
 
+- [Desktop trade audit scope and acceptance criteria](desktop-trade-audit-scope.md) — frozen review boundary and evidence requirements for the guided Windows trading path. This does not satisfy the independent-review requirement.
 - [December 1, 2026 targeted security remediation](security-remediation-2026-12-01.md) — partial repository review, five findings remediated, and post-merge workflow verification. This does not satisfy the full independent-review requirement.
 
 Until the applicable sections are complete, describe XGTX as public beta and do not enable the app to custody funds or execute native trades.
