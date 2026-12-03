@@ -1,6 +1,14 @@
+import os
+import tempfile
 import unittest
+from pathlib import Path
 
-from tools.xgtx_desktop_swap import OrderError, require_loopback, validate_order
+from tools.xgtx_desktop_swap import (
+    OrderError,
+    discover_credentials,
+    require_loopback,
+    validate_order,
+)
 
 A = "0" * 64
 B = "1" * 64
@@ -59,6 +67,32 @@ class DesktopSwapOrderTests(unittest.TestCase):
         value["quote"]["expiresAfterHeight"] = 100
         with self.assertRaises(OrderError):
             validate_order(value)
+
+    def test_discovers_one_private_login(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "wallet.conf"
+            config.write_text("rpc-login=test-user:test-pass\n", encoding="utf-8")
+            os.chmod(config, 0o600)
+            self.assertEqual(discover_credentials(Path(directory)), ("test-user", "test-pass"))
+
+    def test_ignores_insecure_login_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "wallet.conf"
+            config.write_text("rpc-login=test-user:test-pass\n", encoding="utf-8")
+            os.chmod(config, 0o644)
+            with self.assertRaises(OrderError):
+                discover_credentials(Path(directory))
+
+    def test_rejects_ambiguous_logins(self):
+        with tempfile.TemporaryDirectory() as directory:
+            first = Path(directory) / "one.conf"
+            second = Path(directory) / "two.conf"
+            first.write_text("rpc-login=one:secret1\n", encoding="utf-8")
+            second.write_text("rpc-login=two:secret2\n", encoding="utf-8")
+            os.chmod(first, 0o600)
+            os.chmod(second, 0o600)
+            with self.assertRaises(OrderError):
+                discover_credentials(Path(directory))
 
     def test_loopback_only(self):
         self.assertEqual(require_loopback("http://127.0.0.1:48190"), "http://127.0.0.1:48190")
