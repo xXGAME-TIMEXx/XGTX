@@ -32,6 +32,7 @@ class ReleaseEvidenceTests(unittest.TestCase):
         self.assertEqual(evidence["commit"], COMMIT)
         sbom = json.loads((output / "sbom.spdx.json").read_text(encoding="utf-8"))
         self.assertEqual(sbom["spdxVersion"], "SPDX-2.3")
+        self.assertIn(f"/sbom/{COMMIT}/", sbom["documentNamespace"])
         self.assertEqual(
             {(package["name"], package["versionInfo"]) for package in sbom["packages"]},
             {("Flask", "3.1.3"), ("requests", "2.34.2")},
@@ -49,11 +50,26 @@ class ReleaseEvidenceTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_requirements(self.requirements)
 
+    def test_rejects_duplicate_normalized_package_name(self):
+        self.requirements.write_text(
+            "Example_Package==1.0\nexample-package==2.0\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate normalized package"):
+            parse_requirements(self.requirements)
+
     def test_rejects_duplicate_evidence_filename(self):
         duplicate = self.root / "requirements.lock.txt"
         duplicate.write_text("collision", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "duplicate evidence filename"):
             generate(self.requirements, [duplicate], self.root / "out", COMMIT)
+
+    def test_rejects_generated_filename_collisions(self):
+        for name in ("release-evidence.json", "SHA256SUMS", "sbom.spdx.json"):
+            collision = self.root / name
+            collision.write_text("collision", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "duplicate evidence filename"):
+                generate(self.requirements, [collision], self.root / f"out-{name}", COMMIT)
 
     def test_rejects_short_commit_and_missing_artifact(self):
         with self.assertRaises(ValueError):

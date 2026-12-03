@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import shutil
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -21,6 +22,7 @@ def sha256(path: Path) -> str:
 
 def parse_requirements(path: Path) -> list[tuple[str, str]]:
     packages = []
+    normalized_names = set()
     for number, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -28,7 +30,12 @@ def parse_requirements(path: Path) -> list[tuple[str, str]]:
         match = re.fullmatch(r"([A-Za-z0-9_.-]+)==([A-Za-z0-9_.+!-]+)", line)
         if not match:
             raise ValueError(f"{path}:{number}: requirement must use an exact == version")
-        packages.append((match.group(1), match.group(2)))
+        name, version = match.groups()
+        normalized = re.sub(r"[-_.]+", "-", name).lower()
+        if normalized in normalized_names:
+            raise ValueError(f"{path}:{number}: duplicate normalized package name: {name}")
+        normalized_names.add(normalized)
+        packages.append((name, version))
     if not packages:
         raise ValueError(f"{path}: no packages found")
     return packages
@@ -54,7 +61,7 @@ def generate(requirements: Path, artifacts: list[Path], output_dir: Path, commit
         "dataLicense": "CC0-1.0",
         "SPDXID": document_id,
         "name": f"{PROJECT}-{commit[:12]}-dependencies",
-        "documentNamespace": f"{REPOSITORY}/sbom/{commit}",
+        "documentNamespace": f"{REPOSITORY}/sbom/{commit}/{generated.replace(':', '').replace('-', '')}",
         "creationInfo": {
             "created": generated,
             "creators": ["Tool: XGTX release_evidence.py"],
@@ -72,7 +79,12 @@ def generate(requirements: Path, artifacts: list[Path], output_dir: Path, commit
                 "externalRefs": [{
                     "referenceCategory": "PACKAGE-MANAGER",
                     "referenceType": "purl",
-                    "referenceLocator": f"pkg:pypi/{name.lower()}@{version}",
+                    "referenceLocator": (
+                        "pkg:pypi/"
+                        + urllib.parse.quote(re.sub(r"[-_.]+", "-", name).lower(), safe="-")
+                        + "@"
+                        + urllib.parse.quote(version, safe=".-_+")
+                    ),
                 }],
             }
             for name, version in packages
@@ -92,7 +104,12 @@ def generate(requirements: Path, artifacts: list[Path], output_dir: Path, commit
     requirements_snapshot = output_dir / "requirements.lock.txt"
     shutil.copy2(requirements, requirements_snapshot)
     artifact_snapshots = []
-    used_names = {requirements_snapshot.name, sbom_path.name}
+    used_names = {
+        requirements_snapshot.name,
+        sbom_path.name,
+        "release-evidence.json",
+        "SHA256SUMS",
+    }
     for artifact in artifacts:
         if artifact.name in used_names:
             raise ValueError(f"duplicate evidence filename: {artifact.name}")
