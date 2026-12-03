@@ -7,10 +7,18 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Distro = 'Ubuntu-24.04'
-$InstallerVersion = '2026.12.02-preview1'
+$InstallerVersion = '2026.12.03-preview2'
 $RuntimeSha256 = '98884185e10bb09f8cdcd3bd55f5839129ab320168be33409164f7aea0624040'
 $WalletUiSha256 = '8fae9db92c577331fc72dd5f517e87a56d1786eb01e0bf3e5b5bf92a5606019d'
-$RequiredFiles = @('Install-XGTX.cmd', 'Install-XGTX.ps1', 'install-xgtx-wsl.sh', 'first-run.sh')
+$RequiredFiles = @(
+    'Install-XGTX.cmd',
+    'Install-XGTX.ps1',
+    'Uninstall-XGTX.cmd',
+    'Uninstall-XGTX.ps1',
+    'install-xgtx-wsl.sh',
+    'first-run.sh',
+    'TEST-REPORT.md'
+)
 $StateRoot = Join-Path $env:LOCALAPPDATA 'XGTX\Installer'
 $LogPath = Join-Path $StateRoot 'install.log'
 
@@ -156,6 +164,9 @@ function Install-Shortcuts {
     New-Shortcut 'XGTX 1 - Start Node' 'if [ -x ~/xgtx-local-setup/start-node.sh ]; then exec ~/xgtx-local-setup/start-node.sh; else echo "Run XGTX Wallet Setup first."; read _; fi'
     New-Shortcut 'XGTX 2 - Open Wallet' 'if [ -x ~/xgtx-local-setup/start-wallet.sh ]; then exec ~/xgtx-local-setup/start-wallet.sh; else echo "Run XGTX Wallet Setup first."; read _; fi'
     New-Shortcut 'XGTX 3 - Open Interface' 'if [ -x ~/xgtx-local-setup/start-interface.sh ]; then exec ~/xgtx-local-setup/start-interface.sh; else echo "Run XGTX Wallet Setup first."; read _; fi'
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    Copy-Item -LiteralPath (Join-Path $StateRoot 'TEST-REPORT.md') `
+        -Destination (Join-Path $desktop 'XGTX Test Report.md') -Force
 }
 
 Assert-Package
@@ -183,7 +194,7 @@ try {
     Install-LinuxPayload
     Install-Shortcuts
     Write-Host ''
-    Write-Host 'XGTX installation completed.' -ForegroundColor Green
+    Write-Host 'XGTX installation or repair completed.' -ForegroundColor Green
     Write-Host 'Double-click "XGTX Wallet Setup" on the desktop to create or recover a disposable wallet.'
     Write-Host 'Keep recovery words private and offline. Never send them to support or paste them into a website.'
 }
