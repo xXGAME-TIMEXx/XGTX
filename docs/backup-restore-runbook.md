@@ -37,6 +37,8 @@ sudo -u xgtx-indexer python3 /opt/xgtx-indexer/xgtx_indexer_maintenance.py \
 
 The JSON result records the source and restored paths, SHA-256, byte size, restored maximum snapshot height, and file mode. Treat the check as failed unless the hashes match, SQLite integrity passes, the snapshot height is a non-negative integer, and the restored copy is mode `0600`.
 
+The command rejects symbolic-link source and destination paths. The backup and restore directories must also be owned and writable only by the indexer service account or its administrator; this check is not a substitute for host filesystem permissions or protection from a malicious privileged local user.
+
 This automated check verifies copy integrity and a representative read-only query. It does not start a second indexer process, prove that the upstream chain is current, authorize production replacement, or replace the independent startup/shutdown drill below. Remove the temporary restored copy after recording approved evidence; do not automate deletion of the source backup.
 
 ## Restore drill
