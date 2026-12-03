@@ -35,6 +35,10 @@ If the order expired, the network is not ready, the wallet is watch-only or the
 wallet/node build does not contain the exchange RPC, stop and request a new
 quote or install a verified compatible build. Do not bypass those checks.
 
+## Audit boundary
+
+The frozen reviewer scope, acceptance evidence, and automatic rejection conditions are documented in [desktop-trade-audit-scope.md](desktop-trade-audit-scope.md).
+
 ## Tests
 
 ```bash

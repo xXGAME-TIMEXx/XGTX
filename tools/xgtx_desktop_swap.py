@@ -20,6 +20,7 @@ from typing import Any
 SCHEMA = "xgtx-desktop-swap-request-v1"
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 ATOMIC = re.compile(r"^(?:0|[1-9][0-9]{0,77})$")
+MAX_RPC_RESPONSE_BYTES = 1_048_576
 
 
 class OrderError(ValueError):
@@ -133,6 +134,20 @@ def require_loopback(url: str) -> str:
     return url.rstrip("/")
 
 
+def decode_rpc_response(response: Any) -> dict[str, Any]:
+    """Read a bounded UTF-8 JSON object from a wallet RPC response."""
+    raw = response.read(MAX_RPC_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_RPC_RESPONSE_BYTES:
+        raise RuntimeError("wallet RPC response exceeded the 1 MiB safety limit")
+    try:
+        body = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RuntimeError("wallet RPC returned invalid UTF-8 JSON") from exc
+    if not isinstance(body, dict):
+        raise RuntimeError("wallet RPC returned an invalid response")
+    return body
+
+
 class WalletRpc:
     def __init__(self, url: str, username: str, password: str):
         self.url = require_loopback(url)
@@ -156,11 +171,9 @@ class WalletRpc:
         )
         try:
             with self.opener.open(request, timeout=30) as response:
-                body = json.load(response)
-        except (OSError, urllib.error.HTTPError, json.JSONDecodeError) as exc:
+                body = decode_rpc_response(response)
+        except (OSError, urllib.error.HTTPError) as exc:
             raise RuntimeError(f"wallet RPC request failed: {exc}") from exc
-        if not isinstance(body, dict):
-            raise RuntimeError("wallet RPC returned an invalid response")
         if body.get("error"):
             error = body["error"]
             message = error.get("message") if isinstance(error, dict) else str(error)
