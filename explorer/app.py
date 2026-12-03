@@ -23,7 +23,8 @@ def call(path, payload=None):
     with requests.Session() as session:
         session.trust_env = False
         method = "GET" if payload is None else "POST"
-        with session.request(method, RPC + path, json=payload, timeout=(2, 8), stream=True) as response:
+        with session.request(method, RPC + path, json=payload, timeout=(2, 8), stream=True,
+                             allow_redirects=False) as response:
             response.raise_for_status()
             body = bytearray()
             for chunk in response.iter_content(chunk_size=64 * 1024):
@@ -31,9 +32,13 @@ def call(path, payload=None):
                     abort(502, 'Node response too large.')
                 body.extend(chunk)
             data = json.loads(body)
+    if not isinstance(data, dict):
+        abort(502, 'Node returned an invalid JSON object.')
     if data.get('error'):
         abort(404, 'Block not found on this node.')
     result = data.get('result', data)
+    if not isinstance(result, dict):
+        abort(502, 'Node returned an invalid result object.')
     if result.get('status') != 'OK':
         abort(503, 'Node is not ready.')
     return result
@@ -100,6 +105,8 @@ def headers(response):
     response.headers['Content-Security-Policy'] = "default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
     response.headers['X-Content-Type-Options'] = 'nosniff'
     response.headers['Referrer-Policy'] = 'no-referrer'
+    response.headers['Permissions-Policy'] = 'camera=(), microphone=(), geolocation=(), payment=()'
+    response.headers['Cross-Origin-Opener-Policy'] = 'same-origin'
     response.headers['Cache-Control'] = 'no-store'
     return response
 
@@ -152,6 +159,8 @@ def home():
 @app.get('/search')
 def search():
     query = request.args.get('q', '').strip()
+    if len(query) > 64:
+        abort(400, 'Search value is too long.')
     if re.fullmatch(r'[0-9]{1,12}', query):
         return redirect('/block/' + str(int(query)))
     if HASH.fullmatch(query):
