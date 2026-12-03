@@ -1,0 +1,29 @@
+# XGTX public-beta readiness dashboard
+
+Last repository review: December 3, 2026. This page tracks evidence, not optimism. “Partial” means useful work exists but the acceptance criteria are not fully satisfied.
+
+| Area | State | Evidence | Remaining blocker |
+| --- | --- | --- | --- |
+| Repository security | Partial | Branch rules, CodeQL, secret scanning, dependency alerts, remediation record | External full-scope audit |
+| Windows installation | Candidate | Draft PR #28 and automated Windows/Linux validation | Clean independent Windows test and recovery test |
+| Wallet behavior | Partial | Operator tests and independent test runbook | Independent create/restore/send/failure evidence |
+| Release provenance | Partial | Source archive evidence, SPDX Python inventory, GitHub attestations for version tags | Native SBOM, clean independent rebuild, signed release decision |
+| Public indexer | Partial | HTTPS health endpoint, scheduled monitor, maintenance backup code | Recorded isolated restore drill and independent-network checks |
+| Explorer | Blocked | Repository explorer code exists | Stable HTTPS deployment and operational verification |
+| Network resilience | Blocked | One known operator-controlled public peer | Independently operated second node in another provider/region |
+| Status page | Candidate | Static status page source and scheduled health workflow | Deployment, alert ownership, and independent monitoring |
+| Incident response | Partial | Incident-response and backup/restore runbooks | Rehearsal with recorded evidence and responsible contacts |
+| Licensing/compliance | Blocked | Source archive contains inherited notices; inventory template exists | Owner/counsel license and compliance decisions |
+
+## Safe current description
+
+XGTX is public-beta software with limited peers, experimental wallet tooling, no established dollar price, and incomplete independent validation. Do not describe it as audited, decentralized, production-ready, insured, or suitable for custody of real customer funds.
+
+## Open readiness issues
+
+- #6 independently operated second public node
+- #7 provenance, native SBOM, signed checksums, and license decision
+- #8 independent wallet and recovery validation
+- #9 explorer, redundancy, backups, and public status evidence
+
+The authoritative acceptance criteria remain in `docs/project-readiness-checklist.md` and the linked issues.
