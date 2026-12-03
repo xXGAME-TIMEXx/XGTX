@@ -1,0 +1,62 @@
+name: Independent wallet beta-test report
+description: Report a disposable-wallet installation, recovery, or failure test without exposing secrets.
+title: "Wallet beta test: "
+labels: ["wallet-test"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Never include recovery words, passwords, private keys, wallet files, RPC credentials, session links, or screenshots containing them.** Use only a disposable low-value test wallet.
+  - type: input
+    id: platform
+    attributes:
+      label: Platform
+      description: Windows version and whether WSL/Ubuntu already existed.
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Installer or release identifier
+      description: Download URL, PR, release tag, or full commit. Do not include credentials.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Test area
+      options:
+        - Install or restart/resume
+        - Fresh wallet creation
+        - Wallet recovery under a new filename
+        - Node synchronization
+        - Balance or history
+        - Fee preview or confirmation
+        - Low-value send or receive
+        - Offline or failure behavior
+        - Repair or uninstall
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps performed
+      description: Numbered steps using no secret values.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: Expected and actual result
+      description: Include exact non-secret error text and PASS/FAIL/NOT TESTED.
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety confirmation
+      options:
+        - label: I used a disposable low-value test wallet.
+          required: true
+        - label: This report contains no recovery words, passwords, private keys, wallet files, RPC credentials, session links, or screenshots containing them.
+          required: true
