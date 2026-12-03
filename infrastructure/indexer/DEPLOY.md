@@ -26,7 +26,7 @@ exactly one enabled `xgtxchain.com` configuration.
    sudo install -d -o xgtx-indexer -g xgtx-indexer -m 0750 /var/lib/xgtx-indexer /opt/xgtx/indexer
    ```
 
-2. Copy `xgtx_indexer.py` to `/opt/xgtx/indexer/`, owned by root and mode `0755`. Copy `xgtx-indexer.service` to `/etc/systemd/system/`.
+2. Copy `xgtx_indexer.py` and `xgtx_quote.py` to `/opt/xgtx/indexer/`, owned by root. Use mode `0755` for the indexer entry point and `0644` for the quote module. Copy `xgtx-indexer.service` to `/etc/systemd/system/`.
 
 3. Verify the live source once before enabling the service.
 
@@ -48,6 +48,31 @@ exactly one enabled `xgtxchain.com` configuration.
 6. Monitor service failures and database growth. Back up `/var/lib/xgtx-indexer/index.sqlite3` with SQLite's online backup mechanism or while the service is stopped.
 
 Do not expose daemon RPC or wallet-RPC through this proxy. Only the indexer's read-only HTTP port belongs behind the public reverse proxy.
+
+
+## Read-only swap quotes
+
+The public API can calculate a deterministic direct-pool quote from the latest
+indexed reserve snapshot:
+
+```bash
+curl --get --fail 'https://xgtxchain.com/indexer/v1/quote' \
+  --data-urlencode 'input_asset=<64-character asset id>' \
+  --data-urlencode 'output_asset=<64-character asset id>' \
+  --data-urlencode 'amount_in=<atomic integer amount>' \
+  --data-urlencode 'slippage_bps=50'
+```
+
+The response reports the separately rounded LP and protocol fees, effective
+input, expected output, minimum output, price impact, selected pool, snapshot
+height, synchronization readiness, and reserve inputs. All amounts are atomic
+integer strings. The endpoint evaluates direct pools only and selects the
+largest output.
+
+This endpoint is strictly read-only. It does not construct, sign, broadcast, or
+guarantee a transaction. Clients must refuse execution when `ready` is false
+and must obtain a fresh quote before showing a final confirmation.
+
 
 
 ## Backup verification and restore drill
