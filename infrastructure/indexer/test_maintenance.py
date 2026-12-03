@@ -2,9 +2,10 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from unittest.mock import MagicMock, patch
 from pathlib import Path
 
-from xgtx_indexer_maintenance import backup, verify_database
+from xgtx_indexer_maintenance import MAX_HEALTH_RESPONSE_BYTES, backup, health, verify_database
 
 
 class BackupTests(unittest.TestCase):
@@ -43,6 +44,30 @@ class BackupTests(unittest.TestCase):
             backup(self.database, self.backup_dir, retain=0)
         with self.assertRaises(RuntimeError):
             verify_database(self.root / "missing.sqlite3")
+
+
+    @patch("xgtx_indexer_maintenance.urllib.request.urlopen")
+    def test_health_rejects_boolean_height_and_non_object_json(self, urlopen):
+        response = MagicMock()
+        response.status = 200
+        urlopen.return_value.__enter__.return_value = response
+        response.read.return_value = b'{"ok":true,"latest_height":true}'
+        with self.assertRaisesRegex(RuntimeError, "response is invalid"):
+            health("http://127.0.0.1/health")
+        response.read.return_value = b'[]'
+        with self.assertRaisesRegex(RuntimeError, "response is invalid"):
+            health("http://127.0.0.1/health")
+
+    @patch("xgtx_indexer_maintenance.urllib.request.urlopen")
+    def test_health_response_is_bounded(self, urlopen):
+        response = MagicMock()
+        response.status = 200
+        response.read.return_value = b"x" * (MAX_HEALTH_RESPONSE_BYTES + 1)
+        urlopen.return_value.__enter__.return_value = response
+        with self.assertRaisesRegex(RuntimeError, "exceeded 64 KiB"):
+            health("http://127.0.0.1/health")
+        response.read.assert_called_once_with(MAX_HEALTH_RESPONSE_BYTES + 1)
+
 
 
 if __name__ == "__main__":

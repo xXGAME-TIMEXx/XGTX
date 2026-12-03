@@ -7,6 +7,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+MAX_HEALTH_RESPONSE_BYTES = 64 * 1024
+
 
 def verify_database(database: Path) -> None:
     if not database.is_file():
@@ -44,8 +46,18 @@ def backup(database: Path, backup_dir: Path, retain: int) -> Path:
 def health(url: str) -> dict:
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=10) as response:
-        payload = json.load(response)
-    if payload.get("ok") is not True or not isinstance(payload.get("latest_height"), int):
+        if response.status != 200:
+            raise RuntimeError(f"indexer health returned HTTP {response.status}")
+        raw = response.read(MAX_HEALTH_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_HEALTH_RESPONSE_BYTES:
+        raise RuntimeError("indexer health response exceeded 64 KiB")
+    try:
+        payload = json.loads(raw)
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("indexer health response is invalid JSON") from error
+    height = payload.get("latest_height") if isinstance(payload, dict) else None
+    if (not isinstance(payload, dict) or payload.get("ok") is not True
+            or not isinstance(height, int) or isinstance(height, bool) or height < 0):
         raise RuntimeError("indexer health response is invalid")
     return payload
 

@@ -25,12 +25,16 @@ EXPECTED_CHAIN = "6cc86a50eca6febe795dc25490d02f29fe8a5590e93daf03d1e0c368191d74
 
 
 def atomic(value: str, decimals: int) -> Decimal:
-    if not isinstance(value, str) or not value.isdigit() or not 0 <= decimals <= 18:
+    if (not isinstance(value, str) or not value.isdigit() or len(value) > 78
+            or not isinstance(decimals, int) or isinstance(decimals, bool)
+            or not 0 <= decimals <= 18):
         raise ValueError("invalid atomic amount")
     return Decimal(value) / (Decimal(10) ** decimals)
 
 
 def validate_state(state: dict) -> dict:
+    if not isinstance(state, dict):
+        raise ValueError("market state must be an object")
     if state.get("chain") != EXPECTED_CHAIN or not HEX64.fullmatch(str(state.get("tip", ""))):
         raise ValueError("unexpected chain or tip")
     if not isinstance(state.get("height"), int) or state["height"] < 1:
@@ -39,8 +43,12 @@ def validate_state(state: dict) -> dict:
     pools = state.get("pools")
     if not isinstance(assets, list) or not isinstance(pools, list) or len(assets) > 10000 or len(pools) > 10000:
         raise ValueError("invalid market collection")
+    if not isinstance(state.get("synchronized"), bool):
+        raise ValueError("invalid synchronization status")
     known = set()
     for asset in assets:
+        if not isinstance(asset, dict):
+            raise ValueError("invalid asset")
         if not HEX64.fullmatch(str(asset.get("id", ""))) or not HEX64.fullmatch(str(asset.get("issuer", ""))):
             raise ValueError("invalid asset identity")
         ticker = asset.get("ticker")
@@ -58,16 +66,21 @@ def validate_state(state: dict) -> dict:
             raise ValueError("duplicate asset")
         known.add(asset["id"])
     for pool in pools:
+        if not isinstance(pool, dict):
+            raise ValueError("invalid pool")
         if not all(HEX64.fullmatch(str(pool.get(key, ""))) for key in ("id", "asset_a", "asset_b")):
             raise ValueError("invalid pool identity")
         if pool["asset_a"] == pool["asset_b"] or pool["asset_a"] not in known or pool["asset_b"] not in known:
             raise ValueError("invalid pool assets")
         for key in ("reserve_a", "reserve_b", "shares"):
-            if not isinstance(pool.get(key), str) or not pool[key].isdigit():
+            value = pool.get(key)
+            if not isinstance(value, str) or not value.isdigit() or len(value) > 78:
                 raise ValueError("invalid pool amount")
     for key in ("lp_fee_bps", "protocol_fee_bps", "peers"):
-        if not isinstance(state.get(key), int) or state[key] < 0:
+        if not isinstance(state.get(key), int) or isinstance(state[key], bool) or state[key] < 0:
             raise ValueError("invalid network metric")
+    if state["lp_fee_bps"] > 10000 or state["protocol_fee_bps"] > 10000 or state["peers"] > 1000000:
+        raise ValueError("network metric outside allowed range")
     return state
 
 
@@ -275,8 +288,8 @@ class API(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
-        params = urllib.parse.parse_qs(parsed.query)
         try:
+            params = urllib.parse.parse_qs(parsed.query, max_num_fields=8)
             if parsed.path == "/health":
                 health = self.indexer.health(self.max_poll_age)
                 self.send_json(200 if health["ok"] else 503, health)
