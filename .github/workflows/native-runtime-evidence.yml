@@ -80,7 +80,7 @@ jobs:
             ldd "$file" > "runtime-evidence/metadata/$name.ldd.txt" || true
             "$file" --version > "runtime-evidence/metadata/$name.version.txt" 2>&1 || true
           done
-          dpkg-query -W -f='\${binary:Package}\t\${Version}\n' | sort \
+          dpkg-query -W -f='${binary:Package}\t${Version}\n' | sort \
             > runtime-evidence/metadata/ubuntu-packages.tsv
           printf '%s\n' "$GITHUB_SHA" > runtime-evidence/metadata/evidence-recipe-commit.txt
           printf '%s\n' "$SOURCE_SHA256" > runtime-evidence/metadata/source-archive-sha256.txt
