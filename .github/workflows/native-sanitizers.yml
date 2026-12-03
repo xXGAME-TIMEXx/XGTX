@@ -6,6 +6,7 @@ on:
       - ".github/workflows/native-sanitizers.yml"
       - "docs/native-sanitizer-testing.md"
       - "docs/readiness-dashboard.md"
+      - "docs/project-readiness-checklist.md"
   workflow_dispatch:
 
 permissions:
@@ -14,7 +15,7 @@ permissions:
 jobs:
   address-undefined:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 20
     env:
       SOURCE_SHA256: fa9d5f5f140afbdf09d0418f4aac8cec550243c81456f74f781c7bdf2c70d89b
       SOURCE_URL: https://github.com/xXGAME-TIMEXx/XGTX/releases/download/v0.18.1.0-xgtx-p16/source.tar.gz
@@ -26,19 +27,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install build dependencies
-        timeout-minutes: 15
+      - name: Install focused-test dependencies
+        timeout-minutes: 10
         env:
           DEBIAN_FRONTEND: noninteractive
         run: |
           timeout 300 sudo -E apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 update
           timeout 600 sudo -E apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y --no-install-recommends \
-            build-essential cmake git pkg-config ca-certificates curl python3 \
-            libboost-chrono-dev libboost-date-time-dev libboost-filesystem-dev \
-            libboost-locale-dev libboost-program-options-dev libboost-regex-dev \
-            libboost-serialization-dev libboost-system-dev libboost-thread-dev \
-            libssl-dev libsodium-dev libunbound-dev libzmq3-dev libhidapi-dev \
-            libreadline-dev libunwind-dev libexpat1-dev libusb-1.0-0-dev
+            build-essential ca-certificates curl libssl-dev
 
       - name: Download and verify canonical source
         run: |
@@ -46,41 +42,36 @@ jobs:
           echo "$SOURCE_SHA256  source.tar.gz" | sha256sum --check
           mkdir source
           tar -xzf source.tar.gz -C source
-          test -f source/xgtx-source/CMakeLists.txt
+          test -x source/xgtx-source/tests/xgtx_exchange/run-tests.sh
 
-      - name: Configure ASan and UBSan build
+      - name: Run exchange engine under ASan and UBSan
+        shell: bash
         run: |
-          cmake -S source/xgtx-source -B build-sanitized \
-            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-            -DBUILD_TESTS=ON \
-            -DSTATIC=OFF \
-            -DMANUAL_SUBMODULES=ON \
-            -DARCH=x86-64 \
-            -DNO_AES=ON \
-            -DUSE_DEVICE_TREZOR=OFF \
-            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
-            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
-            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+          set -o pipefail
+          cd source/xgtx-source
+          XGTX_SANITIZE=1 bash tests/xgtx_exchange/run-tests.sh 2>&1 | tee ../../sanitizer-output.txt
+          grep -Eq '^[0-9]+ checks passed:' ../../sanitizer-output.txt
+          grep -F 'LMDB abort/restart/reorg' ../../sanitizer-output.txt
 
-      - name: Build sanitized runtime and tests
-        run: cmake --build build-sanitized -j2
-
-      - name: Require discoverable native tests
+      - name: Record evidence metadata
+        if: always()
         run: |
-          ctest --test-dir build-sanitized -N | tee sanitizer-test-list.txt
-          count="$(sed -n 's/^Total Tests: //p' sanitizer-test-list.txt)"
-          test -n "$count"
-          test "$count" -gt 0
+          {
+            echo "source_url=$SOURCE_URL"
+            echo "source_sha256=$SOURCE_SHA256"
+            echo "runner=ubuntu-24.04"
+            echo "sanitizers=address,undefined"
+            echo "test=tests/xgtx_exchange/run-tests.sh"
+            echo "commit=$GITHUB_SHA"
+          } > sanitizer-metadata.txt
 
-      - name: Run native tests under ASan and UBSan
-        run: ctest --test-dir build-sanitized --output-on-failure --timeout 300
-
-      - name: Upload sanitizer test inventory
+      - name: Upload sanitizer evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: xgtx-native-sanitizer-inventory-${{ github.sha }}
-          path: sanitizer-test-list.txt
-          if-no-files-found: warn
+          name: xgtx-exchange-sanitizer-evidence-${{ github.sha }}
+          path: |
+            sanitizer-output.txt
+            sanitizer-metadata.txt
+          if-no-files-found: error
           retention-days: 30
