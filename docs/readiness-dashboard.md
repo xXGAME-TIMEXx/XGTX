@@ -9,9 +9,9 @@ Last repository review: December 3, 2026. This page tracks evidence, not optimis
 | Wallet behavior | Partial | Operator tests and independent test runbook | Independent create/restore/send/failure evidence |
 | Release provenance | Partial | Source archive evidence, SPDX Python inventory, GitHub attestations for version tags | Native SBOM, clean independent rebuild, signed release decision |
 | Public indexer | Partial | HTTPS health endpoint, scheduled monitor, maintenance backup code | Recorded isolated restore drill and independent-network checks |
-| Explorer | Blocked | Repository explorer code exists | Stable HTTPS deployment and operational verification |
+| Explorer | Partial | Live read-only explorer at `https://xxgame-timexx.floot.app/explorer`, verified December 3, 2026 and covered by the scheduled monitor | Independent monitoring and infrastructure redundancy |
 | Network resilience | Blocked | One known operator-controlled public peer | Independently operated second node in another provider/region |
-| Status page | Candidate | Static status page source and scheduled health workflow | Deployment, alert ownership, and independent monitoring |
+| Status page | Partial | Live status page at `https://xxgame-timexx.floot.app/status`, verified December 3, 2026 and covered by the scheduled monitor | Alert ownership and independent monitoring |
 | Incident response | Partial | Incident-response and backup/restore runbooks | Rehearsal with recorded evidence and responsible contacts |
 | Licensing/compliance | Blocked | Source archive contains inherited notices; inventory template exists | Owner/counsel license and compliance decisions |
 
