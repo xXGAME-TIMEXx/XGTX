@@ -66,9 +66,15 @@ def backup(database: Path, backup_dir: Path, retain: int) -> Path:
 
 def restore_drill(source: Path, restore_dir: Path) -> dict:
     """Restore one backup into an isolated path and verify the copied database."""
+    if source.is_symlink():
+        raise RuntimeError("backup source must not be a symbolic link")
     verify_database(source)
     source_hash = sha256(source)
+    if restore_dir.is_symlink():
+        raise RuntimeError("restore directory must not be a symbolic link")
     restore_dir.mkdir(parents=True, exist_ok=True)
+    if not restore_dir.is_dir() or restore_dir.is_symlink():
+        raise RuntimeError("restore directory must be a real directory")
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     destination = restore_dir / f"restore-{stamp}-{time.time_ns()}.sqlite3"
     partial = destination.with_suffix(".sqlite3.partial")
@@ -84,6 +90,7 @@ def restore_drill(source: Path, restore_dir: Path) -> dict:
         verify_database(partial)
         height = latest_height(partial)
         os.replace(partial, destination)
+        os.chmod(destination, 0o600)
     finally:
         partial.unlink(missing_ok=True)
     return {
