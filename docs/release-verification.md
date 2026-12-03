@@ -26,6 +26,6 @@ Run `gh attestation verify` for any additional file whose provenance you need to
 
 The current workflow creates and attests a canonical source archive. The environment inventory records the GitHub evidence runner; it is not evidence from an independent native builder. It does not establish reproducibility or prove that previously published native binaries correspond to this source archive. Those claims require a clean Ubuntu 24.04 build on an isolated host, comparison of output hashes, and a recorded independent result.
 
-`sbom.spdx.json` currently inventories the explorer's locked Python packages. A complete native dependency SBOM and reviewed operating-system runtime dependency list remain required before claiming complete dependency coverage.
+`sbom.spdx.json` inventories the explorer's locked Python packages. `native-source-sbom.spdx.json` inventories packages and manifests discoverable by pinned Syft in the checked-out source tree. It does not prove that every compiler input, system library, transitive C/C++ dependency, or runtime artifact is represented. A binary/runtime SBOM and reviewed operating-system dependency list remain required before claiming complete dependency coverage.
 
 Checksums and GitHub attestations do not replace a reviewed project license, third-party notices, wallet testing, or an external security audit.
