@@ -66,6 +66,21 @@ class BackupTests(unittest.TestCase):
             restore_drill(invalid, self.root / "restore-invalid")
         self.assertEqual(list((self.root / "restore-invalid").glob("*.sqlite3")), [])
 
+    def test_restore_drill_rejects_symbolic_link_paths(self):
+        source = backup(self.database, self.backup_dir, retain=14)
+        source_link = self.root / "backup-link.sqlite3"
+        source_link.symlink_to(source)
+        with self.assertRaisesRegex(RuntimeError, "source must not be a symbolic link"):
+            restore_drill(source_link, self.root / "restore-source-link")
+
+        real_restore = self.root / "real-restore"
+        real_restore.mkdir()
+        restore_link = self.root / "restore-link"
+        restore_link.symlink_to(real_restore, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "directory must not be a symbolic link"):
+            restore_drill(source, restore_link)
+        self.assertEqual(list(real_restore.iterdir()), [])
+
     @patch("xgtx_indexer_maintenance.urllib.request.urlopen")
     def test_health_rejects_boolean_height_and_non_object_json(self, urlopen):
         response = MagicMock()
