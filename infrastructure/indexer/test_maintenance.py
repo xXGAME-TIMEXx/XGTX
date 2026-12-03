@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 from pathlib import Path
 
-from xgtx_indexer_maintenance import MAX_HEALTH_RESPONSE_BYTES, backup, health, verify_database
+from xgtx_indexer_maintenance import MAX_HEALTH_RESPONSE_BYTES, backup, health, restore_drill, sha256, verify_database
 
 
 class BackupTests(unittest.TestCase):
@@ -45,6 +45,26 @@ class BackupTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             verify_database(self.root / "missing.sqlite3")
 
+    def test_restore_drill_is_isolated_private_and_preserves_data(self):
+        source = backup(self.database, self.backup_dir, retain=14)
+        result = restore_drill(source, self.root / "isolated-restore")
+        restored = Path(result["restored"])
+
+        self.assertNotEqual(restored, source)
+        self.assertEqual(result["sha256"], sha256(source))
+        self.assertEqual(result["height"], 123)
+        self.assertEqual(result["mode"], "0o600")
+        self.assertEqual(os.stat(restored).st_mode & 0o777, 0o600)
+        verify_database(restored)
+        self.assertEqual(list(restored.parent.glob("*.partial")), [])
+
+    def test_restore_drill_rejects_missing_snapshot_height(self):
+        invalid = self.root / "valid-sqlite-wrong-schema.sqlite3"
+        with sqlite3.connect(invalid) as connection:
+            connection.execute("CREATE TABLE unrelated(value TEXT)")
+        with self.assertRaisesRegex(RuntimeError, "snapshots table"):
+            restore_drill(invalid, self.root / "restore-invalid")
+        self.assertEqual(list((self.root / "restore-invalid").glob("*.sqlite3")), [])
 
     @patch("xgtx_indexer_maintenance.urllib.request.urlopen")
     def test_health_rejects_boolean_height_and_non_object_json(self, urlopen):
@@ -67,7 +87,6 @@ class BackupTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "exceeded 64 KiB"):
             health("http://127.0.0.1/health")
         response.read.assert_called_once_with(MAX_HEALTH_RESPONSE_BYTES + 1)
-
 
 
 if __name__ == "__main__":
