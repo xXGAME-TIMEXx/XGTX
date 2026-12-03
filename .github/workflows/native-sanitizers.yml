@@ -42,7 +42,7 @@ jobs:
           echo "$SOURCE_SHA256  source.tar.gz" | sha256sum --check
           mkdir source
           tar -xzf source.tar.gz -C source
-          test -x source/xgtx-source/tests/xgtx_exchange/run-tests.sh
+          test -f source/xgtx-source/tests/xgtx_exchange/run-tests.sh
 
       - name: Run exchange engine under ASan and UBSan
         shell: bash
