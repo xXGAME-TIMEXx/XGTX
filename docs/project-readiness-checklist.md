@@ -63,6 +63,8 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 
 ## Recorded evidence
 
+- [Native sanitizer testing](native-sanitizer-testing.md) — checksum-pinned ASan/UBSan build and complete CTest execution. Passing sanitizers cover exercised paths only and do not replace independent review or fuzzing.
+
 - [Clean native runtime evidence](native-runtime-evidence.md) — automated Ubuntu 24.04 build, executable hashes, dynamic-library inventory, and SPDX runtime SBOM. This is operator-controlled CI evidence, not an independent reproducible-build result.
 
 - [December 3, 2026 live app verification](https://xxgame-timexx.floot.app/status) — the public status page and read-only explorer were loaded from their production HTTPS URLs; indexed height, assets, pools, synchronization state, and the locked trading gates rendered successfully. The scheduled public-health workflow checks both surfaces every 30 minutes. This does not establish redundancy or independent monitoring.
