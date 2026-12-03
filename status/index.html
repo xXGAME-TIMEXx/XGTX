@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>XGTX public-beta status</title>
+  <style>
+    :root{font:16px/1.5 system-ui,sans-serif;color:#eef;background:#090a12}body{max-width:760px;margin:auto;padding:2rem}h1{margin-bottom:.25rem}.beta{color:#f6c85f}.card{border:1px solid #343650;border-radius:14px;padding:1rem;margin:1rem 0;background:#111321}.state{font-weight:700}.ok{color:#7ce38b}.bad{color:#ff8585}.unknown{color:#f6c85f}a{color:#8fb8ff}code{word-break:break-word}.warning{border-left:4px solid #f6c85f;padding-left:1rem}</style>
+</head>
+<body>
+  <h1>XGTX status</h1>
+  <p class="beta">Public beta · limited infrastructure</p>
+  <p class="warning">This page reports public endpoint reachability only. It does not prove chain finality, decentralization, wallet safety, liquidity, or availability of an independent second node.</p>
+  <section class="card">
+    <h2>Public indexer</h2>
+    <p id="indexer" class="state unknown">Checking…</p>
+    <p><a href="https://xgtxchain.com/indexer/health">Open the health response</a></p>
+  </section>
+  <section class="card">
+    <h2>Known limitations</h2>
+    <ul>
+      <li>The replacement explorer is not yet verified at a stable HTTPS URL.</li>
+      <li>Independent node, wallet, recovery, audit, and restore-drill evidence remains incomplete.</li>
+      <li>Never enter wallet credentials or recovery words into a status page or explorer.</li>
+    </ul>
+  </section>
+  <p><a href="https://github.com/xXGAME-TIMEXx/XGTX/actions/workflows/public-health.yml">Scheduled health history</a> · <a href="https://github.com/xXGAME-TIMEXx/XGTX/blob/main/docs/project-readiness-checklist.md">Readiness checklist</a> · <a href="https://github.com/xXGAME-TIMEXx/XGTX/security">Report a vulnerability privately</a></p>
+  <script>
+    const target=document.querySelector('#indexer');
+    const controller=new AbortController();
+    setTimeout(()=>controller.abort(),8000);
+    fetch('https://xgtxchain.com/indexer/health',{cache:'no-store',signal:controller.signal})
+      .then(r=>{if(!r.ok)throw new Error('HTTP '+r.status);return r.json()})
+      .then(data=>{if(data&&data.ok===true){target.className='state ok';target.textContent='Reachable (endpoint reports OK)'}else{throw new Error('Endpoint did not report OK')}})
+      .catch(()=>{target.className='state bad';target.textContent='Unavailable or browser check blocked — verify scheduled health history'});
+  </script>
+</body>
+</html>
