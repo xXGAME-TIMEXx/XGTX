@@ -102,8 +102,8 @@ def discover_credentials(setup_dir: Path) -> tuple[str, str]:
         raise OrderError(f"private setup directory not found: {setup_dir}")
     found: set[tuple[str, str]] = set()
     patterns = (
-        re.compile(r"^\\s*(?:rpc-login|--rpc-login)(?:=|\\s+)([^:\\s]+):([^\\s]+)\\s*$"),
-        re.compile(r"^\\s*XGTX_WALLET_RPC_LOGIN=([^:\\s]+):([^\\s]+)\\s*$"),
+        re.compile(r"^\s*(?:rpc-login|--rpc-login)(?:=|\s+)([^:\s]+):([^\s]+)\s*$"),
+        re.compile(r"^\s*XGTX_WALLET_RPC_LOGIN=([^:\s]+):([^\s]+)\s*$"),
     )
     for path in setup_dir.rglob("*"):
         try:
