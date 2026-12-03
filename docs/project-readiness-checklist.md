@@ -63,7 +63,7 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 
 ## Recorded evidence
 
-- [Native sanitizer testing](native-sanitizer-testing.md) — checksum-pinned ASan/UBSan build and complete CTest execution. Passing sanitizers cover exercised paths only and do not replace independent review or fuzzing.
+- [Native sanitizer testing](native-sanitizer-testing.md) — checksum-pinned ASan/UBSan execution of the custom exchange engine's 3,441-check regression suite. This focused gate does not cover carrier, consensus, wallet, networking, or third-party dependency paths and does not replace independent review or fuzzing.
 
 - [Clean native runtime evidence](native-runtime-evidence.md) — automated Ubuntu 24.04 build, executable hashes, dynamic-library inventory, and SPDX runtime SBOM. This is operator-controlled CI evidence, not an independent reproducible-build result.
 
