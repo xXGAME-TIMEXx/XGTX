@@ -23,6 +23,18 @@ jobs:
         shell: powershell
         run: .\windows-installer\Install-XGTX.ps1 -ValidateOnly
 
+      - name: Build and verify exact tester ZIP
+        shell: powershell
+        run: .\windows-installer\Build-TestPackage.ps1 -OutputDirectory .\installer-dist
+
+      - name: Upload tester ZIP and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xgtx-windows-installer-test-${{ github.sha }}
+          path: installer-dist/
+          if-no-files-found: error
+          retention-days: 14
+
   shell:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
