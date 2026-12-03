@@ -1,0 +1,86 @@
+name: Native sanitizer gate
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/native-sanitizers.yml"
+      - "docs/native-sanitizer-testing.md"
+      - "docs/readiness-dashboard.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  address-undefined:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SOURCE_SHA256: fa9d5f5f140afbdf09d0418f4aac8cec550243c81456f74f781c7bdf2c70d89b
+      SOURCE_URL: https://github.com/xXGAME-TIMEXx/XGTX/releases/download/v0.18.1.0-xgtx-p16/source.tar.gz
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:strict_string_checks=1:check_initialization_order=1
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+    steps:
+      - name: Check out sanitizer recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          timeout 300 sudo -E apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 update
+          timeout 600 sudo -E apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y --no-install-recommends \
+            build-essential cmake git pkg-config ca-certificates curl python3 \
+            libboost-chrono-dev libboost-date-time-dev libboost-filesystem-dev \
+            libboost-locale-dev libboost-program-options-dev libboost-regex-dev \
+            libboost-serialization-dev libboost-system-dev libboost-thread-dev \
+            libssl-dev libsodium-dev libunbound-dev libzmq3-dev libhidapi-dev \
+            libreadline-dev libunwind-dev libexpat1-dev libusb-1.0-0-dev
+
+      - name: Download and verify canonical source
+        run: |
+          curl --fail --location --retry 3 "$SOURCE_URL" --output source.tar.gz
+          echo "$SOURCE_SHA256  source.tar.gz" | sha256sum --check
+          mkdir source
+          tar -xzf source.tar.gz -C source
+          test -f source/xgtx-source/CMakeLists.txt
+
+      - name: Configure ASan and UBSan build
+        run: |
+          cmake -S source/xgtx-source -B build-sanitized \
+            -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+            -DBUILD_TESTS=ON \
+            -DSTATIC=OFF \
+            -DMANUAL_SUBMODULES=ON \
+            -DARCH=x86-64 \
+            -DNO_AES=ON \
+            -DUSE_DEVICE_TREZOR=OFF \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined"
+
+      - name: Build sanitized runtime and tests
+        run: cmake --build build-sanitized -j2
+
+      - name: Require discoverable native tests
+        run: |
+          ctest --test-dir build-sanitized -N | tee sanitizer-test-list.txt
+          count="$(sed -n 's/^Total Tests: //p' sanitizer-test-list.txt)"
+          test -n "$count"
+          test "$count" -gt 0
+
+      - name: Run native tests under ASan and UBSan
+        run: ctest --test-dir build-sanitized --output-on-failure --timeout 300
+
+      - name: Upload sanitizer test inventory
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xgtx-native-sanitizer-inventory-${{ github.sha }}
+          path: sanitizer-test-list.txt
+          if-no-files-found: warn
+          retention-days: 30
