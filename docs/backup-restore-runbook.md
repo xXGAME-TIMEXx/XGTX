@@ -22,6 +22,23 @@ This runbook covers the public indexer database and configuration evidence. Wall
 
 Never include deploy keys, RPC passwords, environment files, wallet files, recovery words, or unredacted logs in the backup evidence.
 
+## Automated isolated restore check
+
+The maintenance command can create a fresh backup and immediately verify an isolated restore copy without replacing production data:
+
+```bash
+sudo -u xgtx-indexer python3 /opt/xgtx-indexer/xgtx_indexer_maintenance.py \
+  --database /var/lib/xgtx-indexer/index.sqlite3 \
+  --backup-dir /var/backups/xgtx-indexer/data \
+  --retain 14 \
+  --health-url http://127.0.0.1:48400/health \
+  --restore-drill-dir /var/backups/xgtx-indexer/restore-drill
+```
+
+The JSON result records the source and restored paths, SHA-256, byte size, restored maximum snapshot height, and file mode. Treat the check as failed unless the hashes match, SQLite integrity passes, the snapshot height is a non-negative integer, and the restored copy is mode `0600`.
+
+This automated check verifies copy integrity and a representative read-only query. It does not start a second indexer process, prove that the upstream chain is current, authorize production replacement, or replace the independent startup/shutdown drill below. Remove the temporary restored copy after recording approved evidence; do not automate deletion of the source backup.
+
 ## Restore drill
 
 1. Stop or isolate the test indexer. Do not replace production data during a drill.
