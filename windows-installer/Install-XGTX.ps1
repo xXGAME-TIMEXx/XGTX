@@ -42,15 +42,17 @@ function Assert-Package {
     if ($RuntimeSha256 -notmatch '^[0-9a-f]{64}$' -or $WalletUiSha256 -notmatch '^[0-9a-f]{64}$') {
         throw 'Embedded release checksums are invalid.'
     }
-    $tokens = $null
-    $parseErrors = $null
-    $null = [System.Management.Automation.Language.Parser]::ParseFile(
-        (Join-Path $PSScriptRoot 'Install-XGTX.ps1'),
-        [ref]$tokens,
-        [ref]$parseErrors
-    )
-    if ($parseErrors.Count -gt 0) {
-        throw "PowerShell syntax validation failed: $($parseErrors[0].Message)"
+    foreach ($scriptName in @('Install-XGTX.ps1', 'Uninstall-XGTX.ps1')) {
+        $tokens = $null
+        $parseErrors = $null
+        $null = [System.Management.Automation.Language.Parser]::ParseFile(
+            (Join-Path $PSScriptRoot $scriptName),
+            [ref]$tokens,
+            [ref]$parseErrors
+        )
+        if ($parseErrors.Count -gt 0) {
+            throw "PowerShell syntax validation failed for ${scriptName}: $($parseErrors[0].Message)"
+        }
     }
 }
 
