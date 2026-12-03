@@ -1,10 +1,13 @@
+import io
 import os
 import tempfile
 import unittest
 from pathlib import Path
 
 from tools.xgtx_desktop_swap import (
+    MAX_RPC_RESPONSE_BYTES,
     OrderError,
+    decode_rpc_response,
     discover_credentials,
     require_loopback,
     validate_order,
@@ -68,6 +71,32 @@ class DesktopSwapOrderTests(unittest.TestCase):
         with self.assertRaises(OrderError):
             validate_order(value)
 
+    def test_rejects_excessive_expiry_window(self):
+        value = order()
+        value["quote"]["expiresAfterHeight"] = 1101
+        value["walletRpc"]["params"]["deadline_window"] = 1001
+        with self.assertRaises(OrderError):
+            validate_order(value)
+
+    def test_rejects_same_asset_pair(self):
+        value = order()
+        value["walletRpc"]["params"]["other"] = A
+        with self.assertRaises(OrderError):
+            validate_order(value)
+
+    def test_rejects_noncanonical_atomic_amount(self):
+        value = order()
+        value["quote"]["amountInAtomic"] = "01000"
+        value["walletRpc"]["params"]["quantity"] = "01000"
+        with self.assertRaises(OrderError):
+            validate_order(value)
+
+    def test_rejects_zero_pool(self):
+        value = order()
+        value["quote"]["poolId"] = A
+        with self.assertRaises(OrderError):
+            validate_order(value)
+
     def test_discovers_one_private_login(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / "wallet.conf"
@@ -100,6 +129,23 @@ class DesktopSwapOrderTests(unittest.TestCase):
             require_loopback("https://wallet.example.com")
         with self.assertRaises(OrderError):
             require_loopback("http://127.0.0.1:48190?password=secret")
+        with self.assertRaises(OrderError):
+            require_loopback("http://user:secret@127.0.0.1:48190")
+
+    def test_decodes_bounded_rpc_object(self):
+        self.assertEqual(decode_rpc_response(io.BytesIO(b'{"result":{}}')), {"result": {}})
+
+    def test_rejects_oversized_rpc_response(self):
+        with self.assertRaises(RuntimeError):
+            decode_rpc_response(io.BytesIO(b"x" * (MAX_RPC_RESPONSE_BYTES + 1)))
+
+    def test_rejects_non_object_rpc_response(self):
+        with self.assertRaises(RuntimeError):
+            decode_rpc_response(io.BytesIO(b"[]"))
+
+    def test_rejects_invalid_utf8_rpc_response(self):
+        with self.assertRaises(RuntimeError):
+            decode_rpc_response(io.BytesIO(b"\xff"))
 
 
 if __name__ == "__main__":
