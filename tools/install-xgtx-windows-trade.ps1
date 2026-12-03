@@ -6,7 +6,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
 $Distro = 'Ubuntu-24.04'
-$ExpectedBlob = '3435fcb9ac2d791e172957ea23d58d5edf699147'
+$ExpectedBlob = '29db8fbd7c34e325297d93021de6de9ab288ca86'
 $ApiUrl = 'https://api.github.com/repos/xXGAME-TIMEXx/XGTX/contents/tools/xgtx_desktop_swap.py?ref=main'
 
 if (-not [Environment]::Is64BitOperatingSystem) {
