@@ -7,7 +7,7 @@ Last repository review: December 3, 2026. This page tracks evidence, not optimis
 | Repository security | Partial | Branch rules, CodeQL, secret scanning, dependency alerts, remediation record | External full-scope audit |
 | Windows installation | Candidate | Draft PR #28 and automated Windows/Linux validation | Clean independent Windows test and recovery test |
 | Wallet behavior | Partial | Operator tests and independent test runbook | Independent create/restore/send/failure evidence |
-| Release provenance | Partial | Source archive evidence, SPDX Python/native-source inventories, clean Ubuntu runtime build with binary SBOM, GitHub tag attestations | Independent rebuild comparison and signed release decision |
+| Release provenance | Partial | Source archive evidence, SPDX Python/native-source inventories, clean Ubuntu runtime build with binary SBOM, ASan/UBSan native-test gate, GitHub tag attestations | Independent rebuild comparison and signed release decision |
 | Public indexer | Partial | HTTPS health endpoint, scheduled monitor, maintenance backup code | Recorded isolated restore drill and independent-network checks |
 | Explorer | Partial | Live read-only explorer at `https://xxgame-timexx.floot.app/explorer`, verified December 3, 2026 and covered by the scheduled monitor | Independent monitoring and infrastructure redundancy |
 | Network resilience | Blocked | One known operator-controlled public peer | Independently operated second node in another provider/region |
