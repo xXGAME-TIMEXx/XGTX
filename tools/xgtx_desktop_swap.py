@@ -97,6 +97,33 @@ def load_order(path: Path) -> dict[str, Any]:
     return validate_order(raw)
 
 
+def discover_credentials(setup_dir: Path) -> tuple[str, str]:
+    if not setup_dir.is_dir():
+        raise OrderError(f"private setup directory not found: {setup_dir}")
+    found: set[tuple[str, str]] = set()
+    patterns = (
+        re.compile(r"^\\s*(?:rpc-login|--rpc-login)(?:=|\\s+)([^:\\s]+):([^\\s]+)\\s*$"),
+        re.compile(r"^\\s*XGTX_WALLET_RPC_LOGIN=([^:\\s]+):([^\\s]+)\\s*$"),
+    )
+    for path in setup_dir.rglob("*"):
+        try:
+            if not path.is_file() or path.stat().st_size > 65536:
+                continue
+            if path.stat().st_mode & 0o077:
+                continue
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        for line in text.splitlines():
+            for pattern in patterns:
+                match = pattern.fullmatch(line)
+                if match:
+                    found.add((match.group(1), match.group(2)))
+    if len(found) != 1:
+        raise OrderError("could not identify exactly one private wallet RPC login in the local setup")
+    return next(iter(found))
+
+
 def require_loopback(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "http" or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
@@ -206,12 +233,17 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("order", type=Path, help="JSON order exported by the XGTX Chain app")
     parser.add_argument("--rpc-url", default="http://127.0.0.1:48190")
-    parser.add_argument("--rpc-user", default="xgtx")
+    parser.add_argument("--rpc-user", help="wallet RPC username; omit to read the private local setup")
+    parser.add_argument("--setup-dir", type=Path, default=Path.home() / "xgtx-local-setup")
     args = parser.parse_args(argv)
     try:
         order = load_order(args.order)
-        password = getpass.getpass("Local wallet RPC password: ")
-        return run(order, WalletRpc(args.rpc_url, args.rpc_user, password))
+        if args.rpc_user:
+            username = args.rpc_user
+            password = getpass.getpass("Local wallet RPC password: ")
+        else:
+            username, password = discover_credentials(args.setup_dir)
+        return run(order, WalletRpc(args.rpc_url, username, password))
     except (OrderError, RuntimeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
