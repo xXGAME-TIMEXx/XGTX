@@ -46,4 +46,6 @@ bash -n install-xgtx-wsl.sh first-run.sh
 
 Before publication, test on a clean supported Windows x86_64 computer with no WSL installation, and separately on a computer with an existing WSL distribution that must remain untouched. Record administrator prompt, restart/resume, archive verification, fresh-wallet creation, recovery into a separate disposable wallet path, node synchronization, fee preview, send, clean shutdown, and uninstall/recovery behavior.
 
+The pull-request workflow builds an exact `XGTX-Windows-Installer-Test.zip`, verifies its approved file list, creates `SHA256SUMS`, and retains both as a short-lived GitHub Actions artifact. This artifact is for the named test only; it is not a public release.
+
 Do not publish this candidate or describe it as one-click until those clean-machine tests pass.
