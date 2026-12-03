@@ -106,6 +106,32 @@ class IndexerTests(unittest.TestCase):
         self.assertTrue(self.indexer.record(state(tip="6" * 64), 1010))
         self.assertEqual(len(self.indexer.market_history(TOKEN)), 2)
 
+    def test_validation_rejects_malformed_shapes_and_unbounded_values(self):
+        with self.assertRaisesRegex(ValueError, "must be an object"):
+            validate_state([])
+        invalid = state(); invalid["assets"][1] = "not-an-object"
+        with self.assertRaisesRegex(ValueError, "invalid asset"):
+            validate_state(invalid)
+        invalid = state(); invalid["pools"][0] = []
+        with self.assertRaisesRegex(ValueError, "invalid pool"):
+            validate_state(invalid)
+        invalid = state(); invalid["synchronized"] = "false"
+        with self.assertRaisesRegex(ValueError, "synchronization"):
+            validate_state(invalid)
+        invalid = state(); invalid["assets"][1]["supply"] = "9" * 79
+        with self.assertRaisesRegex(ValueError, "atomic amount"):
+            validate_state(invalid)
+        invalid = state(); invalid["pools"][0]["reserve_a"] = "9" * 79
+        with self.assertRaisesRegex(ValueError, "pool amount"):
+            validate_state(invalid)
+        invalid = state(); invalid["lp_fee_bps"] = 10001
+        with self.assertRaisesRegex(ValueError, "outside allowed range"):
+            validate_state(invalid)
+        invalid = state(); invalid["peers"] = True
+        with self.assertRaisesRegex(ValueError, "network metric"):
+            validate_state(invalid)
+
+
     def test_validation_rejects_wrong_chain_and_unknown_pool_asset(self):
         wrong = state(); wrong["chain"] = "f" * 64
         with self.assertRaises(ValueError): validate_state(wrong)
