@@ -20,6 +20,8 @@ def sha256(path: Path) -> str:
 
 
 def verify_database(database: Path) -> None:
+    if database.is_symlink():
+        raise RuntimeError("database must not be a symbolic link")
     if not database.is_file():
         raise RuntimeError(f"database does not exist: {database}")
     uri = f"file:{database.resolve().as_posix()}?mode=ro"
@@ -45,7 +47,12 @@ def backup(database: Path, backup_dir: Path, retain: int) -> Path:
     if retain < 1 or retain > 365:
         raise ValueError("retain must be between 1 and 365")
     verify_database(database)
-    backup_dir.mkdir(parents=True, exist_ok=True)
+    if backup_dir.is_symlink():
+        raise RuntimeError("backup directory must not be a symbolic link")
+    backup_dir.mkdir(parents=True, mode=0o700, exist_ok=True)
+    if not backup_dir.is_dir() or backup_dir.is_symlink():
+        raise RuntimeError("backup directory must be a real directory")
+    os.chmod(backup_dir, 0o700)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     destination = backup_dir / f"index-{stamp}-{time.time_ns()}.sqlite3"
     partial = destination.with_suffix(".sqlite3.partial")
