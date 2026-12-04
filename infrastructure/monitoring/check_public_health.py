@@ -10,10 +10,19 @@ import urllib.request
 MAX_RESPONSE_BYTES = 1024 * 1024
 
 
+def https_origin(url: str) -> tuple[str, int]:
+    parsed = urllib.parse.urlparse(url)
+    if parsed.scheme != "https" or parsed.hostname is None:
+        raise ValueError("public health URLs must use HTTPS with a hostname")
+    return parsed.hostname.lower(), parsed.port or 443
+
+
 class HTTPSRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urllib.parse.urlparse(newurl).scheme != "https":
             raise RuntimeError("public health redirects must use HTTPS")
+        if https_origin(req.full_url) != https_origin(newurl):
+            raise RuntimeError("public health redirects must remain on the original HTTPS origin")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -21,6 +30,8 @@ def fetch(url: str, timeout: float, allow_http: bool = False) -> tuple[int, byte
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme not in ({"http", "https"} if allow_http else {"https"}):
         raise ValueError("public health URLs must use HTTPS")
+    if parsed.hostname is None or parsed.username is not None or parsed.password is not None:
+        raise ValueError("public health URLs must have a hostname and no embedded credentials")
     request = urllib.request.Request(
         url,
         headers={"Accept": "application/json,text/html;q=0.8", "User-Agent": "XGTX-health-monitor/1"},

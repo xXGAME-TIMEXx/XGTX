@@ -1,6 +1,7 @@
 import json
 import threading
 import unittest
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from check_public_health import HTTPSRedirectHandler, check_indexer, check_site
@@ -75,8 +76,28 @@ class PublicHealthTests(unittest.TestCase):
     def test_rejects_https_redirect_to_http(self):
         with self.assertRaisesRegex(RuntimeError, "redirects must use HTTPS"):
             HTTPSRedirectHandler().redirect_request(
-                None, None, 302, "Found", {}, self.base
+                urllib.request.Request("https://example.com/health"),
+                None,
+                302,
+                "Found",
+                {},
+                self.base,
             )
+
+    def test_rejects_cross_origin_https_redirect(self):
+        with self.assertRaisesRegex(RuntimeError, "original HTTPS origin"):
+            HTTPSRedirectHandler().redirect_request(
+                urllib.request.Request("https://example.com/health"),
+                None,
+                302,
+                "Found",
+                {},
+                "https://other.example/health",
+            )
+
+    def test_rejects_urls_with_embedded_credentials(self):
+        with self.assertRaisesRegex(ValueError, "no embedded credentials"):
+            check_site("https://user:password@example.com/", 2)
 
     def test_public_checks_require_https(self):
         with self.assertRaises(ValueError):
