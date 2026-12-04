@@ -35,6 +35,13 @@ class BackupTests(unittest.TestCase):
             )
         self.assertEqual(list(self.backup_dir.glob("*.partial")), [])
 
+    def test_installer_creates_private_backup_directory(self):
+        installer = Path(__file__).with_name("install-production.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "install -d -o xgtx-indexer -g xgtx-indexer -m 0700 /var/backups/xgtx-indexer/data",
+            installer,
+        )
+
     def test_retention_keeps_requested_number(self):
         for _ in range(4):
             backup(self.database, self.backup_dir, retain=2)
