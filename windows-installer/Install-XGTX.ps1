@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $Distro = 'Ubuntu-24.04'
-$InstallerVersion = '2026.12.03-preview2'
+$InstallerVersion = '2026.12.04-preview3'
 $RuntimeSha256 = '98884185e10bb09f8cdcd3bd55f5839129ab320168be33409164f7aea0624040'
 $WalletUiSha256 = '8fae9db92c577331fc72dd5f517e87a56d1786eb01e0bf3e5b5bf92a5606019d'
 $RequiredFiles = @(
@@ -17,6 +17,8 @@ $RequiredFiles = @(
     'Uninstall-XGTX.ps1',
     'install-xgtx-wsl.sh',
     'first-run.sh',
+    'xgtx-chain-launch.sh',
+    'XGTX-Chain.ico',
     'TEST-REPORT.md'
 )
 $StateRoot = Join-Path $env:LOCALAPPDATA 'XGTX\Installer'
@@ -150,23 +152,32 @@ function Install-LinuxPayload {
     }
 }
 
-function New-Shortcut([string]$Name, [string]$LinuxCommand) {
+function New-Shortcut([string]$Name, [string]$LinuxCommand, [string]$IconPath) {
     $desktop = [Environment]::GetFolderPath('Desktop')
     $shell = New-Object -ComObject WScript.Shell
     $shortcut = $shell.CreateShortcut((Join-Path $desktop "$Name.lnk"))
     $shortcut.TargetPath = "$env:WINDIR\System32\wsl.exe"
     $shortcut.Arguments = "-d $Distro -- bash -lc `"$LinuxCommand`""
     $shortcut.WorkingDirectory = $desktop
+    if ($IconPath -and (Test-Path -LiteralPath $IconPath -PathType Leaf)) {
+        $shortcut.IconLocation = "$IconPath,0"
+    }
     $shortcut.Save()
 }
 
 function Install-Shortcuts {
-    Write-Step 'Creating XGTX desktop shortcuts'
-    New-Shortcut 'XGTX Wallet Setup' '~/xgtx-installer/first-run.sh; printf "\nPress Enter to close..."; read _'
-    New-Shortcut 'XGTX 1 - Start Node' 'if [ -x ~/xgtx-local-setup/start-node.sh ]; then exec ~/xgtx-local-setup/start-node.sh; else echo "Run XGTX Wallet Setup first."; read _; fi'
-    New-Shortcut 'XGTX 2 - Open Wallet' 'if [ -x ~/xgtx-local-setup/start-wallet.sh ]; then exec ~/xgtx-local-setup/start-wallet.sh; else echo "Run XGTX Wallet Setup first."; read _; fi'
-    New-Shortcut 'XGTX 3 - Open Interface' 'if [ -x ~/xgtx-local-setup/start-interface.sh ]; then exec ~/xgtx-local-setup/start-interface.sh; else echo "Run XGTX Wallet Setup first."; read _; fi'
+    Write-Step 'Creating the XGTX Chain desktop app'
     $desktop = [Environment]::GetFolderPath('Desktop')
+    @(
+        'XGTX Wallet Setup.lnk',
+        'XGTX 1 - Start Node.lnk',
+        'XGTX 2 - Open Wallet.lnk',
+        'XGTX 3 - Open Interface.lnk',
+        'XGTX - Start Background Mining.cmd'
+    ) | ForEach-Object {
+        Remove-Item -LiteralPath (Join-Path $desktop $_) -Force -ErrorAction SilentlyContinue
+    }
+    New-Shortcut 'XGTX Chain' '~/xgtx-installer/xgtx-chain-launch.sh' (Join-Path $StateRoot 'XGTX-Chain.ico')
     Copy-Item -LiteralPath (Join-Path $StateRoot 'TEST-REPORT.md') `
         -Destination (Join-Path $desktop 'XGTX Test Report.md') -Force
 }
@@ -197,7 +208,7 @@ try {
     Install-Shortcuts
     Write-Host ''
     Write-Host 'XGTX installation or repair completed.' -ForegroundColor Green
-    Write-Host 'Double-click "XGTX Wallet Setup" on the desktop to create or recover a disposable wallet.'
+    Write-Host 'Double-click "XGTX Chain" on the desktop. It securely sets up or unlocks the wallet, starts the node, and opens the app.'
     Write-Host 'Keep recovery words private and offline. Never send them to support or paste them into a website.'
 }
 finally {

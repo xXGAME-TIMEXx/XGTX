@@ -32,6 +32,8 @@ $desktop = [Environment]::GetFolderPath('Desktop')
     'XGTX 1 - Start Node.lnk',
     'XGTX 2 - Open Wallet.lnk',
     'XGTX 3 - Open Interface.lnk',
+    'XGTX Chain.lnk',
+    'XGTX - Start Background Mining.cmd',
     'XGTX Test Report.md'
 ) | ForEach-Object {
     Remove-Item -LiteralPath (Join-Path $desktop $_) -Force -ErrorAction SilentlyContinue

@@ -8,11 +8,11 @@ This folder is a **test candidate**, not a published or independently validated 
 2. Double-click `Install-XGTX.cmd`.
 3. Approve the Windows administrator prompt.
 4. Restart only if Windows requires it. The installer registers a one-time resume command and continues after the same user signs back in.
-5. Double-click `XGTX Wallet Setup` on the desktop and create or recover a **disposable test wallet**.
+5. Double-click the branded `XGTX Chain` desktop app. On first use it creates or recovers a **disposable test wallet**; afterward the same icon starts the node, securely unlocks the wallet, and opens the local app.
 
 Windows controls the administrator prompt and restart; they cannot safely be hidden. Wallet password and recovery-word entry remain interactive by design and are never handled by the installer.
 
-After wallet setup, start the three desktop shortcuts in numerical order. The node must synchronize before balances or transactions are treated as reliable.
+The node starts quietly in the background. Wallet-password entry remains visible and interactive by design. The local app opens after wallet RPC is ready. The node must synchronize before balances or transactions are treated as reliable.
 
 Complete the copied `XGTX Test Report.md` without including secrets. `Uninstall-XGTX.cmd` removes program files and shortcuts while preserving Ubuntu and wallet data.
 

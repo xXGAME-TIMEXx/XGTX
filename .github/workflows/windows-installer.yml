@@ -44,4 +44,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate Linux payload syntax
-        run: bash -n windows-installer/install-xgtx-wsl.sh windows-installer/first-run.sh
+        run: bash -n windows-installer/install-xgtx-wsl.sh windows-installer/first-run.sh windows-installer/xgtx-chain-launch.sh
+
+      - name: Test consolidated launcher and icon package
+        run: python3 -m unittest windows-installer/test_windows_installer_consolidation.py -v

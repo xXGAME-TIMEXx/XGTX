@@ -12,6 +12,8 @@ $Files = @(
     'Uninstall-XGTX.ps1',
     'install-xgtx-wsl.sh',
     'first-run.sh',
+    'xgtx-chain-launch.sh',
+    'XGTX-Chain.ico',
     'TEST-REPORT.md',
     'README.md'
 )

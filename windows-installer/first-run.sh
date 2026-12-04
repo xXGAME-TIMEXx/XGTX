@@ -56,12 +56,8 @@ python3 "$wallet_ui/setup-local.py" \
 
 cat <<'EOF'
 
-Wallet setup completed.
-
-Use the desktop shortcuts in numerical order:
-  XGTX 1 - Start Node
-  XGTX 2 - Open Wallet
-  XGTX 3 - Open Interface
+Wallet setup completed. XGTX Chain will now start the node, request your wallet
+password locally, and open the app from the single desktop shortcut.
 
 The node must synchronize before balances and transactions are reliable.
 Never share the interface session link, wallet password, or recovery words.

@@ -91,6 +91,7 @@ rm -rf "$install_root/runtime.new" "$install_root/wallet-ui.new"
 
 install -d -m 0700 -o "$user_name" -g "$user_name" "$user_home/xgtx-installer"
 install -m 0700 -o "$user_name" -g "$user_name" "$package_dir/first-run.sh" "$user_home/xgtx-installer/first-run.sh"
+install -m 0700 -o "$user_name" -g "$user_name" "$package_dir/xgtx-chain-launch.sh" "$user_home/xgtx-installer/xgtx-chain-launch.sh"
 printf '%s\n' "$installer_version" > "$state_file"
 chmod 0644 "$state_file"
 
