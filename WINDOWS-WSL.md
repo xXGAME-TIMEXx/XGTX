@@ -181,6 +181,40 @@ Write-Host 'Created three XGTX desktop shortcuts.'
 
 After stopping the existing services, start shortcuts in numerical order, waiting for synchronization and wallet startup as above. Open the newly printed session link from shortcut 3. Do not start duplicate instances. These shortcuts open the wallet configured in your local setup, not somebody else's treasury wallet. Shortcut startup was tested with the example username; home-directory discovery is a portability adjustment.
 
+## 8. Install the guided trade shortcut
+
+After the node, wallet, and interface work manually, open **Windows PowerShell**
+and run:
+
+```powershell
+$installer = "$env:TEMP\\install-xgtx-windows-trade.ps1"
+Invoke-WebRequest "https://raw.githubusercontent.com/xXGAME-TIMEXx/XGTX/main/tools/install-xgtx-windows-trade.ps1" -OutFile $installer
+powershell -NoLogo -NoProfile -ExecutionPolicy Bypass -File $installer
+```
+
+The installer verifies the downloaded desktop signer against its pinned Git blob
+before installing it. It creates **XGTX 4 - Trade XGTX** on the Windows desktop.
+It does not start services, copy a wallet, expose RPC, read recovery words, or
+enable an incompatible exchange build.
+
+To prepare a trade, request a ready quote in the XGTX Chain app and select
+**Prepare desktop order**. Start shortcuts 1 and 2, wait for synchronization,
+then open shortcut 4 and choose the downloaded JSON order. The local signer:
+
+1. rejects a changed, malformed, expired, or direct-relay order;
+2. obtains authenticated wallet RPC credentials only from the private local
+   setup and refuses credential files accessible to other Linux users;
+3. displays the wallet, chain height, pool, direction, input, expected output,
+   minimum output, slippage, and expiry;
+4. asks for a maximum native fee and the word `DRAFT`;
+5. creates a locally signed draft without relaying it;
+6. displays the transaction fee, deadline, draft ID, and minimum output; and
+7. broadcasts only after the exact `RELAY <draft suffix>` confirmation.
+
+If the app says the network is not ready, do not export or sign an order. A
+successful broadcast is not a confirmed trade; keep the node and wallet running
+and confirm inclusion on-chain.
+
 ## Stop and restart
 
 Press Ctrl+C in the interface terminal first, then the wallet terminal. Wait for `Successfully saved`. Finally press Ctrl+C in the node terminal and wait for shutdown. Start node, wallet and interface in that order next time. Sleeping or shutting down Windows interrupts the local services.

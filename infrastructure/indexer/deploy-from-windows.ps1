@@ -10,6 +10,7 @@ if (-not (Test-Path $key)) {
 
 $files = @(
     "xgtx_indexer.py",
+    "xgtx_quote.py",
     "xgtx_indexer_maintenance.py",
     "xgtx-indexer.service",
     "xgtx-indexer-maintenance.service",

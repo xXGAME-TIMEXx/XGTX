@@ -1,0 +1,28 @@
+name: Desktop trade safety
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop-signer:
+    name: Validate desktop signer safety gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+
+      - name: Compile signer and tests
+        run: python3 -m py_compile tools/xgtx_desktop_swap.py tools/test_xgtx_desktop_swap.py
+
+      - name: Run adversarial signer tests
+        run: python3 -m unittest -v tools.test_xgtx_desktop_swap

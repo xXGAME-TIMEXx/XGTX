@@ -22,6 +22,8 @@ independent security audit, legal advice, or a staffed operations team.
 
 ## Detection and declaration
 
+The scheduled public-health workflow checks the indexer health endpoint, the project site, the live XGTX status page, and the live read-only asset explorer every 30 minutes. Page checks require expected XGTX content rather than accepting an arbitrary HTTP 200 response.
+
 Automated GitHub health checks are supporting evidence, not proof of root cause.
 Confirm an alert from a second network or trusted system before declaring a
 public outage when possible. Record:

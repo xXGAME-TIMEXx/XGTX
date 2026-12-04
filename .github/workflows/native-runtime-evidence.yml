@@ -1,0 +1,119 @@
+name: Clean native runtime evidence
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/native-runtime-evidence.yml"
+      - "docs/native-runtime-evidence.md"
+      - "docs/readiness-dashboard.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-runtime-evidence:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      SOURCE_SHA256: fa9d5f5f140afbdf09d0418f4aac8cec550243c81456f74f781c7bdf2c70d89b
+      SOURCE_URL: https://github.com/xXGAME-TIMEXx/XGTX/releases/download/v0.18.1.0-xgtx-p16/source.tar.gz
+    steps:
+      - name: Check out evidence recipe
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned build dependencies
+        timeout-minutes: 15
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          timeout 300 sudo -E apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 update
+          timeout 600 sudo -E apt-get -o Acquire::Retries=3 -o Dpkg::Use-Pty=0 install -y --no-install-recommends \
+            build-essential cmake git pkg-config ca-certificates curl python3 \
+            libboost-chrono-dev libboost-date-time-dev libboost-filesystem-dev \
+            libboost-locale-dev libboost-program-options-dev libboost-regex-dev \
+            libboost-serialization-dev libboost-system-dev libboost-thread-dev \
+            libssl-dev libsodium-dev libunbound-dev libzmq3-dev libhidapi-dev \
+            libreadline-dev libunwind-dev libexpat1-dev libusb-1.0-0-dev
+
+      - name: Download and verify canonical release source
+        run: |
+          curl --fail --location --retry 3 "$SOURCE_URL" --output source.tar.gz
+          echo "$SOURCE_SHA256  source.tar.gz" | sha256sum --check
+          mkdir source
+          tar -xzf source.tar.gz -C source
+          test -f source/xgtx-source/CMakeLists.txt
+
+      - name: Configure clean Ubuntu 24.04 build
+        run: |
+          cmake -S source/xgtx-source -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTS=OFF \
+            -DSTATIC=OFF \
+            -DMANUAL_SUBMODULES=ON \
+            -DARCH=x86-64 \
+            -DNO_AES=ON \
+            -DUSE_DEVICE_TREZOR=OFF
+
+      - name: Build native runtime
+        run: cmake --build build -j2
+
+      - name: Collect runtime and dependency evidence
+        run: |
+          mkdir -p runtime-evidence/bin runtime-evidence/metadata
+          find build/bin -maxdepth 1 -type f -executable -print0 | \
+            while IFS= read -r -d '' file; do
+              cp "$file" runtime-evidence/bin/
+            done
+          test -x runtime-evidence/bin/xgtxd
+          test -x runtime-evidence/bin/xgtx-wallet-cli
+          test -x runtime-evidence/bin/xgtx-wallet-rpc
+          (
+            cd runtime-evidence
+            find bin -maxdepth 1 -type f -print0 | sort -z | xargs -0 sha256sum
+          ) > runtime-evidence/SHA256SUMS
+          for file in runtime-evidence/bin/*; do
+            name="$(basename "$file")"
+            file "$file" > "runtime-evidence/metadata/$name.file.txt"
+            ldd "$file" > "runtime-evidence/metadata/$name.ldd.txt" || true
+            "$file" --version > "runtime-evidence/metadata/$name.version.txt" 2>&1 || true
+          done
+          dpkg-query -W -f='${binary:Package}\t${Version}\n' | sort \
+            > runtime-evidence/metadata/ubuntu-packages.tsv
+          printf '%s\n' "$GITHUB_SHA" > runtime-evidence/metadata/evidence-recipe-commit.txt
+          printf '%s\n' "$SOURCE_SHA256" > runtime-evidence/metadata/source-archive-sha256.txt
+
+      - name: Generate runtime SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: runtime-evidence
+          format: spdx-json
+          output-file: runtime-evidence/runtime-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Validate evidence bundle
+        run: |
+          (cd runtime-evidence && sha256sum --check SHA256SUMS)
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          path = Path("runtime-evidence/runtime-sbom.spdx.json")
+          data = json.loads(path.read_text(encoding="utf-8"))
+          if data.get("spdxVersion") != "SPDX-2.3":
+              raise SystemExit("runtime SBOM is not SPDX 2.3")
+          if not isinstance(data.get("packages"), list):
+              raise SystemExit("runtime SBOM packages array is missing")
+          print(f"validated runtime SBOM with {len(data['packages'])} packages")
+          PY
+
+      - name: Upload clean runtime evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xgtx-clean-runtime-evidence-${{ github.sha }}
+          path: runtime-evidence/
+          if-no-files-found: error
+          retention-days: 30

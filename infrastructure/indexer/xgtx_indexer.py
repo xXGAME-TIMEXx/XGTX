@@ -17,6 +17,8 @@ from decimal import Decimal, getcontext
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from xgtx_quote import quote as build_quote
+
 getcontext().prec = 80
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MAX_SOURCE_RESPONSE_BYTES = 8_000_000
@@ -296,6 +298,18 @@ class API(BaseHTTPRequestHandler):
             elif parsed.path == "/v1/summary":
                 latest = self.indexer.latest()
                 self.send_json(200 if latest else 503, latest or {"error": "no snapshots recorded"})
+            elif parsed.path == "/v1/quote":
+                latest = self.indexer.latest()
+                if latest is None:
+                    self.send_json(503, {"error": "no snapshots recorded"})
+                else:
+                    self.send_json(200, build_quote(
+                        latest,
+                        params.get("input_asset", [""])[0],
+                        params.get("output_asset", [""])[0],
+                        params.get("amount_in", [""])[0],
+                        int(params.get("slippage_bps", ["50"])[0]),
+                    ))
             elif parsed.path == "/v1/history":
                 self.send_json(200, {"asset_id": params.get("asset_id", [""])[0], "samples": self.indexer.market_history(
                     params.get("asset_id", [""])[0], int(params.get("limit", ["500"])[0]))})

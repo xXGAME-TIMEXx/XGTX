@@ -38,9 +38,9 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 
 ## Public infrastructure
 
-- [ ] Explorer and indexer are available through stable HTTPS URLs.
+- [x] Explorer and indexer are available through stable HTTPS URLs.
 - [ ] Indexer, explorer, and public API have redundancy, backups, rate limits, and restore tests.
-- [ ] A public status page and incident-response process exist.
+- [x] A public status page and incident-response process exist.
 - [ ] Logs and metrics avoid secrets and personal data.
 - [ ] Database backup retention and restoration are tested.
 
@@ -63,6 +63,13 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 
 ## Recorded evidence
 
+- [Native sanitizer testing](native-sanitizer-testing.md) — checksum-pinned ASan/UBSan execution of the custom exchange engine's 3,441-check regression suite. This focused gate does not cover carrier, consensus, wallet, networking, or third-party dependency paths and does not replace independent review or fuzzing.
+
+- [Clean native runtime evidence](native-runtime-evidence.md) — automated Ubuntu 24.04 build, executable hashes, dynamic-library inventory, and SPDX runtime SBOM. This is operator-controlled CI evidence, not an independent reproducible-build result.
+
+- [December 3, 2026 live app verification](https://xxgame-timexx.floot.app/status) — the public status page and read-only explorer were loaded from their production HTTPS URLs; indexed height, assets, pools, synchronization state, and the locked trading gates rendered successfully. The scheduled public-health workflow checks both surfaces every 30 minutes. This does not establish redundancy or independent monitoring.
+
+- [Desktop trade audit scope and acceptance criteria](desktop-trade-audit-scope.md) — frozen review boundary and evidence requirements for the guided Windows trading path. This does not satisfy the independent-review requirement.
 - [December 1, 2026 targeted security remediation](security-remediation-2026-12-01.md) — partial repository review, five findings remediated, and post-merge workflow verification. This does not satisfy the full independent-review requirement.
 
 Until the applicable sections are complete, describe XGTX as public beta and do not enable the app to custody funds or execute native trades.

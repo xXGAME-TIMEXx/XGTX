@@ -51,6 +51,16 @@ class PublicHealthTests(unittest.TestCase):
             {"ok": True, "latest_height": 42},
         )
         self.assertEqual(check_site(f"{self.base}/", 2, allow_http=True)["ok"], True)
+        self.assertEqual(
+            check_site(f"{self.base}/", 2, allow_http=True, required_text="XGTX")["ok"],
+            True,
+        )
+
+    def test_rejects_missing_page_marker(self):
+        with self.assertRaisesRegex(RuntimeError, "required marker"):
+            check_site(
+                f"{self.base}/", 2, allow_http=True, required_text="NOT PRESENT"
+            )
 
     def test_rejects_boolean_height(self):
         with self.assertRaises(RuntimeError):

@@ -46,12 +46,23 @@ jobs:
             --commit "${GITHUB_SHA}" \
             --output release-evidence/build-environment.json
 
-      - name: Generate SBOM, evidence, and checksums
+      - name: Generate native source SBOM
+        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          path: .
+          format: spdx-json
+          output-file: release-evidence/native-source-sbom.spdx.json
+          upload-artifact: false
+          upload-release-assets: false
+          dependency-snapshot: false
+
+      - name: Generate Python SBOM, evidence, and checksums
         run: |
           python tools/release_evidence.py \
             --commit "${GITHUB_SHA}" \
             --artifact "xgtx-source-${GITHUB_SHA}.tar.gz" \
             --artifact "release-evidence/build-environment.json" \
+            --artifact "release-evidence/native-source-sbom.spdx.json" \
             --output-dir release-evidence
 
       - name: Verify self-contained checksum bundle

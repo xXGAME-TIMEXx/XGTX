@@ -51,12 +51,19 @@ def check_indexer(url: str, timeout: float, allow_http: bool = False) -> dict:
     return {"ok": True, "latest_height": height}
 
 
-def check_site(url: str, timeout: float, allow_http: bool = False) -> dict:
+def check_site(url: str, timeout: float, allow_http: bool = False, required_text: str | None = None) -> dict:
     status, raw = fetch(url, timeout, allow_http)
     if status != 200:
         raise RuntimeError(f"site returned HTTP {status}")
     if not raw.strip():
         raise RuntimeError("site returned an empty response")
+    if required_text is not None:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise RuntimeError("site returned invalid UTF-8") from error
+        if required_text not in text:
+            raise RuntimeError(f"site response did not contain required marker: {required_text}")
     return {"ok": True, "bytes": len(raw)}
 
 
@@ -64,6 +71,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Check public XGTX HTTPS endpoints")
     parser.add_argument("--indexer-url", default="https://xgtxchain.com/indexer/health")
     parser.add_argument("--site-url", default="https://xgtxchain.com/about/")
+    parser.add_argument("--status-url", default="https://xxgame-timexx.floot.app/status")
+    parser.add_argument("--explorer-url", default="https://xxgame-timexx.floot.app/explorer")
     parser.add_argument("--timeout", type=float, default=15)
     args = parser.parse_args()
     if args.timeout <= 0 or args.timeout > 60:
@@ -73,6 +82,12 @@ def main() -> None:
     result = {
         "indexer": check_indexer(args.indexer_url, args.timeout),
         "site": check_site(args.site_url, args.timeout),
+        "status_page": check_site(
+            args.status_url, args.timeout, required_text="TRADING SAFETY GATES"
+        ),
+        "explorer": check_site(
+            args.explorer_url, args.timeout, required_text="PUBLIC READ-ONLY INDEX"
+        ),
         "elapsed_ms": round((time.monotonic() - started) * 1000),
     }
     print(json.dumps(result, sort_keys=True, separators=(",", ":")))
