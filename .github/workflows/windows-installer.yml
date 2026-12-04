@@ -1,0 +1,50 @@
+name: Windows installer candidate
+
+on:
+  pull_request:
+    paths:
+      - "windows-installer/**"
+      - ".github/workflows/windows-installer.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  powershell:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate package without changing Windows
+        shell: powershell
+        run: .\windows-installer\Install-XGTX.ps1 -ValidateOnly
+
+      - name: Build and verify exact tester ZIP
+        shell: powershell
+        run: .\windows-installer\Build-TestPackage.ps1 -OutputDirectory .\installer-dist
+
+      - name: Upload tester ZIP and checksum
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: xgtx-windows-installer-test-${{ github.sha }}
+          path: installer-dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  shell:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Validate Linux payload syntax
+        run: bash -n windows-installer/install-xgtx-wsl.sh windows-installer/first-run.sh windows-installer/xgtx-chain-launch.sh
+
+      - name: Test consolidated launcher and icon package
+        run: python3 -m unittest windows-installer/test_windows_installer_consolidation.py -v
