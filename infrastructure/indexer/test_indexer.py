@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import sqlite3
 from pathlib import Path
 
-from xgtx_indexer import API, EXPECTED_CHAIN, Indexer, IndexerHTTPServer, NATIVE_ID, fetch_json, poll, validate_state
+from xgtx_indexer import API, EXPECTED_CHAIN, Indexer, IndexerHTTPServer, MAX_SNAPSHOT_AGE_SECONDS, NATIVE_ID, fetch_json, poll, validate_state
 
 TOKEN = "1" * 64
 POOL = "2" * 64
@@ -31,13 +31,36 @@ class IndexerTests(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
-    def test_health_requires_recent_successful_poll_even_with_saved_snapshot(self):
+    def test_health_requires_recent_poll_and_advancing_snapshot(self):
         self.indexer.record(state(), 1000)
-        self.assertEqual(self.indexer.health(90), {"ok": False, "latest_height": 100})
+        with patch("xgtx_indexer.time.time", return_value=1000):
+            self.assertEqual(
+                self.indexer.health(90),
+                {
+                    "ok": False,
+                    "latest_height": 100,
+                    "latest_snapshot_age_seconds": 0,
+                },
+            )
+
         self.indexer.last_successful_poll = 100
-        with patch("xgtx_indexer.time.monotonic", return_value=190):
+        with patch("xgtx_indexer.time.monotonic", return_value=190), patch(
+            "xgtx_indexer.time.time", return_value=1000 + MAX_SNAPSHOT_AGE_SECONDS
+        ):
             self.assertTrue(self.indexer.health(90)["ok"])
-        with patch("xgtx_indexer.time.monotonic", return_value=191):
+
+        with patch("xgtx_indexer.time.monotonic", return_value=190), patch(
+            "xgtx_indexer.time.time", return_value=1001 + MAX_SNAPSHOT_AGE_SECONDS
+        ):
+            health = self.indexer.health(90)
+        self.assertFalse(health["ok"])
+        self.assertEqual(
+            health["latest_snapshot_age_seconds"], MAX_SNAPSHOT_AGE_SECONDS + 1
+        )
+
+        with patch("xgtx_indexer.time.monotonic", return_value=191), patch(
+            "xgtx_indexer.time.time", return_value=1000
+        ):
             self.assertFalse(self.indexer.health(90)["ok"])
 
     def test_source_response_is_bounded_before_json_parsing(self):

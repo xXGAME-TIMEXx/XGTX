@@ -22,6 +22,7 @@ from xgtx_quote import quote as build_quote
 getcontext().prec = 80
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 MAX_SOURCE_RESPONSE_BYTES = 8_000_000
+MAX_SNAPSHOT_AGE_SECONDS = 15 * 60
 NATIVE_ID = "0" * 64
 EXPECTED_CHAIN = "6cc86a50eca6febe795dc25490d02f29fe8a5590e93daf03d1e0c368191d7435"
 
@@ -164,10 +165,18 @@ class Indexer:
 
     def health(self, max_poll_age: int) -> dict:
         with self.connect() as db:
-            row = db.execute("SELECT height FROM snapshots ORDER BY observed_at DESC,id DESC LIMIT 1").fetchone()
+            row = db.execute(
+                "SELECT height,observed_at FROM snapshots ORDER BY observed_at DESC,id DESC LIMIT 1"
+            ).fetchone()
         last_poll = self.last_successful_poll
-        fresh = last_poll is not None and time.monotonic() - last_poll <= max_poll_age
-        return {"ok": row is not None and fresh, "latest_height": row["height"] if row else None}
+        poll_fresh = last_poll is not None and time.monotonic() - last_poll <= max_poll_age
+        snapshot_age = max(0, int(time.time()) - row["observed_at"]) if row else None
+        snapshot_fresh = snapshot_age is not None and snapshot_age <= MAX_SNAPSHOT_AGE_SECONDS
+        return {
+            "ok": row is not None and poll_fresh and snapshot_fresh,
+            "latest_height": row["height"] if row else None,
+            "latest_snapshot_age_seconds": snapshot_age,
+        }
 
     def latest(self) -> dict | None:
         with self.connect() as db:
