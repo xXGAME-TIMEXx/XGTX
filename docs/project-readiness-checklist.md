@@ -44,6 +44,8 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 - [ ] Logs and metrics avoid secrets and personal data.
 - [ ] Database backup retention and restoration are tested.
 
+Automated isolated indexer restore verification now checks backup hash equality, SQLite integrity, private file permissions, and restored snapshot height without modifying the live database. The production operator drill, retention evidence, rate-limit evidence, and infrastructure redundancy remain incomplete, so the broader criteria above stay unchecked.
+
 ## App and operations
 
 - [ ] Admin accounts require multifactor authentication.
@@ -62,6 +64,8 @@ This checklist defines minimum evidence before XGTX is described as ready for re
 - [ ] No public claim exceeds the evidence recorded for the current release.
 
 ## Recorded evidence
+
+- [Indexer backup and restore runbook](backup-restore-runbook.md) — automated isolated restore-copy verification covering SHA-256 equality, SQLite integrity, private permissions, restored snapshot height, and symlink rejection. This is repository-controlled verification, not a completed production restore drill or proof of infrastructure redundancy.
 
 - [Native sanitizer testing](native-sanitizer-testing.md) — checksum-pinned ASan/UBSan execution of the custom exchange engine's 3,441-check regression suite. This focused gate does not cover carrier, consensus, wallet, networking, or third-party dependency paths and does not replace independent review or fuzzing.
 
