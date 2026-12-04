@@ -30,10 +30,10 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile
-        run: python -m py_compile infrastructure/indexer/xgtx_indexer.py infrastructure/indexer/xgtx_quote.py infrastructure/indexer/xgtx_indexer_maintenance.py infrastructure/indexer/test_indexer.py infrastructure/indexer/test_xgtx_quote.py infrastructure/indexer/test_maintenance.py
+        run: python -m py_compile infrastructure/indexer/xgtx_indexer.py infrastructure/indexer/xgtx_quote.py infrastructure/indexer/xgtx_indexer_maintenance.py infrastructure/indexer/test_indexer.py infrastructure/indexer/test_xgtx_quote.py infrastructure/indexer/test_maintenance.py infrastructure/indexer/test_nginx_limits.py
       - name: Test
         working-directory: infrastructure/indexer
-        run: python -m unittest -v test_indexer.py test_xgtx_quote.py test_maintenance.py
+        run: python -m unittest -v test_indexer.py test_xgtx_quote.py test_maintenance.py test_nginx_limits.py
       - name: Test explorer response limits
         run: |
           python -m pip install --requirement explorer/requirements.txt
