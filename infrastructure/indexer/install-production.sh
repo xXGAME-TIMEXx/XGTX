@@ -56,9 +56,10 @@ install -o root -g root -m 0644 "${script_root}/xgtx-indexer-maintenance.service
 install -o root -g root -m 0644 "${script_root}/xgtx-indexer-maintenance.timer" /etc/systemd/system/xgtx-indexer-maintenance.timer
 install -d -o root -g root -m 0755 /etc/nginx/snippets /etc/nginx/conf.d
 install -o root -g root -m 0644 "${script_root}/nginx-location.conf" "${nginx_snippet}"
-if ! nginx -T 2>&1 | grep -Eq 'limit_req_zone[^;]*zone=api:'; then
-  printf '%s\n' 'limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;' >"${nginx_limit}"
-fi
+cat >"${nginx_limit}" <<'EOF'
+limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;
+limit_conn_zone $binary_remote_addr zone=indexer_conn:10m;
+EOF
 
 NGINX_SITE="${nginx_site}" python3 - <<'PY'
 import os
