@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 import sqlite3
 from pathlib import Path
 
-from xgtx_indexer import EXPECTED_CHAIN, Indexer, IndexerHTTPServer, NATIVE_ID, fetch_json, validate_state
+from xgtx_indexer import API, EXPECTED_CHAIN, Indexer, IndexerHTTPServer, NATIVE_ID, fetch_json, poll, validate_state
 
 TOKEN = "1" * 64
 POOL = "2" * 64
@@ -52,6 +52,24 @@ class IndexerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "response exceeded"):
                 fetch_json("https://example.com")
         response.read.assert_called_once_with(5)
+
+    def test_poll_log_redacts_exception_details(self):
+        stop = MagicMock()
+        stop.is_set.side_effect = [False, True]
+        secret = "https://rpc-user:rpc-password@example.invalid/state"
+        with patch("xgtx_indexer.fetch_json", side_effect=RuntimeError(secret)), patch(
+            "builtins.print"
+        ) as output:
+            poll(self.indexer, secret, 30, stop)
+        message = output.call_args.args[0]
+        self.assertEqual(message, "indexer poll failed: RuntimeError")
+        self.assertNotIn("rpc-password", message)
+        self.assertNotIn(secret, message)
+
+    def test_http_server_does_not_advertise_python_version(self):
+        self.assertEqual(API.server_version, "XGTXIndexer")
+        self.assertEqual(API.sys_version, "")
+        self.assertNotIn("Python", API.version_string(API))
 
     def test_records_exact_snapshot_and_rejects_duplicate(self):
         self.assertTrue(self.indexer.record(state(), 1000))

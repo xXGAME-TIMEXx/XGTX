@@ -276,6 +276,8 @@ class IndexerHTTPServer(ThreadingHTTPServer):
 class API(BaseHTTPRequestHandler):
     indexer: Indexer
     max_poll_age: int
+    server_version = "XGTXIndexer"
+    sys_version = ""
 
     def send_json(self, status: int, value: object) -> None:
         body = json.dumps(value, separators=(",", ":")).encode()
@@ -336,7 +338,7 @@ def poll(indexer: Indexer, source_url: str, interval: int, stop: threading.Event
             indexer.record(fetch_json(source_url))
             indexer.last_successful_poll = time.monotonic()
         except Exception as error:
-            print(f"indexer poll failed: {error}", flush=True)
+            print(f"indexer poll failed: {type(error).__name__}", flush=True)
         stop.wait(interval)
 
 
