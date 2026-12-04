@@ -26,6 +26,7 @@ class BackupTests(unittest.TestCase):
 
         self.assertTrue(result.is_file())
         self.assertEqual(os.stat(result).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.backup_dir).st_mode & 0o777, 0o700)
         verify_database(result)
         with sqlite3.connect(result) as connection:
             self.assertEqual(
@@ -33,6 +34,13 @@ class BackupTests(unittest.TestCase):
                 (123, "a" * 64),
             )
         self.assertEqual(list(self.backup_dir.glob("*.partial")), [])
+
+    def test_installer_creates_private_backup_directory(self):
+        installer = Path(__file__).with_name("install-production.sh").read_text(encoding="utf-8")
+        self.assertIn(
+            "install -d -o xgtx-indexer -g xgtx-indexer -m 0700 /var/backups/xgtx-indexer/data",
+            installer,
+        )
 
     def test_retention_keeps_requested_number(self):
         for _ in range(4):
@@ -44,6 +52,20 @@ class BackupTests(unittest.TestCase):
             backup(self.database, self.backup_dir, retain=0)
         with self.assertRaises(RuntimeError):
             verify_database(self.root / "missing.sqlite3")
+
+    def test_backup_rejects_symbolic_link_database_and_directory(self):
+        database_link = self.root / "database-link.sqlite3"
+        database_link.symlink_to(self.database)
+        with self.assertRaisesRegex(RuntimeError, "database must not be a symbolic link"):
+            backup(database_link, self.backup_dir, retain=14)
+
+        real_backup_dir = self.root / "real-backups"
+        real_backup_dir.mkdir()
+        backup_link = self.root / "backup-link"
+        backup_link.symlink_to(real_backup_dir, target_is_directory=True)
+        with self.assertRaisesRegex(RuntimeError, "backup directory must not be a symbolic link"):
+            backup(self.database, backup_link, retain=14)
+        self.assertEqual(list(real_backup_dir.iterdir()), [])
 
     def test_restore_drill_is_isolated_private_and_preserves_data(self):
         source = backup(self.database, self.backup_dir, retain=14)

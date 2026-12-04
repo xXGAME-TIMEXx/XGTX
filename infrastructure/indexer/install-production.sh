@@ -47,7 +47,7 @@ if ! getent passwd xgtx-indexer >/dev/null; then
 fi
 install -d -o root -g root -m 0755 "${install_root}"
 install -d -o xgtx-indexer -g xgtx-indexer -m 0750 "${data_root}"
-install -d -o xgtx-indexer -g xgtx-indexer -m 0750 /var/backups/xgtx-indexer/data
+install -d -o xgtx-indexer -g xgtx-indexer -m 0700 /var/backups/xgtx-indexer/data
 install -o root -g root -m 0755 "${script_root}/xgtx_indexer.py" "${install_root}/xgtx_indexer.py"
 install -o root -g root -m 0644 "${script_root}/xgtx_quote.py" "${install_root}/xgtx_quote.py"
 install -o root -g root -m 0755 "${script_root}/xgtx_indexer_maintenance.py" "${install_root}/xgtx_indexer_maintenance.py"
