@@ -1445,6 +1445,11 @@ namespace cryptonote
       const size_t mixin = t.vin.empty() ? 0 : t.vin[0].type() == typeid(txin_to_key) ? boost::get<txin_to_key>(t.vin[0]).key_offsets.size() - 1 : 0;
       bool r = tt.rct_signatures.p.serialize_rctsig_prunable(ba, t.rct_signatures.type, inputs, outputs, mixin);
       CHECK_AND_ASSERT_MES(r, false, "Failed to serialize rct signatures prunable");
+      if (t.version >= XGTX_PQ_TRANSACTION_VERSION)
+      {
+        r = ::serialization::serialize(ba, tt.pq_proofs);
+        CHECK_AND_ASSERT_MES(r, false, "Failed to serialize transparent PQ proofs");
+      }
       cryptonote::get_blob_hash(ss.str(), res);
     }
     return true;

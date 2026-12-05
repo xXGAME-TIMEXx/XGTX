@@ -219,6 +219,23 @@ TEST(cn_format_utils, pq_v3_fields_roundtrip_and_prune)
     EXPECT_TRUE(pruned.pruned);
 }
 
+TEST(cn_format_utils, pq_v3_proofs_change_prunable_hash_not_prefix)
+{
+    cryptonote::transaction tx;
+    tx.version = XGTX_PQ_TRANSACTION_VERSION;
+    tx.vin.emplace_back(cryptonote::txin_gen{42});
+    tx.vout.push_back({0, cryptonote::txout_to_key{crypto::public_key{}}});
+    tx.pq_output_commitments.assign(38, 0x5a);
+
+    const crypto::hash prefix_before = cryptonote::get_transaction_prefix_hash(tx);
+    const crypto::hash prunable_before = cryptonote::get_transaction_prunable_hash(tx);
+    tx.pq_proofs = {0x58, 0x47, 0x50, 0x54};
+    tx.invalidate_hashes();
+
+    EXPECT_EQ(prefix_before, cryptonote::get_transaction_prefix_hash(tx));
+    EXPECT_NE(prunable_before, cryptonote::get_transaction_prunable_hash(tx));
+}
+
 TEST(cn_format_utils, block_longhash_202612_arbitrary_blob)
 {
     const cryptonote::blobdata blob = "not the historical block 202612 hashing blob";

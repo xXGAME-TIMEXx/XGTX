@@ -673,6 +673,8 @@ private:
     void restore(const std::string& wallet_, const epee::wipeable_string& password, const std::string &device_name, bool create_address_file = false);
 
   private:
+    void finalize_transparent_pq_transaction(cryptonote::transaction& tx) const;
+
     /*!
      * \brief Creates an uninitialized multisig account
      * \outparam: the uninitialized multisig account

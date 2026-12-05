@@ -29,7 +29,9 @@
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <boost/asio/dispatch.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/range/adaptor/reversed.hpp>
@@ -2392,81 +2394,6 @@ void Blockchain::get_output_key_mask_unlocked(const uint64_t& amount, const uint
   mask = o_data.commitment;
   tx_out_index toi = m_db->get_output_tx_and_index(amount, index);
   const uint8_t hf_version = m_hardfork->get_current_version();
-
-  if (tx.version >= XGTX_PQ_TRANSACTION_VERSION)
-  {
-    try
-    {
-      const auto proofs = xgtx_post_quantum::parse_proof_set(tx.pq_proofs);
-      CHECK_AND_ASSERT_MES(proofs.size() == tx.vin.size(), false,
-          "Transparent PQ proof count does not match input count");
-
-      transaction classic_tx{tx};
-      classic_tx.pq_proofs.clear();
-      classic_tx.invalidate_hashes();
-      const crypto::hash classic_hash = get_transaction_prunable_hash(classic_tx);
-      const crypto::hash genesis_hash = m_db->get_block_hash_from_height(0);
-      std::array<std::uint8_t, 32> classic_bytes{};
-      std::array<std::uint8_t, 32> genesis_bytes{};
-      std::array<std::uint8_t, 32> prefix_bytes{};
-      std::memcpy(classic_bytes.data(), classic_hash.data, classic_bytes.size());
-      std::memcpy(genesis_bytes.data(), genesis_hash.data, genesis_bytes.size());
-      std::memcpy(prefix_bytes.data(), tx_prefix_hash.data, prefix_bytes.size());
-
-      xgtx_post_quantum::openssl_verifier provider;
-      CHECK_AND_ASSERT_MES(provider.supports(xgtx_post_quantum::scheme::ml_dsa_65),
-          false, "Transparent PQ verification provider unavailable");
-      xgtx_post_quantum::verification_budget budget{
-          xgtx_post_quantum::verification_limits{}};
-
-      for (std::size_t input_index = 0; input_index < proofs.size(); ++input_index)
-      {
-        CHECK_AND_ASSERT_MES(proofs[input_index].input_index == input_index, false,
-            "Transparent PQ proofs must cover each input in order");
-        const auto& proof = proofs[input_index].proof;
-        CHECK_AND_ASSERT_MES(proof.classic_authorization_hash == classic_bytes, false,
-            "Transparent PQ proof is not bound to the RingCT authorization");
-        CHECK_AND_ASSERT_MES(tx.vin[input_index].type() == typeid(txin_to_key), false,
-            "Transparent PQ transaction contains unsupported input type");
-        const auto& input = boost::get<txin_to_key>(tx.vin[input_index]);
-        const auto offsets = relative_output_offsets_to_absolute(input.key_offsets);
-        const auto sought = xgtx_post_quantum::commit_public_key(
-            proof.algorithm, proof.public_key);
-        std::size_t commitment_matches = 0;
-        for (const auto offset : offsets)
-        {
-          const tx_out_index origin = m_db->get_output_tx_and_index(input.amount, offset);
-          const transaction source = m_db->get_pruned_tx(origin.first);
-          constexpr std::size_t encoded_commitment_size = 38;
-          if (source.version < XGTX_PQ_TRANSACTION_VERSION ||
-              origin.second >= source.vout.size() ||
-              source.pq_output_commitments.size() !=
-                  source.vout.size() * encoded_commitment_size)
-            continue;
-          const auto begin = source.pq_output_commitments.begin() +
-              origin.second * encoded_commitment_size;
-          const auto committed = xgtx_post_quantum::parse_output_commitment(
-              std::vector<std::uint8_t>(begin, begin + encoded_commitment_size));
-          if (committed.algorithm == sought.algorithm && committed.digest == sought.digest)
-            ++commitment_matches;
-        }
-        CHECK_AND_ASSERT_MES(commitment_matches == 1, false,
-            "Transparent PQ public key must identify exactly one ring member");
-        CHECK_AND_ASSERT_MES(xgtx_post_quantum::verify_hybrid(
-            proof, genesis_bytes, prefix_bytes, provider), false,
-            "Transparent PQ signature verification failed");
-        CHECK_AND_ASSERT_MES(budget.admit_transaction(
-            {xgtx_post_quantum::serialize(proof).size()}), false,
-            "Transparent PQ verification budget exceeded");
-      }
-    }
-    catch (const std::exception& error)
-    {
-      MERROR_VER("Transparent PQ input rejected: " << error.what());
-      tvc.m_invalid_input = true;
-      return false;
-    }
-  }
   unlocked = is_tx_spendtime_unlocked(m_db->get_tx_unlock_time(toi.first), hf_version);
 }
 //------------------------------------------------------------------
@@ -3603,6 +3530,87 @@ bool Blockchain::check_tx_inputs(transaction& tx,
     }
 
     sig_index++;
+  }
+
+  // A v3 spend remains a normal RingCT spend. The additional ML-DSA proof
+  // identifies the one ring member carrying the matching transparent-PQ
+  // commitment and binds that key to the already-validated RingCT payload.
+  if (tx.version >= XGTX_PQ_TRANSACTION_VERSION)
+  {
+    try
+    {
+      const auto proofs = xgtx_post_quantum::parse_proof_set(tx.pq_proofs);
+      CHECK_AND_ASSERT_MES(proofs.size() == tx.vin.size(), false,
+          "Transparent PQ proof count does not match input count");
+
+      transaction classic_tx{tx};
+      classic_tx.pq_proofs.clear();
+      classic_tx.invalidate_hashes();
+      const crypto::hash classic_hash = get_transaction_prunable_hash(classic_tx);
+      const crypto::hash genesis_hash = m_db->get_block_hash_from_height(0);
+      std::array<std::uint8_t, 32> classic_bytes{};
+      std::array<std::uint8_t, 32> genesis_bytes{};
+      std::array<std::uint8_t, 32> prefix_bytes{};
+      std::memcpy(classic_bytes.data(), classic_hash.data, classic_bytes.size());
+      std::memcpy(genesis_bytes.data(), genesis_hash.data, genesis_bytes.size());
+      std::memcpy(prefix_bytes.data(), tx_prefix_hash.data, prefix_bytes.size());
+
+      xgtx_post_quantum::openssl_verifier provider;
+      CHECK_AND_ASSERT_MES(provider.supports(xgtx_post_quantum::scheme::ml_dsa_65),
+          false, "Transparent PQ verification provider unavailable");
+      xgtx_post_quantum::verification_budget budget{
+          xgtx_post_quantum::verification_limits{}};
+      std::vector<std::size_t> proof_sizes;
+      proof_sizes.reserve(proofs.size());
+      for (const auto& indexed_proof : proofs)
+        proof_sizes.push_back(xgtx_post_quantum::serialize(indexed_proof.proof).size());
+      CHECK_AND_ASSERT_MES(budget.admit_transaction(proof_sizes), false,
+          "Transparent PQ verification budget exceeded");
+
+      for (std::size_t input_index = 0; input_index < proofs.size(); ++input_index)
+      {
+        CHECK_AND_ASSERT_MES(proofs[input_index].input_index == input_index, false,
+            "Transparent PQ proofs must cover each input in order");
+        const auto& proof = proofs[input_index].proof;
+        CHECK_AND_ASSERT_MES(proof.classic_authorization_hash == classic_bytes, false,
+            "Transparent PQ proof is not bound to the RingCT authorization");
+        CHECK_AND_ASSERT_MES(tx.vin[input_index].type() == typeid(txin_to_key), false,
+            "Transparent PQ transaction contains unsupported input type");
+        const auto& input = boost::get<txin_to_key>(tx.vin[input_index]);
+        const auto offsets = relative_output_offsets_to_absolute(input.key_offsets);
+        const auto sought = xgtx_post_quantum::commit_public_key(
+            proof.algorithm, proof.public_key);
+        std::size_t commitment_matches = 0;
+        for (const auto offset : offsets)
+        {
+          const tx_out_index origin = m_db->get_output_tx_and_index(input.amount, offset);
+          const transaction source = m_db->get_pruned_tx(origin.first);
+          constexpr std::size_t encoded_commitment_size = 38;
+          if (source.version < XGTX_PQ_TRANSACTION_VERSION ||
+              origin.second >= source.vout.size() ||
+              source.pq_output_commitments.size() !=
+                  source.vout.size() * encoded_commitment_size)
+            continue;
+          const auto begin = source.pq_output_commitments.begin() +
+              origin.second * encoded_commitment_size;
+          const auto committed = xgtx_post_quantum::parse_output_commitment(
+              std::vector<std::uint8_t>(begin, begin + encoded_commitment_size));
+          if (committed.algorithm == sought.algorithm && committed.digest == sought.digest)
+            ++commitment_matches;
+        }
+        CHECK_AND_ASSERT_MES(commitment_matches == 1, false,
+            "Transparent PQ public key must identify exactly one ring member");
+        CHECK_AND_ASSERT_MES(xgtx_post_quantum::verify_hybrid(
+            proof, genesis_bytes, prefix_bytes, provider), false,
+            "Transparent PQ signature verification failed");
+      }
+    }
+    catch (const std::exception& error)
+    {
+      MERROR_VER("Transparent PQ input rejected: " << error.what());
+      tvc.m_invalid_input = true;
+      return false;
+    }
   }
 
   // enforce min output age
