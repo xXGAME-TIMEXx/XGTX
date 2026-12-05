@@ -3,7 +3,12 @@
 ## Status
 
 The source tree contains a consensus-neutral hybrid authorization format,
-domain-separated signing transcript, activation-policy model and strict parser.
+domain-separated signing transcript, activation-policy model, strict parser,
+and an OpenSSL 3.5 provider adapter exercised with a real ML-DSA-65
+key-generation/sign/verify/tamper test. It also includes SHA3-256 output-key
+commitments and fail-closed per-transaction/per-block verification budgets.
+An indexed, canonical proof-set container is ready for a future dedicated
+transaction field; duplicate, unordered, truncated and trailing proofs fail.
 It does **not** activate post-quantum consensus rules on the public network.
 
 This distinction is intentional. ML-DSA-65 public keys and signatures are 1,952
@@ -24,18 +29,21 @@ The post-quantum transcript binds:
 - the algorithm identifier and post-quantum public key.
 
 SLH-DSA-SHA2-128s has a reserved identifier as a diversity/fallback candidate.
-No provider is silently selected: consensus integration must pin an audited,
-reproducible FIPS 204/205 implementation and fixed test vectors.
+No provider is silently selected. The adapter fails closed when the requested
+algorithm is unavailable or any key/signature shape is non-canonical.
+Consensus release builds must pin OpenSSL and add NIST known-answer vectors.
 
 ## Required work before activation
 
-1. Add a versioned transaction field and weight rules; never use `tx_extra`.
-2. Commit the PQ public key (or its collision-resistant commitment) when an
-   output is created, so an attacker cannot substitute a key while spending.
-3. Integrate a pinned ML-DSA-65 provider and NIST known-answer tests.
+1. Wire the implemented versioned proof-set container into a new transaction
+   field/version and apply native transaction weight rules; never use `tx_extra`.
+2. Integrate the implemented PQ public-key commitment into output creation and
+   require a match while spending, so an attacker cannot substitute a key.
+3. Pin the ML-DSA-65 provider build and add NIST known-answer tests.
 4. Add wallet key generation, encrypted storage, backup and recovery support.
 5. Add block, mempool, reorg, pruning, hardware-wallet and RPC tests.
-6. Benchmark verification and define per-block PQ verification limits.
+6. Benchmark verification and replace the conservative draft verification
+   limits with reviewed mainnet constants.
 7. Obtain independent cryptographic and consensus review.
 8. Ship an optional-height release first. Set a required height only after
    migration tooling and network adoption are demonstrated.
