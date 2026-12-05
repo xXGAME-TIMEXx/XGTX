@@ -15,6 +15,7 @@ enum class scheme : std::uint8_t {
 
 struct scheme_parameters {
   std::size_t public_key_bytes;
+  std::size_t private_key_bytes;
   std::size_t signature_bytes;
 };
 

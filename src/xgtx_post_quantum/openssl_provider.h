@@ -4,6 +4,12 @@
 
 namespace xgtx_post_quantum {
 
+struct key_pair {
+  scheme algorithm;
+  std::vector<std::uint8_t> public_key;
+  std::vector<std::uint8_t> private_key;
+};
+
 // Consensus callers should construct this only after startup self-tests pass.
 // OpenSSL 3.5+ supplies the standardized ML-DSA and SLH-DSA implementations.
 class openssl_verifier final : public verifier {
@@ -14,5 +20,17 @@ public:
               const std::vector<std::uint8_t>& message,
               const std::vector<std::uint8_t>& signature) const override;
 };
+
+class openssl_signer {
+public:
+  bool supports(scheme algorithm) const noexcept;
+  key_pair generate(scheme algorithm) const;
+  std::vector<std::uint8_t> sign(const key_pair& key,
+                                 const std::vector<std::uint8_t>& message) const;
+};
+
+// Exercises keygen, signing, valid verification and tamper rejection. Nodes
+// must fail closed if this returns false before enabling a PQ protocol version.
+bool provider_self_test() noexcept;
 
 } // namespace xgtx_post_quantum

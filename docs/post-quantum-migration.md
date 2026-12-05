@@ -9,6 +9,12 @@ key-generation/sign/verify/tamper test. It also includes SHA3-256 output-key
 commitments and fail-closed per-transaction/per-block verification budgets.
 An indexed, canonical proof-set container is ready for a future dedicated
 transaction field; duplicate, unordered, truncated and trailing proofs fail.
+Wallet-facing key generation and signing APIs export canonical standardized
+key material, reject malformed imported key pairs, and expose a fail-closed
+provider startup self-test.
+A consensus-facing spend validator now enforces activation heights, exact input
+indexes, output-key commitments, classic-authorization binding, signature
+verification, and block budgets. It remains detached from transaction v2.
 It does **not** activate post-quantum consensus rules on the public network.
 
 This distinction is intentional. ML-DSA-65 public keys and signatures are 1,952

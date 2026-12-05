@@ -47,8 +47,8 @@ void validate_shape(const authorization& value) {
 
 scheme_parameters parameters(scheme value) {
   switch (value) {
-    case scheme::ml_dsa_65: return {1952, 3309};
-    case scheme::slh_dsa_sha2_128s: return {32, 7856};
+    case scheme::ml_dsa_65: return {1952, 4032, 3309};
+    case scheme::slh_dsa_sha2_128s: return {32, 64, 7856};
   }
   throw std::invalid_argument("unknown PQ signature scheme");
 }

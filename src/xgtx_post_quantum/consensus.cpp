@@ -194,4 +194,54 @@ bool verification_budget::admit_transaction(
   return true;
 }
 
+validation_result validate_spend_proofs(
+    std::uint64_t height,
+    const activation_policy& policy,
+    const std::array<std::uint8_t, 32>& genesis_hash,
+    const std::array<std::uint8_t, 32>& transaction_prefix_hash,
+    const std::vector<spent_output_context>& inputs,
+    const std::vector<indexed_authorization>& proofs,
+    const verifier& implementation,
+    verification_budget& block_budget) noexcept {
+  try {
+    policy.validate();
+    if (!policy.permits_hybrid(height))
+      return proofs.empty() ? validation_result::valid
+                            : validation_result::hybrid_not_yet_permitted;
+    if (policy.requires_hybrid(height) && proofs.size() != inputs.size())
+      return validation_result::missing_required_proof;
+    if (proofs.empty()) return validation_result::valid;
+
+    std::vector<std::size_t> sizes;
+    sizes.reserve(proofs.size());
+    for (const auto& indexed : proofs) sizes.push_back(serialize(indexed.proof).size());
+    auto candidate_budget = block_budget;
+    if (!candidate_budget.admit_transaction(sizes))
+      return validation_result::verification_budget_exceeded;
+
+    std::uint32_t previous = 0;
+    bool first = true;
+    for (const auto& indexed : proofs) {
+      if ((!first && indexed.input_index <= previous) || indexed.input_index >= inputs.size())
+        return validation_result::input_index_out_of_range;
+      first = false;
+      previous = indexed.input_index;
+      const auto& context = inputs[indexed.input_index];
+      if (context.pq_key.algorithm != indexed.proof.algorithm)
+        return validation_result::algorithm_mismatch;
+      if (!matches(context.pq_key, indexed.proof.public_key))
+        return validation_result::public_key_commitment_mismatch;
+      if (context.classic_authorization_hash != indexed.proof.classic_authorization_hash)
+        return validation_result::classic_authorization_mismatch;
+      if (!verify_hybrid(indexed.proof, genesis_hash, transaction_prefix_hash,
+                         implementation))
+        return validation_result::invalid_signature;
+    }
+    block_budget = candidate_budget;
+    return validation_result::valid;
+  } catch (...) {
+    return validation_result::invalid_signature;
+  }
+}
+
 } // namespace xgtx_post_quantum

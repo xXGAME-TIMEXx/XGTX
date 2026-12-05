@@ -43,36 +43,23 @@ public:
   }
 };
 
-void real_provider_round_trip() {
-  EVP_PKEY_CTX* generation = EVP_PKEY_CTX_new_from_name(nullptr, "ML-DSA-65", nullptr);
-  check(generation != nullptr, "OpenSSL ML-DSA-65 provider available");
-  check(EVP_PKEY_keygen_init(generation) > 0, "ML-DSA keygen initialized");
-  EVP_PKEY* key = nullptr;
-  check(EVP_PKEY_generate(generation, &key) > 0, "ML-DSA key generated");
-  EVP_PKEY_CTX_free(generation);
+class accepting_verifier final : public verifier {
+public:
+  bool verify(scheme, const std::vector<std::uint8_t>&,
+              const std::vector<std::uint8_t>&,
+              const std::vector<std::uint8_t>&) const override { return true; }
+};
 
+void real_provider_round_trip() {
+  openssl_signer signer;
+  const auto key = signer.generate(scheme::ml_dsa_65);
   auto value = sample(scheme::ml_dsa_65);
-  std::size_t public_size = value.public_key.size();
-  check(EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY,
-                                        value.public_key.data(), value.public_key.size(),
-                                        &public_size) > 0,
-        "ML-DSA public key exported");
-  check(public_size == value.public_key.size(), "ML-DSA public key size canonical");
+  value.public_key = key.public_key;
   std::array<std::uint8_t, 32> genesis{}; genesis.fill(3);
   std::array<std::uint8_t, 32> prefix{}; prefix.fill(7);
   const auto message = signing_transcript(genesis, prefix, value);
 
-  EVP_MD_CTX* signing = EVP_MD_CTX_new();
-  check(signing != nullptr, "ML-DSA signing context allocated");
-  check(EVP_DigestSignInit_ex(signing, nullptr, nullptr, nullptr, nullptr, key, nullptr) > 0,
-        "ML-DSA signing initialized");
-  std::size_t signature_size = value.signature.size();
-  check(EVP_DigestSign(signing, value.signature.data(), &signature_size,
-                       message.data(), message.size()) > 0,
-        "ML-DSA transcript signed");
-  check(signature_size == value.signature.size(), "ML-DSA signature size canonical");
-  EVP_MD_CTX_free(signing);
-  EVP_PKEY_free(key);
+  value.signature = signer.sign(key, message);
 
   openssl_verifier provider;
   check(provider.supports(scheme::ml_dsa_65), "ML-DSA verifier supported");
@@ -82,6 +69,7 @@ void real_provider_round_trip() {
   value.signature[0] ^= 1;
   prefix[0] ^= 1;
   check(!verify_hybrid(value, genesis, prefix, provider), "wrong transcript rejected");
+  check(provider_self_test(), "provider startup self-test passed");
 
   const auto commitment = commit_public_key(value.algorithm, value.public_key);
   check(matches(commitment, value.public_key), "output key commitment matches");
@@ -158,6 +146,38 @@ int main() {
   rejects([&] { (void)serialize_proof_set(duplicate); }, "duplicate input proof rejected");
   auto proof_trailing = proof_bytes; proof_trailing.push_back(0);
   rejects([&] { (void)parse_proof_set(proof_trailing); }, "proof-set trailing data rejected");
+
+  auto proof = sample(scheme::ml_dsa_65);
+  spent_output_context spent{commit_public_key(proof.algorithm, proof.public_key),
+                             proof.classic_authorization_hash};
+  activation_policy staged{100, 200};
+  verification_limits generous;
+  verification_budget consensus_budget{generous};
+  accepting_verifier accept;
+  std::array<std::uint8_t, 32> chain{};
+  std::array<std::uint8_t, 32> tx_prefix{};
+  check(validate_spend_proofs(99, staged, chain, tx_prefix, {spent}, {}, accept,
+                              consensus_budget) == validation_result::valid,
+        "legacy spend valid before optional height");
+  check(validate_spend_proofs(99, staged, chain, tx_prefix, {spent}, {{0, proof}}, accept,
+                              consensus_budget) == validation_result::hybrid_not_yet_permitted,
+        "hybrid proof rejected before optional height");
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent}, {}, accept,
+                              consensus_budget) == validation_result::missing_required_proof,
+        "proof required at enforcement height");
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent}, {{0, proof}}, accept,
+                              consensus_budget) == validation_result::valid,
+        "bound proof accepted at enforcement height");
+  auto substituted_proof = proof; substituted_proof.public_key[0] ^= 1;
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent},
+                              {{0, substituted_proof}}, accept, consensus_budget) ==
+            validation_result::public_key_commitment_mismatch,
+        "consensus adapter rejects substituted key");
+  auto wrong_classic = proof; wrong_classic.classic_authorization_hash[0] ^= 1;
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent}, {{0, wrong_classic}},
+                              accept, consensus_budget) ==
+            validation_result::classic_authorization_mismatch,
+        "consensus adapter rejects wrong classic authorization");
 
   std::cout << "xgtx post-quantum format checks passed\n";
 }

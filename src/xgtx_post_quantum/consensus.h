@@ -58,4 +58,34 @@ private:
   std::size_t used_bytes_ = 0;
 };
 
+struct spent_output_context {
+  output_commitment pq_key;
+  std::array<std::uint8_t, 32> classic_authorization_hash{};
+};
+
+enum class validation_result {
+  valid,
+  hybrid_not_yet_permitted,
+  missing_required_proof,
+  input_index_out_of_range,
+  algorithm_mismatch,
+  public_key_commitment_mismatch,
+  classic_authorization_mismatch,
+  verification_budget_exceeded,
+  invalid_signature,
+};
+
+// Consensus-facing validation adapter for a future v3 transaction. The
+// transaction-prefix hash must exclude the proof set to avoid a signature
+// cycle, while the classic authorization hash binds the proof to CLSAG/RingCT.
+validation_result validate_spend_proofs(
+    std::uint64_t height,
+    const activation_policy& policy,
+    const std::array<std::uint8_t, 32>& genesis_hash,
+    const std::array<std::uint8_t, 32>& transaction_prefix_hash,
+    const std::vector<spent_output_context>& inputs,
+    const std::vector<indexed_authorization>& proofs,
+    const verifier& implementation,
+    verification_budget& block_budget) noexcept;
+
 } // namespace xgtx_post_quantum
