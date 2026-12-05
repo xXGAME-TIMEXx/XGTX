@@ -8,6 +8,34 @@
 #include <memory>
 
 namespace xgtx_post_quantum {
+
+key_pair::key_pair(scheme selected, std::vector<std::uint8_t> public_bytes,
+                   std::vector<std::uint8_t> private_bytes)
+    : algorithm(selected), public_key(std::move(public_bytes)),
+      private_key(std::move(private_bytes)) {}
+
+key_pair& key_pair::operator=(const key_pair& other) {
+  if (this == &other) return *this;
+  if (!private_key.empty()) OPENSSL_cleanse(private_key.data(), private_key.size());
+  algorithm = other.algorithm;
+  public_key = other.public_key;
+  private_key = other.private_key;
+  return *this;
+}
+
+key_pair& key_pair::operator=(key_pair&& other) noexcept {
+  if (this == &other) return *this;
+  if (!private_key.empty()) OPENSSL_cleanse(private_key.data(), private_key.size());
+  algorithm = other.algorithm;
+  public_key = std::move(other.public_key);
+  private_key = std::move(other.private_key);
+  return *this;
+}
+
+key_pair::~key_pair() {
+  if (!private_key.empty()) OPENSSL_cleanse(private_key.data(), private_key.size());
+}
+
 namespace {
 
 const char* algorithm_name(scheme algorithm) noexcept {

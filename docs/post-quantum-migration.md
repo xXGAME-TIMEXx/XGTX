@@ -29,6 +29,11 @@ parsing, RingCT dispatch, database v3/RCT accounting, and pre-activation version
 rejection have v3 paths. No published network schedule activates hard fork 17.
 The address payload begins with an explicit `XTPQ` binary marker and diagnostic
 text begins `XGTX-TPQ1-`, preventing UI confusion with private XGTX addresses.
+The software wallet has a `pq_address create` command. It generates ML-DSA-65
+keys through OpenSSL, stores the private key only inside the wallet's encrypted
+keys-file JSON, reloads it with canonical length and key-pair validation, omits
+it from watch-only/background key files, and scrubs private-key vector storage
+when replaced or destroyed. Sending remains disabled.
 It does **not** activate post-quantum consensus rules on the public network.
 
 This distinction is intentional. ML-DSA-65 public keys and signatures are 1,952

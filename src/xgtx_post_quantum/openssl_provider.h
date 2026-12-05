@@ -5,9 +5,18 @@
 namespace xgtx_post_quantum {
 
 struct key_pair {
-  scheme algorithm;
+  scheme algorithm = scheme::ml_dsa_65;
   std::vector<std::uint8_t> public_key;
   std::vector<std::uint8_t> private_key;
+
+  key_pair() = default;
+  key_pair(scheme algorithm, std::vector<std::uint8_t> public_key,
+           std::vector<std::uint8_t> private_key);
+  key_pair(const key_pair&) = default;
+  key_pair(key_pair&&) noexcept = default;
+  key_pair& operator=(const key_pair& other);
+  key_pair& operator=(key_pair&& other) noexcept;
+  ~key_pair();
 };
 
 // Consensus callers should construct this only after startup self-tests pass.
