@@ -1,0 +1,7 @@
+add_executable(xgtx_post_quantum_tests
+  test_hybrid.cpp
+  ../../src/xgtx_post_quantum/hybrid.cpp)
+target_compile_features(xgtx_post_quantum_tests PRIVATE cxx_std_17)
+target_compile_options(xgtx_post_quantum_tests PRIVATE -Wall -Wextra -Werror)
+target_include_directories(xgtx_post_quantum_tests PRIVATE ../../src/xgtx_post_quantum)
+add_test(NAME xgtx_post_quantum COMMAND xgtx_post_quantum_tests)
