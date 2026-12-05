@@ -52,6 +52,10 @@ public:
 
 void real_provider_round_trip() {
   openssl_signer signer;
+  if (!signer.supports(scheme::ml_dsa_65)) {
+    std::cout << "OpenSSL ML-DSA-65 unavailable; provider integration test skipped\n";
+    return;
+  }
   const auto key = signer.generate(scheme::ml_dsa_65);
   auto value = sample(scheme::ml_dsa_65);
   value.public_key = key.public_key;

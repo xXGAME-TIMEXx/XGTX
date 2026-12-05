@@ -298,7 +298,7 @@ namespace cryptonote
 
     // read and validate tx version
     READ_VARINT(summary_out.version);
-    if (summary_out.version < 1 || summary_out.version > 2)
+    if (summary_out.version < 1 || summary_out.version > CURRENT_TRANSACTION_VERSION)
       return false;
 
     // skip unlock_time
@@ -362,10 +362,19 @@ namespace cryptonote
       return false;
     SKIP(summary_out.extra_len);
 
+    if (summary_out.version >= XGTX_PQ_TRANSACTION_VERSION)
+    {
+      std::uint64_t commitment_bytes = 0;
+      READ_VARINT(commitment_bytes);
+      if (commitment_bytes > CRYPTONOTE_MAX_TX_SIZE)
+        return false;
+      SKIP(commitment_bytes);
+    }
+
     // now `p` is at end of tx prefix...
     summary_out.prefix_size = reinterpret_cast<const char*>(p) - tx_blob.data();
 
-    if (2 == summary_out.version)
+    if (summary_out.version >= 2)
     {
       // read RingCT type
       std::uint8_t rct_type = std::numeric_limits<std::uint8_t>::max();
@@ -1407,6 +1416,7 @@ namespace cryptonote
     switch (tx_version)
     {
     case 2:
+    case XGTX_PQ_TRANSACTION_VERSION:
       cryptonote::get_blob_hash(prunable_tx_blob, res);
       return true;
     default:

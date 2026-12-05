@@ -15,6 +15,13 @@ provider startup self-test.
 A consensus-facing spend validator now enforces activation heights, exact input
 indexes, output-key commitments, classic-authorization binding, signature
 verification, and block budgets. It remains detached from transaction v2.
+
+An experimental transaction-v3 wire layout is now integrated behind unscheduled
+hard-fork version 17. Each output's 38-byte commitment is stored in the hashed,
+unprunable prefix. The indexed proof set is stored after the RingCT proof in the
+prunable section. Binary and JSON serializers, prunable hashing, pruning-summary
+parsing, RingCT dispatch, database v3/RCT accounting, and pre-activation version
+rejection have v3 paths. No published network schedule activates hard fork 17.
 It does **not** activate post-quantum consensus rules on the public network.
 
 This distinction is intentional. ML-DSA-65 public keys and signatures are 1,952
@@ -41,10 +48,10 @@ Consensus release builds must pin OpenSSL and add NIST known-answer vectors.
 
 ## Required work before activation
 
-1. Wire the implemented versioned proof-set container into a new transaction
-   field/version and apply native transaction weight rules; never use `tx_extra`.
-2. Integrate the implemented PQ public-key commitment into output creation and
-   require a match while spending, so an attacker cannot substitute a key.
+1. Complete transaction-v3 construction in the software wallet and miner, using
+   the implemented wire fields; never use `tx_extra`.
+2. Add a backward-compatible database side table for output PQ commitments and
+   require a match while spending, including migration, detach and reorg tests.
 3. Pin the ML-DSA-65 provider build and add NIST known-answer tests.
 4. Add wallet key generation, encrypted storage, backup and recovery support.
 5. Add block, mempool, reorg, pruning, hardware-wallet and RPC tests.
