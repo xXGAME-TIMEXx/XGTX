@@ -1,5 +1,10 @@
 # XGTX post-quantum migration
 
+> **Privacy warning:** The ML-DSA construction in this branch is an opt-in
+> **transparent** post-quantum path. Revealing its public key and proof identifies
+> the protected output being spent. It must never be advertised or rendered as
+> a private RingCT transfer. Existing private XGTX addresses remain v2.
+
 ## Status
 
 The source tree contains a consensus-neutral hybrid authorization format,
@@ -22,6 +27,8 @@ unprunable prefix. The indexed proof set is stored after the RingCT proof in the
 prunable section. Binary and JSON serializers, prunable hashing, pruning-summary
 parsing, RingCT dispatch, database v3/RCT accounting, and pre-activation version
 rejection have v3 paths. No published network schedule activates hard fork 17.
+The address payload begins with an explicit `XTPQ` binary marker and diagnostic
+text begins `XGTX-TPQ1-`, preventing UI confusion with private XGTX addresses.
 It does **not** activate post-quantum consensus rules on the public network.
 
 This distinction is intentional. ML-DSA-65 public keys and signatures are 1,952
@@ -31,8 +38,10 @@ is much smaller. A new transaction field/version must account for their weight.
 
 ## Selected construction
 
-The first candidate is hybrid Ed25519/CLSAG plus ML-DSA-65. A valid hybrid spend
-must satisfy the existing XGTX authorization **and** the post-quantum signature.
+The first candidate is a separately labeled transparent-PQ output protected by
+ML-DSA-65. A valid spend must satisfy the existing XGTX authorization **and**
+the post-quantum signature, but the PQ proof reveals the actual protected
+output and therefore cannot preserve ring anonymity.
 The post-quantum transcript binds:
 
 - a fixed `XGTX-HYBRID-AUTH-V1` domain;

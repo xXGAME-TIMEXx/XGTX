@@ -1,6 +1,7 @@
 #include "hybrid.h"
 #include "consensus.h"
 #include "openssl_provider.h"
+#include "transparent.h"
 
 #include <openssl/core_names.h>
 #include <openssl/evp.h>
@@ -79,6 +80,15 @@ void real_provider_round_trip() {
   check(matches(commitment, value.public_key), "output key commitment matches");
   auto substitute = value.public_key; substitute[0] ^= 1;
   check(!matches(commitment, substitute), "substituted PQ key rejected");
+  transparent_address address{commitment};
+  const auto address_bytes = serialize(address);
+  const auto decoded_address = parse_transparent_address(address_bytes);
+  check(decoded_address.key_commitment.digest == commitment.digest,
+        "transparent PQ address round trip");
+  check(diagnostic_address(address).find("XGTX-TPQ1-") == 0,
+        "transparent address cannot be confused with private address");
+  check(authorization_privacy(value) == privacy_class::transparent_post_quantum,
+        "PQ authorization is explicitly classified transparent");
   const auto encoded_commitment = serialize(commitment);
   const auto decoded_commitment = parse_output_commitment(encoded_commitment);
   check(decoded_commitment.digest == commitment.digest, "output commitment round trip");
