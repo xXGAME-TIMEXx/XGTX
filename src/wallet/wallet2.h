@@ -52,6 +52,8 @@
 #include "common/util.h"
 #include "crypto/chacha.h"
 #include "crypto/hash.h"
+#include "xgtx_post_quantum/openssl_provider.h"
+#include "xgtx_post_quantum/transparent.h"
 #include "multisig/multisig_account.h"
 #include "ringct/rctTypes.h"
 #include "ringct/rctOps.h"
@@ -245,6 +247,11 @@ private:
 
     wallet2(cryptonote::network_type nettype = cryptonote::MAINNET, uint64_t kdf_rounds = 1, bool unattended = false, std::unique_ptr<epee::net_utils::http::http_client_factory> http_client_factory = std::unique_ptr<epee::net_utils::http::http_client_factory>(new net::http::client_factory()));
     ~wallet2();
+
+    bool has_transparent_pq_address() const noexcept;
+    bool can_sign_transparent_pq() const noexcept;
+    std::string create_transparent_pq_address();
+    std::string get_transparent_pq_address() const;
 
     using multisig_info = wallet2_basic::multisig_info;
 
@@ -666,6 +673,8 @@ private:
     void restore(const std::string& wallet_, const epee::wipeable_string& password, const std::string &device_name, bool create_address_file = false);
 
   private:
+    void finalize_transparent_pq_transaction(cryptonote::transaction& tx) const;
+
     /*!
      * \brief Creates an uninitialized multisig account
      * \outparam: the uninitialized multisig account
@@ -1747,6 +1756,7 @@ private:
     uint32_t m_rpc_version;
     bool m_enable_multisig;
     bool m_allow_mismatched_daemon_version;
+    boost::optional<xgtx_post_quantum::key_pair> m_transparent_pq_key;
 
     // Aux transaction data from device
     std::unordered_map<crypto::hash, std::string> m_tx_device;
