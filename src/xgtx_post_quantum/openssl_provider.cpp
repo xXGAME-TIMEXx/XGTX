@@ -38,6 +38,7 @@ key_pair::~key_pair() {
 
 namespace {
 
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
 const char* algorithm_name(scheme algorithm) noexcept {
   switch (algorithm) {
     case scheme::ml_dsa_65: return "ML-DSA-65";
@@ -85,6 +86,7 @@ pkey_ptr import_key_pair(const key_pair& key) {
   if (EVP_PKEY_fromdata(context.get(), &raw, EVP_PKEY_KEYPAIR, params) <= 0) return {};
   return pkey_ptr{raw};
 }
+#endif
 
 } // namespace
 
