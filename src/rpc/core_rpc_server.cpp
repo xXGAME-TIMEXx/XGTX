@@ -643,6 +643,7 @@ namespace cryptonote
     cryptonote::COMMAND_RPC_GET_OUTPUTS_BIN::request req_bin;
     req_bin.outputs = req.outputs;
     req_bin.get_txid = req.get_txid;
+    req_bin.get_pq_commitment_status = req.get_pq_commitment_status;
     cryptonote::COMMAND_RPC_GET_OUTPUTS_BIN::response res_bin;
     if(!m_core.get_outs(req_bin, res_bin))
     {
@@ -658,6 +659,7 @@ namespace cryptonote
       outkey.mask = epee::string_tools::pod_to_hex(i.mask);
       outkey.unlocked = i.unlocked;
       outkey.height = i.height;
+      outkey.has_pq_commitment = i.has_pq_commitment;
       if (req.get_txid)
         outkey.txid = epee::string_tools::pod_to_hex(i.txid);
     }

@@ -2369,14 +2369,35 @@ bool Blockchain::get_outs(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMA
     }
     const uint8_t hf_version = m_hardfork->get_current_version();
     for (const auto &t: data)
-      res.outs.push_back({t.pubkey, t.commitment, is_tx_spendtime_unlocked(t.unlock_time, hf_version), t.height, crypto::null_hash});
+      res.outs.push_back({t.pubkey, t.commitment,
+          is_tx_spendtime_unlocked(t.unlock_time, hf_version), t.height,
+          crypto::null_hash, false});
 
-    if (req.get_txid)
+    if (req.get_txid || req.get_pq_commitment_status)
     {
       for (size_t i = 0; i < req.outputs.size(); ++i)
       {
         tx_out_index toi = m_db->get_output_tx_and_index(req.outputs[i].amount, req.outputs[i].index);
-        res.outs[i].txid = toi.first;
+        if (req.get_txid)
+          res.outs[i].txid = toi.first;
+        if (req.get_pq_commitment_status)
+        {
+          constexpr std::size_t commitment_size = 38;
+          const transaction source = m_db->get_pruned_tx(toi.first);
+          CHECK_AND_ASSERT_MES(toi.second < source.vout.size(), false,
+              "Output status query references an invalid source index");
+          if (source.version >= XGTX_PQ_TRANSACTION_VERSION)
+          {
+            CHECK_AND_ASSERT_MES(source.pq_output_commitments.size() ==
+                    source.vout.size() * commitment_size,
+                false, "Source v3 transaction has malformed PQ commitments");
+            const auto begin = source.pq_output_commitments.begin() +
+                toi.second * commitment_size;
+            (void)xgtx_post_quantum::parse_output_commitment(
+                std::vector<std::uint8_t>(begin, begin + commitment_size));
+            res.outs[i].has_pq_commitment = true;
+          }
+        }
       }
     }
   }
