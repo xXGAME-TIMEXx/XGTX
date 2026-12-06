@@ -63,6 +63,20 @@ struct spent_output_context {
   std::array<std::uint8_t, 32> classic_authorization_hash{};
 };
 
+enum class transparent_input_mode : std::uint8_t {
+  invalid = 0,
+  legacy_migration = 1,
+  protected_spend = 2,
+};
+
+// Migration rings contain exactly 16 legacy outputs and no PQ proof. A
+// protected spend contains exactly one committed output and one PQ proof.
+// Every other combination is ambiguous and fails closed.
+transparent_input_mode classify_transparent_input(
+    std::size_t ring_members,
+    std::size_t protected_members,
+    bool has_proof) noexcept;
+
 enum class validation_result {
   valid,
   hybrid_not_yet_permitted,

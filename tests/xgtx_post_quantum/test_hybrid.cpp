@@ -149,6 +149,19 @@ int main() {
   check(budget.used_authorizations() == 3 && budget.used_bytes() == 15,
         "rejected transactions do not consume budget");
 
+  check(classify_transparent_input(16, 0, false) ==
+            transparent_input_mode::legacy_migration,
+        "legacy-only migration ring accepted");
+  check(classify_transparent_input(1, 1, true) ==
+            transparent_input_mode::protected_spend,
+        "single-member protected spend accepted");
+  check(classify_transparent_input(16, 1, false) == transparent_input_mode::invalid,
+        "migration ring with protected decoy rejected");
+  check(classify_transparent_input(2, 1, true) == transparent_input_mode::invalid,
+        "ambiguous protected ring rejected");
+  check(classify_transparent_input(16, 0, true) == transparent_input_mode::invalid,
+        "legacy input with unrelated proof rejected");
+
   std::vector<indexed_authorization> proofs{
       {0, sample(scheme::ml_dsa_65)}, {3, sample(scheme::slh_dsa_sha2_128s)}};
   const auto proof_bytes = serialize_proof_set(proofs);

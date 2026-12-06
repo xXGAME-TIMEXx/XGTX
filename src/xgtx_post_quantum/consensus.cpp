@@ -194,6 +194,18 @@ bool verification_budget::admit_transaction(
   return true;
 }
 
+transparent_input_mode classify_transparent_input(
+    std::size_t ring_members,
+    std::size_t protected_members,
+    bool has_proof) noexcept {
+  constexpr std::size_t migration_ring_size = 16;
+  if (ring_members == migration_ring_size && protected_members == 0 && !has_proof)
+    return transparent_input_mode::legacy_migration;
+  if (ring_members == 1 && protected_members == 1 && has_proof)
+    return transparent_input_mode::protected_spend;
+  return transparent_input_mode::invalid;
+}
+
 validation_result validate_spend_proofs(
     std::uint64_t height,
     const activation_policy& policy,
