@@ -308,10 +308,16 @@ static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt 
                 }
                 else
                 {
-                    const auto proofs = xgtx_post_quantum::parse_proof_set(tx.pq_proofs);
-                    if (proofs.size() != tx.vin.size() ||
-                        proofs.back().input_index >= tx.vin.size())
-                        throw std::invalid_argument("PQ proof/input mismatch");
+                    // Empty means legacy-only migration. A protected spend
+                    // must provide a complete proof set; input validation then
+                    // resolves every ring member and enforces the mode.
+                    if (!tx.pq_proofs.empty())
+                    {
+                        const auto proofs = xgtx_post_quantum::parse_proof_set(tx.pq_proofs);
+                        if (proofs.size() != tx.vin.size() ||
+                            proofs.back().input_index >= tx.vin.size())
+                            throw std::invalid_argument("PQ proof/input mismatch");
+                    }
                 }
             }
             catch (const std::exception&)
