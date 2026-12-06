@@ -37,4 +37,5 @@ jobs:
       - name: Run focused tests
         run: |
           ctest --test-dir build-pq --output-on-failure -R '^xgtx_post_quantum$'
-          build-pq/bin/unit_tests --gtest_filter='cn_format_utils.pq_v3_*'
+          build-pq/tests/unit_tests/unit_tests \
+            --gtest_filter='cn_format_utils.pq_v3_*'
