@@ -1,79 +1,103 @@
-# XGTX post-quantum migration
+# Transparent post-quantum migration rules
 
 > **Privacy warning:** The ML-DSA construction in this branch is an opt-in
 > **transparent** post-quantum path. Revealing its public key and proof identifies
 > the protected output being spent. It must never be advertised or rendered as
 > a private RingCT transfer. Existing private XGTX addresses remain v2.
 
-## Status
+## Current implementation status
 
-The source tree contains a consensus-neutral hybrid authorization format,
-domain-separated signing transcript, activation-policy model, strict parser,
-and an OpenSSL 3.5 provider adapter exercised with a real ML-DSA-65
-key-generation/sign/verify/tamper test. It also includes SHA3-256 output-key
-commitments and fail-closed per-transaction/per-block verification budgets.
-An indexed, canonical proof-set container is ready for a future dedicated
-transaction field; duplicate, unordered, truncated and trailing proofs fail.
-Wallet-facing key generation and signing APIs export canonical standardized
-key material, reject malformed imported key pairs, and expose a fail-closed
-provider startup self-test.
-A consensus-facing spend validator now enforces activation heights, exact input
-indexes, output-key commitments, classic-authorization binding, signature
-verification, and block budgets. It remains detached from transaction v2.
+The branch contains a domain-separated hybrid authorization format, strict
+canonical parsers, SHA3-256 output-key commitments, proof verification budgets,
+and an OpenSSL 3.5+ ML-DSA-65 provider with key generation, signing,
+verification, tamper rejection, and startup self-test coverage.
 
-An experimental transaction-v3 wire layout is now integrated behind unscheduled
-hard-fork version 17. Each output's 38-byte commitment is stored in the hashed,
-unprunable prefix. The indexed proof set is stored after the RingCT proof in the
-prunable section. Binary and JSON serializers, prunable hashing, pruning-summary
-parsing, RingCT dispatch, database v3/RCT accounting, and pre-activation version
-rejection have v3 paths. No published network schedule activates hard fork 17.
-The address payload begins with an explicit `XTPQ` binary marker and diagnostic
-text begins `XGTX-TPQ1-`, preventing UI confusion with private XGTX addresses.
-The software wallet has a `pq_address create` command. It generates ML-DSA-65
-keys through OpenSSL, stores the private key only inside the wallet's encrypted
-keys-file JSON, reloads it with canonical length and key-pair validation, omits
-it from watch-only/background key files, and scrubs private-key vector storage
-when replaced or destroyed. Sending remains disabled.
-It does **not** activate post-quantum consensus rules on the public network.
+Experimental transaction v3 is integrated behind unscheduled hard fork 17.
+Commitments are stored in the hashed, unprunable prefix; indexed proofs are
+stored after RingCT in the prunable section. Binary and JSON serialization,
+prunable hashing, pruning-summary parsing, RingCT dispatch, database accounting,
+and pre-activation rejection have v3 paths.
 
-This distinction is intentional. ML-DSA-65 public keys and signatures are 1,952
-and 3,309 bytes. SLH-DSA-SHA2-128s signatures are 7,856 bytes. They cannot be
-safely inserted into XGTX's existing `tx_extra`, whose mempool admission limit
-is much smaller. A new transaction field/version must account for their weight.
+The software wallet can generate an unmistakably transparent `XGTX-TPQ1-`
+address. Its ML-DSA private key is kept in the encrypted keys file, omitted from
+watch-only/background files, validated when reloaded, and scrubbed when its
+storage is replaced or destroyed. The v3 builder can attach a commitment to
+every output, including change, and wallet finalization can sign completed
+RingCT authorization data. User-facing sending remains disabled.
 
-## Selected construction
+ML-DSA-65 public keys and signatures are 1,952 and 3,309 bytes. They are stored
+in dedicated weight-accounted v3 fields, never in `tx_extra`. SLH-DSA-SHA2-128s
+has a reserved identifier only; no provider is silently selected.
 
-The first candidate is a separately labeled transparent-PQ output protected by
-ML-DSA-65. A valid spend must satisfy the existing XGTX authorization **and**
-the post-quantum signature, but the PQ proof reveals the actual protected
-output and therefore cannot preserve ring anonymity.
-The post-quantum transcript binds:
+This document defines the safety boundary for creating and spending XGTX
+transparent-PQ outputs. It is a design specification, not an activation plan.
+Hard fork 17 remains unscheduled.
 
-- a fixed `XGTX-HYBRID-AUTH-V1` domain;
-- the genesis hash, preventing cross-network replay;
-- the transaction-prefix hash;
-- a hash of the existing classic authorization;
-- the algorithm identifier and post-quantum public key.
+## Why protected spends cannot use an anonymous ring
 
-SLH-DSA-SHA2-128s has a reserved identifier as a diversity/fallback candidate.
-No provider is silently selected. The adapter fails closed when the requested
-algorithm is unavailable or any key/signature shape is non-canonical.
-Consensus release builds must pin OpenSSL and add NIST known-answer vectors.
+The existing RingCT signature proves ownership of one member of a ring without
+revealing which member. The ML-DSA proof identifies a committed PQ public key.
+If several ring members were accepted, a transaction could combine a classic
+signature for one member with a PQ signature for a different member. Binding
+both signatures to the same transaction hash does not prove that they authorize
+the same output.
 
-## Required work before activation
+Consequently, a transparent-PQ spend must use a single-member ring. This reveals
+the spent output, which matches the address's explicit transparent privacy class.
 
-1. Complete transaction-v3 construction in the software wallet and miner, using
-   the implemented wire fields; never use `tx_extra`.
-2. Add a backward-compatible database side table for output PQ commitments and
-   require a match while spending, including migration, detach and reorg tests.
-3. Pin the ML-DSA-65 provider build and add NIST known-answer tests.
-4. Add wallet key generation, encrypted storage, backup and recovery support.
-5. Add block, mempool, reorg, pruning, hardware-wallet and RPC tests.
-6. Benchmark verification and replace the conservative draft verification
-   limits with reviewed mainnet constants.
-7. Obtain independent cryptographic and consensus review.
-8. Ship an optional-height release first. Set a required height only after
-   migration tooling and network adoption are demonstrated.
+## Two transaction modes
 
-Until all items are complete, describe XGTX as preparing for post-quantum
-migration—not quantum-proof or post-quantum secure.
+### 1. Legacy migration
+
+A migration transaction spends only legacy, uncommitted outputs using normal
+RingCT rules and creates only v3 outputs carrying canonical PQ commitments.
+
+Every member of every input ring must resolve to a legacy output. If even one
+ring member has a PQ commitment, the input is not eligible for migration. This
+prevents a protected output from being spent without its ML-DSA key while the
+actual RingCT member remains hidden.
+
+Migration transactions carry no PQ spend proofs. They still require all normal
+classic signatures, key-image checks, fees, unlock rules, and output checks.
+
+### 2. Protected spend
+
+A protected-spend transaction spends only v3 committed outputs. Each input:
+
+- has exactly one ring member;
+- resolves to a canonical on-chain PQ commitment;
+- has exactly one proof at the matching input index;
+- uses a PQ public key matching that output commitment;
+- binds the ML-DSA signature to the genesis hash, transaction-prefix hash, and
+  completed classic RingCT authorization hash.
+
+All outputs, including change, carry canonical PQ commitments. Migration and
+protected inputs must not be mixed in one transaction.
+
+## Activation stages
+
+1. **Code-only:** reject v3 before hard fork 17. This is the current state.
+2. **Migration window:** permit legacy-only migration transactions and protected
+   spends. Existing v2 transactions remain valid.
+3. **Optional adoption:** wallets expose migration with an unavoidable privacy
+   warning and explicit confirmation.
+4. **Reviewed enforcement:** only after recovery tests, reorg/pruning tests,
+   benchmarks, provider pinning, official KATs, and independent review may a
+   later release consider requiring protected outputs.
+
+No activation height should be published until every rule above is implemented
+as consensus code and covered by end-to-end tests.
+
+## Required before activation
+
+1. Implement the legacy-only ring classification and migration transaction mode
+   described above, with consensus and wallet tests.
+2. Add explicit wallet backup/recovery and confirmed protected-spend tests.
+3. Add block, mempool, reorg, pruning, RPC, and offline-signing tests.
+4. Pin the release provider and add official NIST ML-DSA-65 known-answer vectors.
+5. Benchmark verification and finalize reviewed transaction and block limits.
+6. Obtain independent cryptographic, privacy, and consensus review.
+7. Publish an activation height only in a later reviewed release.
+
+Until then, describe XGTX as preparing for post-quantum migration—not
+quantum-proof or post-quantum secure.

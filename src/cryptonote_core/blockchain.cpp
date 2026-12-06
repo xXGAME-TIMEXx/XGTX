@@ -3578,6 +3578,11 @@ bool Blockchain::check_tx_inputs(transaction& tx,
             "Transparent PQ transaction contains unsupported input type");
         const auto& input = boost::get<txin_to_key>(tx.vin[input_index]);
         const auto offsets = relative_output_offsets_to_absolute(input.key_offsets);
+        // This path is explicitly transparent. Requiring the protected output
+        // to be the only ring member prevents a classic signature for one
+        // member from being combined with a PQ signature for another member.
+        CHECK_AND_ASSERT_MES(offsets.size() == 1, false,
+            "Transparent PQ spends require a single-member ring");
         const auto sought = xgtx_post_quantum::commit_public_key(
             proof.algorithm, proof.public_key);
         std::size_t commitment_matches = 0;
