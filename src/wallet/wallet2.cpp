@@ -1325,10 +1325,16 @@ std::string wallet2::get_transparent_pq_address() const
   return xgtx_post_quantum::diagnostic_address({commitment});
 }
 
-void wallet2::finalize_transparent_pq_transaction(cryptonote::transaction& tx) const
+void wallet2::finalize_transparent_pq_transaction(cryptonote::transaction& tx, bool migration) const
 {
   if (tx.version < XGTX_PQ_TRANSACTION_VERSION)
     return;
+  if (migration)
+  {
+    THROW_WALLET_EXCEPTION_IF(!tx.pq_proofs.empty(), error::wallet_internal_error,
+        "Transparent PQ migration must not carry spend proofs");
+    return;
+  }
 
   THROW_WALLET_EXCEPTION_IF(!can_sign_transparent_pq(), error::wallet_internal_error,
       "Transparent PQ transaction requires this wallet's ML-DSA private key");
@@ -9306,12 +9312,12 @@ std::pair<std::set<uint64_t>, size_t> outs_unique(const std::vector<std::vector<
   return std::make_pair(std::move(unique), total);
 }
 
-void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs, const std::vector<size_t> &selected_transfers, size_t fake_outputs_count, bool rct, std::unordered_set<crypto::public_key> &valid_public_keys_cache)
+void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs, const std::vector<size_t> &selected_transfers, size_t fake_outputs_count, bool rct, std::unordered_set<crypto::public_key> &valid_public_keys_cache, bool legacy_only)
 {
   std::vector<uint64_t> rct_offsets;
   for (size_t attempts = 3; attempts > 0; --attempts)
   {
-    get_outs(outs, selected_transfers, fake_outputs_count, rct_offsets, valid_public_keys_cache);
+    get_outs(outs, selected_transfers, fake_outputs_count, rct_offsets, valid_public_keys_cache, legacy_only);
 
     if (!rct)
       return;
@@ -9335,10 +9341,20 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
   THROW_WALLET_EXCEPTION(error::wallet_internal_error, tr("Transaction sanity check failed"));
 }
 
-void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs, const std::vector<size_t> &selected_transfers, size_t fake_outputs_count, std::vector<uint64_t> &rct_offsets, std::unordered_set<crypto::public_key> &valid_public_keys_cache)
+void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs, const std::vector<size_t> &selected_transfers, size_t fake_outputs_count, std::vector<uint64_t> &rct_offsets, std::unordered_set<crypto::public_key> &valid_public_keys_cache, bool legacy_only)
 {
   LOG_PRINT_L2("fake_outputs_count: " << fake_outputs_count);
   outs.clear();
+
+  if (legacy_only)
+  {
+    THROW_WALLET_EXCEPTION_IF(fake_outputs_count != 15, error::wallet_internal_error,
+        "Transparent PQ migration requires exactly 15 decoys");
+    for (const size_t index : selected_transfers)
+      THROW_WALLET_EXCEPTION_IF(m_transfers[index].m_tx.version >= XGTX_PQ_TRANSACTION_VERSION,
+          error::wallet_internal_error,
+          "Transparent PQ migration selected an already protected real output");
+  }
 
   if (fake_outputs_count > 0)
   {
@@ -9807,6 +9823,7 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
       COMMAND_RPC_GET_OUTPUTS_BIN::request chunk_req = AUTO_VAL_INIT(chunk_req);
       COMMAND_RPC_GET_OUTPUTS_BIN::response chunk_daemon_resp = AUTO_VAL_INIT(chunk_daemon_resp);
       chunk_req.get_txid = false;
+      chunk_req.get_pq_commitment_status = legacy_only;
       const size_t this_chunk_size = std::min<size_t>(req.outputs.size() - offset, chunk_size);
       chunk_req.outputs.reserve(this_chunk_size);
       for (size_t i = 0; i < this_chunk_size; ++i)
@@ -9865,7 +9882,8 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
           if (daemon_resp.outs[i].key == td.get_public_key())
             if (daemon_resp.outs[i].mask == mask)
               if (daemon_resp.outs[i].unlocked)
-                real_out_found = true;
+                if (!legacy_only || !daemon_resp.outs[i].has_pq_commitment)
+                  real_out_found = true;
       }
       THROW_WALLET_EXCEPTION_IF(!real_out_found, error::wallet_internal_error,
           "Daemon response did not include the requested real output");
@@ -9893,7 +9911,8 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
                   if (req.outputs[i].index == out)
                   {
                     LOG_PRINT_L2("Index " << i << "/" << requested_outputs_count << ": idx " << req.outputs[i].index << " (real " << td.m_global_output_index << "), unlocked " << daemon_resp.outs[i].unlocked << ", key " << daemon_resp.outs[i].key << " (from existing ring)");
-                    tx_add_fake_output(outs, req.outputs[i].index, daemon_resp.outs[i].key, daemon_resp.outs[i].mask, td.m_global_output_index, daemon_resp.outs[i].unlocked, valid_public_keys_cache);
+                    if (!legacy_only || !daemon_resp.outs[i].has_pq_commitment)
+                      tx_add_fake_output(outs, req.outputs[i].index, daemon_resp.outs[i].key, daemon_resp.outs[i].mask, td.m_global_output_index, daemon_resp.outs[i].unlocked, valid_public_keys_cache);
                     found = true;
                     break;
                   }
@@ -9921,7 +9940,8 @@ void wallet2::get_outs(std::vector<std::vector<tools::wallet2::get_outs_entry>> 
 
         // Try adding this output's information to result ring if output isn't invalid
         LOG_PRINT_L2("Index " << i << "/" << requested_outputs_count << ": idx " << req.outputs[i].index << " (real " << td.m_global_output_index << "), unlocked " << daemon_resp.outs[i].unlocked << ", key " << daemon_resp.outs[i].key);
-        tx_add_fake_output(outs, req.outputs[i].index, daemon_resp.outs[i].key, daemon_resp.outs[i].mask, td.m_global_output_index, daemon_resp.outs[i].unlocked, valid_public_keys_cache);
+        if (!legacy_only || !daemon_resp.outs[i].has_pq_commitment)
+          tx_add_fake_output(outs, req.outputs[i].index, daemon_resp.outs[i].key, daemon_resp.outs[i].mask, td.m_global_output_index, daemon_resp.outs[i].unlocked, valid_public_keys_cache);
       }
       if (outs.back().size() < fake_outputs_count + 1)
       {
@@ -10130,11 +10150,34 @@ void wallet2::transfer_selected(const std::vector<cryptonote::tx_destination_ent
 
 void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry> dsts, const std::vector<size_t>& selected_transfers, size_t fake_outputs_count,
   std::vector<std::vector<tools::wallet2::get_outs_entry>> &outs, std::unordered_set<crypto::public_key> &valid_public_keys_cache,
-  uint64_t fee, const std::vector<uint8_t>& extra, cryptonote::transaction& tx, pending_tx &ptx, const rct::RCTConfig &rct_config, bool use_view_tags, const xgtx_exchange::envelope* exchange)
+  uint64_t fee, const std::vector<uint8_t>& extra, cryptonote::transaction& tx, pending_tx &ptx, const rct::RCTConfig &rct_config, bool use_view_tags, const xgtx_exchange::envelope* exchange, bool transparent_pq_migration)
 {
   using namespace cryptonote;
   // throw if attempting a transaction with no destinations
   THROW_WALLET_EXCEPTION_IF(dsts.empty(), error::zero_destination);
+
+  std::vector<std::uint8_t> migration_commitment;
+  if (transparent_pq_migration)
+  {
+    THROW_WALLET_EXCEPTION_IF(exchange || m_watch_only || m_multisig || key_on_device(),
+        error::wallet_internal_error,
+        "Transparent PQ migration requires a full non-multisig software wallet");
+    THROW_WALLET_EXCEPTION_IF(!can_sign_transparent_pq(), error::wallet_internal_error,
+        "Create and save a transparent PQ address before migrating");
+    THROW_WALLET_EXCEPTION_IF(fake_outputs_count != 15, error::wallet_internal_error,
+        "Transparent PQ migration requires ring size 16");
+    migration_commitment = xgtx_post_quantum::serialize(
+        xgtx_post_quantum::commit_public_key(
+            m_transparent_pq_key->algorithm, m_transparent_pq_key->public_key));
+    for (auto& destination : dsts)
+    {
+      THROW_WALLET_EXCEPTION_IF(
+          m_subaddresses.count(destination.addr.m_spend_public_key) == 0,
+          error::wallet_internal_error,
+          "Transparent PQ migration destinations must belong to this wallet");
+      destination.transparent_pq_commitment = migration_commitment;
+    }
+  }
 
   uint64_t upper_transaction_weight_limit = get_upper_transaction_weight_limit();
   uint64_t needed_money = fee;
@@ -10171,7 +10214,8 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
     THROW_WALLET_EXCEPTION_IF(subaddr_account != m_transfers[*i].m_subaddr_index.major, error::wallet_internal_error, "the tx uses funds from multiple accounts");
 
   if (outs.empty())
-    get_outs(outs, selected_transfers, fake_outputs_count, all_rct, valid_public_keys_cache); // may throw
+    get_outs(outs, selected_transfers, fake_outputs_count, all_rct,
+        valid_public_keys_cache, transparent_pq_migration); // may throw
 
   //prepare inputs
   LOG_PRINT_L2("preparing outputs");
@@ -10231,6 +10275,8 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
   std::vector<cryptonote::tx_destination_entry> splitted_dsts = dsts;
   cryptonote::tx_destination_entry change_dts = AUTO_VAL_INIT(change_dts);
   change_dts.amount = found_money - needed_money;
+  if (transparent_pq_migration)
+    change_dts.transparent_pq_commitment = migration_commitment;
   if (change_dts.amount == 0)
   {
     if (splitted_dsts.size() == 1)
@@ -10299,7 +10345,7 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
     }
     LOG_PRINT_L2("constructed tx, r="<<r);
     THROW_WALLET_EXCEPTION_IF(!r, error::tx_not_constructed, sources, dsts, m_nettype);
-    finalize_transparent_pq_transaction(tx);
+    finalize_transparent_pq_transaction(tx, transparent_pq_migration);
   }
   THROW_WALLET_EXCEPTION_IF(upper_transaction_weight_limit <= get_transaction_weight(tx), error::tx_too_big, tx, upper_transaction_weight_limit);
 
@@ -10579,10 +10625,14 @@ static uint32_t get_count_above(const std::vector<wallet2::transfer_details> &tr
 // This system allows for sending (almost) the entire balance, since it does
 // not generate spurious change in all txes, thus decreasing the instantaneous
 // usable balance.
-std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryptonote::tx_destination_entry> dsts, const size_t fake_outs_count, fee_priority priority, const std::vector<uint8_t>& original_extra, uint32_t subaddr_account, std::set<uint32_t> subaddr_indices, const unique_index_container& subtract_fee_from_outputs, const xgtx_exchange::envelope* exchange)
+std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryptonote::tx_destination_entry> dsts, const size_t fake_outs_count, fee_priority priority, const std::vector<uint8_t>& original_extra, uint32_t subaddr_account, std::set<uint32_t> subaddr_indices, const unique_index_container& subtract_fee_from_outputs, const xgtx_exchange::envelope* exchange, bool transparent_pq_migration)
 {
   const auto extra=exchange?xgtx_exchange::reserve_wallet_carrier(original_extra,*exchange):original_extra;
   if(exchange && (m_watch_only || m_multisig || key_on_device()))throw std::invalid_argument("Exchange requires a full software wallet");
+  THROW_WALLET_EXCEPTION_IF(transparent_pq_migration && exchange,
+      error::wallet_internal_error, "Exchange and transparent PQ migration cannot be combined");
+  THROW_WALLET_EXCEPTION_IF(transparent_pq_migration && fake_outs_count != 15,
+      error::wallet_internal_error, "Transparent PQ migration requires ring size 16");
   //ensure device is let in NONE mode in any case
   hw::device &hwdev = m_account.get_device();
   boost::unique_lock<hw::device> hwdev_lock (hwdev);
@@ -11105,7 +11155,7 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryp
       auto tx_dsts = tx.get_adjusted_dsts(needed_fee);
       if (use_rct)
         transfer_selected_rct(tx_dsts, tx.selected_transfers, fake_outs_count, outs, valid_public_keys_cache, needed_fee, extra,
-          test_tx, test_ptx, rct_config, use_view_tags, exchange);
+          test_tx, test_ptx, rct_config, use_view_tags, exchange, transparent_pq_migration);
       else
         transfer_selected(tx_dsts, tx.selected_transfers, fake_outs_count, outs, valid_public_keys_cache, needed_fee, extra,
           detail::digit_split_strategy, tx_dust_policy(::config::DEFAULT_DUST_THRESHOLD), test_tx, test_ptx, use_view_tags);
@@ -11149,7 +11199,7 @@ std::vector<wallet2::pending_tx> wallet2::create_transactions_2(std::vector<cryp
 
           if (use_rct)
             transfer_selected_rct(tx_dsts, tx.selected_transfers, fake_outs_count, outs, valid_public_keys_cache, needed_fee, extra,
-              test_tx, test_ptx, rct_config, use_view_tags, exchange);
+              test_tx, test_ptx, rct_config, use_view_tags, exchange, transparent_pq_migration);
           else
             transfer_selected(tx_dsts, tx.selected_transfers, fake_outs_count, outs, valid_public_keys_cache, needed_fee, extra,
               detail::digit_split_strategy, tx_dust_policy(::config::DEFAULT_DUST_THRESHOLD), test_tx, test_ptx, use_view_tags);
@@ -11229,7 +11279,7 @@ skip_tx:
                             test_tx,                    /* OUT   cryptonote::transaction& tx, */
                             test_ptx,                   /* OUT   cryptonote::transaction& tx, */
                             rct_config,
-                            use_view_tags, exchange);   /* const bool use_view_tags */
+                            use_view_tags, exchange, transparent_pq_migration);   /* const bool use_view_tags */
     } else {
       transfer_selected(tx_dsts,
                         tx.selected_transfers,
