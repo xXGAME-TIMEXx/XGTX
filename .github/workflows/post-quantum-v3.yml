@@ -52,7 +52,7 @@ jobs:
             -DXGTX_BUILD_POST_QUANTUM_TESTS=ON -DUSE_DEVICE_TREZOR=OFF \
             -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
       - name: Build post-quantum and unit tests
-        run: cmake --build build-pq --target xgtx_post_quantum_tests unit_tests --parallel 2
+        run: cmake --build build-pq --target xgtx_post_quantum_tests unit_tests simplewallet --parallel 2
       - name: Run focused tests
         run: |
           ctest --test-dir build-pq --output-on-failure -R '^xgtx_post_quantum$'
