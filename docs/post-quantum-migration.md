@@ -101,3 +101,6 @@ as consensus code and covered by end-to-end tests.
 
 Until then, describe XGTX as preparing for post-quantum migration—not
 quantum-proof or post-quantum secure.
+
+The live release-gate matrix and external-review scope are maintained in
+`docs/post-quantum-release-gates.md` and `docs/post-quantum-audit-package.md`.

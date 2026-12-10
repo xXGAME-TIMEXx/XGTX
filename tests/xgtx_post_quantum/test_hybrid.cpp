@@ -7,6 +7,7 @@
 #include <openssl/evp.h>
 
 #include <cstdlib>
+#include <chrono>
 #include <functional>
 #include <iostream>
 
@@ -49,6 +50,13 @@ public:
   bool verify(scheme, const std::vector<std::uint8_t>&,
               const std::vector<std::uint8_t>&,
               const std::vector<std::uint8_t>&) const override { return true; }
+};
+
+class rejecting_verifier final : public verifier {
+public:
+  bool verify(scheme, const std::vector<std::uint8_t>&,
+              const std::vector<std::uint8_t>&,
+              const std::vector<std::uint8_t>&) const override { return false; }
 };
 
 void real_provider_round_trip() {
@@ -205,6 +213,58 @@ int main() {
                               accept, consensus_budget) ==
             validation_result::classic_authorization_mismatch,
         "consensus adapter rejects wrong classic authorization");
+
+  verification_budget out_of_range_budget{generous};
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent}, {{1, proof}},
+                              accept, out_of_range_budget) ==
+            validation_result::input_index_out_of_range,
+        "consensus adapter rejects out-of-range proof index");
+  auto wrong_algorithm = sample(scheme::slh_dsa_sha2_128s);
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent},
+                              {{0, wrong_algorithm}}, accept, out_of_range_budget) ==
+            validation_result::algorithm_mismatch,
+        "consensus adapter rejects algorithm substitution");
+  rejecting_verifier reject_signature;
+  verification_budget invalid_signature_budget{generous};
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent}, {{0, proof}},
+                              reject_signature, invalid_signature_budget) ==
+            validation_result::invalid_signature,
+        "consensus adapter rejects invalid signature");
+
+  verification_limits starved_limits;
+  starved_limits.max_authorizations_per_transaction = 1;
+  starved_limits.max_authorizations_per_block = 1;
+  starved_limits.max_authorization_bytes_per_transaction = 1;
+  starved_limits.max_authorization_bytes_per_block = 1;
+  verification_budget starved_budget{starved_limits};
+  check(validate_spend_proofs(200, staged, chain, tx_prefix, {spent}, {{0, proof}},
+                              accept, starved_budget) ==
+            validation_result::verification_budget_exceeded,
+        "consensus adapter rejects proof exceeding verification budget");
+
+  auto truncated_set = proof_bytes;
+  truncated_set.pop_back();
+  rejects([&] { (void)parse_proof_set(truncated_set); }, "truncated proof set rejected");
+  auto corrupt_magic = proof_bytes;
+  corrupt_magic[0] ^= 1;
+  rejects([&] { (void)parse_proof_set(corrupt_magic); }, "corrupt proof magic rejected");
+  auto zero_count = proof_bytes;
+  zero_count[5] = 0; zero_count[6] = 0;
+  rejects([&] { (void)parse_proof_set(zero_count); }, "empty encoded proof set rejected");
+
+  // A small, non-normative performance smoke test catches catastrophic
+  // regressions without imposing hardware-dependent pass/fail timing limits.
+  const auto benchmark_start = std::chrono::steady_clock::now();
+  constexpr std::size_t benchmark_iterations = 1000;
+  for (std::size_t i = 0; i < benchmark_iterations; ++i)
+  {
+    const auto encoded = serialize_proof_set({{0, proof}});
+    check(parse_proof_set(encoded).size() == 1, "benchmark proof round trip");
+  }
+  const auto benchmark_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - benchmark_start).count();
+  std::cout << "PQ canonical proof benchmark: " << benchmark_iterations
+            << " round trips in " << benchmark_ms << " ms\n";
 
   std::cout << "xgtx post-quantum format checks passed\n";
 }

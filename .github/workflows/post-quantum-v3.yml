@@ -38,4 +38,4 @@ jobs:
         run: |
           ctest --test-dir build-pq --output-on-failure -R '^xgtx_post_quantum$'
           build-pq/tests/unit_tests/unit_tests \
-            --gtest_filter='cn_format_utils.pq_v3_*'
+            --gtest_filter='cn_format_utils.pq_v3_*:tx_verification_utils.ver_input_proofs_rings'

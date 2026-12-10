@@ -1,0 +1,27 @@
+# Post-quantum release gates
+
+This checklist is intentionally fail-closed. A blank or `BLOCKED` item means
+hard fork 17 stays unscheduled and user-facing migration stays disabled.
+
+| Gate | Evidence | Status |
+|---|---|---|
+| Canonical formats and parser attacks | `xgtx_post_quantum_tests` | AUTOMATED |
+| v3 wire format, pruning and hashing | `cn_format_utils.pq_v3_*` | AUTOMATED |
+| Activation and malformed transaction rejection | `tx_verification_utils.ver_input_proofs_rings` | AUTOMATED |
+| Wallet construction and protected-decoy filtering | Full Ubuntu compile; source review required | PARTIAL |
+| Daemon-backed lifecycle and reorg/prune | Dedicated integration fixture | BLOCKED |
+| Backup/restore/interruption/offline signing | Dedicated wallet fixture | BLOCKED |
+| Official NIST ML-DSA KATs | Pinned-provider vector report | BLOCKED |
+| Resource/fee limits | Multi-platform benchmark report and review | BLOCKED |
+| Independent audit | Published reports and resolved findings | BLOCKED |
+| Reproducible release builds | Signed build manifests | BLOCKED |
+| Activation height | Separate reviewed release | BLOCKED |
+
+## Current operational state
+
+- HF17 activation height: **not configured**
+- User migration command: **not exposed**
+- Existing v2 consensus: **unchanged**
+- Marketing claim allowed: **“preparing for post-quantum migration”**
+- Claims forbidden: **“quantum-proof,” “post-quantum secure,” or equivalent**
+
