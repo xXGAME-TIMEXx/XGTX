@@ -30,6 +30,7 @@
 
 #include "cryptonote_core/cryptonote_tx_utils.h"
 #include "cryptonote_core/tx_verification_utils.h"
+#include "xgtx_post_quantum/consensus.h"
 
 TEST(tx_verification_utils, make_input_verification_id)
 {
@@ -219,6 +220,52 @@ TEST(tx_verification_utils, ver_input_proofs_rings)
     cryptonote::tx_verification_context tvc{};
     ASSERT_TRUE(cryptonote::ver_non_input_consensus(deserialized_tx, tvc, HF_VERSION));
     ASSERT_FALSE(tvc.m_verifivation_failed);
+
+    // A v3 transaction without spend proofs is the canonical legacy migration
+    // shape.  It is rejected before HF17, accepted at HF17, and every output
+    // must carry a well-formed PQ commitment.
+    cryptonote::transaction migration_tx = deserialized_tx;
+    migration_tx.version = XGTX_PQ_TRANSACTION_VERSION;
+    const auto commitment = xgtx_post_quantum::serialize(
+        xgtx_post_quantum::output_commitment{xgtx_post_quantum::scheme::ml_dsa_65, {}});
+    for (size_t i = 0; i < migration_tx.vout.size(); ++i)
+        migration_tx.pq_output_commitments.insert(migration_tx.pq_output_commitments.end(),
+            commitment.begin(), commitment.end());
+    migration_tx.invalidate_hashes();
+
+    cryptonote::tx_verification_context pre_activation_tvc{};
+    EXPECT_FALSE(cryptonote::ver_non_input_consensus(
+        migration_tx, pre_activation_tvc, HF_VERSION_XGTX_POST_QUANTUM - 1));
+    EXPECT_TRUE(pre_activation_tvc.m_verifivation_failed);
+
+    cryptonote::tx_verification_context migration_tvc{};
+    EXPECT_TRUE(cryptonote::ver_non_input_consensus(
+        migration_tx, migration_tvc, HF_VERSION_XGTX_POST_QUANTUM));
+    EXPECT_FALSE(migration_tvc.m_verifivation_failed);
+
+    cryptonote::transaction malformed_commitment_tx = migration_tx;
+    malformed_commitment_tx.pq_output_commitments.front() ^= 1;
+    malformed_commitment_tx.invalidate_hashes();
+    cryptonote::tx_verification_context malformed_commitment_tvc{};
+    EXPECT_FALSE(cryptonote::ver_non_input_consensus(
+        malformed_commitment_tx, malformed_commitment_tvc, HF_VERSION_XGTX_POST_QUANTUM));
+    EXPECT_TRUE(malformed_commitment_tvc.m_invalid_input);
+
+    // A non-empty proof field denotes protected spends and must contain one
+    // indexed proof for every input.  A syntactically valid partial set must
+    // fail before expensive signature verification.
+    const auto params = xgtx_post_quantum::parameters(xgtx_post_quantum::scheme::ml_dsa_65);
+    xgtx_post_quantum::authorization authorization{
+        xgtx_post_quantum::scheme::ml_dsa_65, {},
+        std::vector<uint8_t>(params.public_key_bytes),
+        std::vector<uint8_t>(params.signature_bytes)};
+    cryptonote::transaction incomplete_proof_tx = migration_tx;
+    incomplete_proof_tx.pq_proofs = xgtx_post_quantum::serialize_proof_set({{0, authorization}});
+    incomplete_proof_tx.invalidate_hashes();
+    cryptonote::tx_verification_context incomplete_proof_tvc{};
+    EXPECT_FALSE(cryptonote::ver_non_input_consensus(
+        incomplete_proof_tx, incomplete_proof_tvc, HF_VERSION_XGTX_POST_QUANTUM));
+    EXPECT_TRUE(incomplete_proof_tvc.m_invalid_input);
 
     // test verify input rings [positive]
     EXPECT_TRUE(cryptonote::ver_input_proofs_rings(deserialized_tx, mixrings));
