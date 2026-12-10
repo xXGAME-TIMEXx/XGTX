@@ -1,7633 +1,5331 @@
-Warning: truncated output (original token count: 106569)
-Total output lines: 11448
-
-// Copyright (c) 2014-2024, The Monero Project
-// 
-// All rights reserved.
-// 
-// Redistribution and use in source and binary forms, with or without modification, are
-// permitted provided that the following conditions are met:
-// 
-// 1. Redistributions of source code must retain the above copyright notice, this list of
-//    conditions and the following disclaimer.
-// 
-// 2. Redistributions in binary form must reproduce the above copyright notice, this list
-//    of conditions and the following disclaimer in the documentation and/or other
-//    materials provided with the distribution.
-// 
-// 3. Neither the name of the copyright holder nor the names of its contributors may be
-//    used to endorse or promote products derived from this software without specific
-//    prior written permission.
-// 
-// THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY
-// EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF
-// MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL
-// THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
-// SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO,
-// PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
-// INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT,
-// STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF
-// THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-// 
-// Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
-
-/*!
- * \file simplewallet.cpp
- * 
- * \brief Source file that defines simple_wallet class.
- */
-
-// use boost bind placeholders for now
-#define BOOST_BIND_GLOBAL_PLACEHOLDERS 1
-#include <boost/bind.hpp>
-
-#include <locale.h>
-#include <iostream>
-#include <sstream>
-#include <fstream>
-#include <string_view>
-#include <boost/lexical_cast.hpp>
-#include <boost/program_options.hpp>
-#include <boost/algorithm/string.hpp>
-#include <boost/format.hpp>
-#include <boost/regex.hpp>
-#include <boost/range/adaptor/transformed.hpp>
-#include <boost/filesystem.hpp>
-#include "include_base_utils.h"
-#include "console_handler.h"
-#include "common/command_line.h"
-#include "common/util.h"
-#include "common/scoped_message_writer.h"
-#include "simplewallet.h"
-#include "cryptonote_basic/cryptonote_format_utils.h"
-#include "storages/http_abstract_invoke.h"
-#include "rpc/core_rpc_server_commands_defs.h"
-#include "mnemonics/electrum-words.h"
-#include "multisig/multisig.h"
-#include "wallet/wallet_args.h"
-#include "wallet/fee_priority.h"
-#include "version.h"
-#include <stdexcept>
-#include "wallet/message_store.h"
-#include "QrCode.hpp"
-
-#ifdef WIN32
-#include <boost/locale.hpp>
-#include <fcntl.h>
-#endif
-
-#ifdef HAVE_READLINE
-#include "readline_buffer.h"
-#endif
-
-using namespace std;
-using namespace epee;
-using namespace cryptonote;
-using boost::lexical_cast;
-namespace po = boost::program_options;
-typedef cryptonote::simple_wallet sw;
-using tools::fee_priority;
-
-#undef MONERO_DEFAULT_LOG_CATEGORY
-#define MONERO_DEFAULT_LOG_CATEGORY "wallet.simplewallet"
-
-#define EXTENDED_LOGS_FILE "wallet_details.log"
-
-#define OLD_AGE_WARN_THRESHOLD (30 * 86400 / DIFFICULTY_TARGET_V2) // 30 days
-
-#define LOCK_IDLE_SCOPE() \
-  bool auto_refresh_enabled = m_auto_refresh_enabled.load(std::memory_order_relaxed); \
-  m_auto_refresh_enabled.store(false, std::memory_order_relaxed); \
-  /* stop any background refresh and other processes, and take over */ \
-  m_wallet->stop(); \
-  boost::unique_lock<boost::mutex> lock(m_idle_mutex); \
-  m_idle_cond.notify_all(); \
-  const epee::scope_guard scope_exit_handler([&](){ \
-    /* m_idle_mutex is still locked here */ \
-    m_auto_refresh_enabled.store(auto_refresh_enabled, std::memory_order_relaxed); \
-    m_idle_cond.notify_one(); \
-  })
-
-#define SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(code) \
-  LOCK_IDLE_SCOPE(); \
-  boost::optional<tools::password_container> pwd_container = boost::none; \
-  if (m_wallet->ask_password() && !(pwd_container = get_and_verify_password())) { code; } \
-  tools::wallet_keys_unlocker unlocker(*m_wallet, pwd_container ? &pwd_container->password() : nullptr);
-
-#define SCOPED_WALLET_UNLOCK() SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(return true;)
-
-#define PRINT_USAGE(usage_help) fail_msg_writer() << boost::format(tr("usage: %s")) % usage_help;
-
-#define LONG_PAYMENT_ID_SUPPORT_CHECK() \
-  do { \
-    fail_msg_writer() << tr("Error: Long payment IDs are obsolete."); \
-    fail_msg_writer() << tr("Long payment IDs were not encrypted on the blockchain and would harm your privacy."); \
-    fail_msg_writer() << tr("If the party you're sending to still requires a long payment ID, please notify them."); \
-    return true; \
-  } while(0)
-
-#define REFRESH_PERIOD 90 // seconds
-
-#define MAX_MNEW_ADDRESSES 65536
-
-#define CHECK_MULTISIG_ENABLED() \
-  do \
-  { \
-    if (!m_wallet->is_multisig_enabled()) \
-    { \
-      fail_msg_writer() << tr("Multisig is disabled."); \
-      fail_msg_writer() << tr("Multisig is an experimental feature and may have bugs. Things that could go wrong include: funds sent to a multisig wallet can't be spent at all, can only be spent with the participation of a malicious group member, or can be stolen by a malicious group member."); \
-      fail_msg_writer() << tr("You can enable it with:"); \
-      fail_msg_writer() << tr("  set enable-multisig-experimental 1"); \
-      return false; \
-    } \
-  } while(0)
-
-#define CHECK_IF_BACKGROUND_SYNCING(msg) \
-  do \
-  { \
-    if (m_wallet->is_background_wallet() || m_wallet->is_background_syncing()) \
-    { \
-      std::string type = m_wallet->is_background_wallet() ? "background wallet" : "background syncing wallet"; \
-      fail_msg_writer() << boost::format(tr("%s %s")) % type % msg; \
-      return false; \
-    } \
-  } while (0)
-
-namespace
-{
-  constexpr std::array<std::string_view, 5> allowed_priority_strings = tools::fee_priority_utilities::fee_priority_strings;
-  const auto arg_wallet_file = wallet_args::arg_wallet_file();
-  const command_line::arg_descriptor<std::string> arg_wallet_dir = {"wallet-dir", sw::tr("Directory to look for and save wallet files. The path must be absolute and will get ignored if a wallet file is also specified by its absolute path."), ""};
-  const command_line::arg_descriptor<std::string> arg_generate_new_wallet = {"generate-new-wallet", sw::tr("Generate new wallet and save it to <arg>"), ""};
-  const command_line::arg_descriptor<std::string> arg_generate_from_device = {"generate-from-device", sw::tr("Generate new wallet from device and save it to <arg>"), ""};
-  const command_line::arg_descriptor<std::string> arg_generate_from_view_key = {"generate-from-view-key", sw::tr("Generate incoming-only wallet from view key"), ""};
-  const command_line::arg_descriptor<std::string> arg_generate_from_spend_key = {"generate-from-spend-key", sw::tr("Generate deterministic wallet from spend key"), ""};
-  const command_line::arg_descriptor<std::string> arg_generate_from_keys = {"generate-from-keys", sw::tr("Generate wallet from private keys"), ""};
-  const command_line::arg_descriptor<std::string> arg_generate_from_multisig_keys = {"generate-from-multisig-keys", sw::tr("Generate a master wallet from multisig wallet keys"), ""};
-  const auto arg_generate_from_json = wallet_args::arg_generate_from_json();
-  const command_line::arg_descriptor<std::string> arg_mnemonic_language = {"mnemonic-language", sw::tr("Language for mnemonic"), ""};
-  const command_line::arg_descriptor<std::string> arg_electrum_seed = {"electrum-seed", sw::tr("Specify Electrum seed for wallet recovery/creation"), ""};
-  const command_line::arg_descriptor<bool> arg_restore_deterministic_wallet = {"restore-deterministic-wallet", sw::tr("Recover wallet using Electrum-style mnemonic seed"), false};
-  const command_line::arg_descriptor<bool> arg_restore_from_seed = {"restore-from-seed", sw::tr("alias for --restore-deterministic-wallet"), false};
-  const command_line::arg_descriptor<bool> arg_restore_multisig_wallet = {"restore-multisig-wallet", sw::tr("Recover multisig wallet using Electrum-style mnemonic seed"), false};
-  const command_line::arg_descriptor<bool> arg_non_deterministic = {"non-deterministic", sw::tr("Generate non-deterministic view and spend keys"), false};
-  const command_line::arg_descriptor<uint64_t> arg_restore_height = {"restore-height", sw::tr("Restore from specific blockchain height"), 0};
-  const command_line::arg_descriptor<std::string> arg_restore_date = {"restore-date", sw::tr("Restore from estimated blockchain height on specified date"), ""};
-  const command_line::arg_descriptor<bool> arg_do_not_relay = {"do-not-relay", sw::tr("The newly created transaction will not be relayed to the xXGAME-TIMEXx network"), false};
-  const command_line::arg_descriptor<bool> arg_create_address_file = {"create-address-file", sw::tr("Create an address file for new wallets"), false};
-  const command_line::arg_descriptor<std::string> arg_subaddress_lookahead = {"subaddress-lookahead", tools::wallet2::tr("Set subaddress lookahead sizes to <major>:<minor>"), ""};
-  const command_line::arg_descriptor<bool> arg_use_english_language_names = {"use-english-language-names", sw::tr("Display English language names"), false};
-
-  const command_line::arg_descriptor< std::vector<std::string> > arg_command = {"command", ""};
-
-  const char* USAGE_START_MINING("start_mining [<number_of_threads>] [bg_mining] [ignore_battery]");
-  const char* USAGE_SET_DAEMON("set_daemon <host>[:<port>] [trusted|untrusted|this-is-probably-a-spy-node]");
-  const char* USAGE_SHOW_BALANCE("balance [detail]");
-  const char* USAGE_INCOMING_TRANSFERS("incoming_transfers [available|unavailable] [verbose] [uses] [index=<N1>[,<N2>[,...]]]");
-  const char* USAGE_PAYMENTS("payments <PID_1> [<PID_2> ... <PID_N>]");
-  const char* USAGE_PAYMENT_ID("payment_id");
-  const char* USAGE_TRANSFER("transfer [index=<N1>[,<N2>,...]] [<priority>] [<ring_size>] (<URI> | <address> <amount>) [subtractfeefrom=<D0>[,<D1>,all,...]] [<payment_id>]");
-  const char* USAGE_SWEEP_ALL("sweep_all [index=<N1>[,<N2>,...] | index=all] [<priority>] [<ring_size>] [outputs=<N>] <address> [<payment_id (obsolete)>]");
-  const char* USAGE_SWEEP_ACCOUNT("sweep_account <account> [index=<N1>[,<N2>,...] | index=all] [<priority>] [<ring_size>] [outputs=<N>] <address> [<payment_id (obsolete)>]");
-  const char* USAGE_SWEEP_BELOW("sweep_below <amount_threshold> [index=<N1>[,<N2>,...]] [<priority>] [<ring_size>] <address> [<payment_id (obsolete)>]");
-  const char* USAGE_SWEEP_SINGLE("sweep_single [<priority>] [<ring_size>] [outputs=<N>] <key_image> <address> [<payment_id (obsolete)>]");
-  const char* USAGE_SIGN_TRANSFER("sign_transfer [export_raw] [<filename>]");
-  const char* USAGE_SET_LOG("set_log <level>|{+,-,}<categories>");
-  const char* USAGE_ACCOUNT("account\n"
-                            "  account new <label text with white spaces allowed>\n"
-                            "  account switch <index> \n"
-                            "  account label <index> <label text with white spaces allowed>\n"
-                            "  account tag <tag_name> <account_index_1> [<account_index_2> ...]\n"
-                            "  account untag <account_index_1> [<account_index_2> ...]\n"
-                            "  account tag_description <tag_name> <description>");
-  const char* USAGE_ADDRESS("address [ new <label text with white spaces allowed> | mnew <amount of new addresses> | all | <index_min> [<index_max>] | label <index> <label text with white spaces allowed> | device [<index>] | one-off <account> <subaddress>]");
-  const char* USAGE_INTEGRATED_ADDRESS("integrated_address [device] [<payment_id> | <address>]");
-  const char* USAGE_ADDRESS_BOOK("address_book [(add (<address>|<integrated address>) [<description possibly with whitespaces>])|(delete <index>)]");
-  const char* USAGE_SET_VARIABLE("set <option> [<value>]");
-  const char* USAGE_GET_TX_KEY("get_tx_key <txid>");
-  const char* USAGE_SET_TX_KEY("set_tx_key <txid> <tx_key> [<subaddress>]");
-  const char* USAGE_CHECK_TX_KEY("check_tx_key <txid> <txkey> <address>");
-  const char* USAGE_GET_TX_PROOF("get_tx_proof <txid> <address> [<message>]");
-  const char* USAGE_CHECK_TX_PROOF("check_tx_proof <txid> <address> <signature_file> [<message>]");
-  const char* USAGE_GET_SPEND_PROOF("get_spend_proof <txid> [<message>]");
-  const char* USAGE_CHECK_SPEND_PROOF("check_spend_proof <txid> <signature_file> [<message>]");
-  const char* USAGE_GET_RESERVE_PROOF("get_reserve_proof (all|<amount>) [<message>]");
-  const char* USAGE_CHECK_RESERVE_PROOF("check_reserve_proof <address> <signature_file> [<message>]");
-  const char* USAGE_SHOW_TRANSFERS("show_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]]");
-  const char* USAGE_UNSPENT_OUTPUTS("unspent_outputs [index=<N1>[,<N2>,...]] [<min_amount> [<max_amount>]]");
-  const char* USAGE_RESCAN_BC("rescan_bc [hard|soft|keep_ki] [start_height=0]");
-  const char* USAGE_SET_TX_NOTE("set_tx_note <txid> [free text note]");
-  const char* USAGE_GET_TX_NOTE("get_tx_note <txid>");
-  const char* USAGE_GET_DESCRIPTION("get_description");
-  const char* USAGE_SET_DESCRIPTION("set_description [free text note]");
-  const char* USAGE_SIGN("sign [<account_index>,<address_index>] [--spend|--view] <filename>");
-  const char* USAGE_VERIFY("verify <filename> <address> <signature>");
-  const char* USAGE_EXPORT_KEY_IMAGES("export_key_images [all] <filename>");
-  const char* USAGE_IMPORT_KEY_IMAGES("import_key_images <filename>");
-  const char* USAGE_HW_KEY_IMAGES_SYNC("hw_key_images_sync");
-  const char* USAGE_HW_RECONNECT("hw_reconnect");
-  const char* USAGE_EXPORT_OUTPUTS("export_outputs [all] <filename>");
-  const char* USAGE_IMPORT_OUTPUTS("import_outputs <filename>");
-  const char* USAGE_SHOW_TRANSFER("show_transfer <txid>");
-  const char* USAGE_MAKE_MULTISIG("make_multisig <threshold> <string1> [<string>...]");
-  const char* USAGE_EXCHANGE_MULTISIG_KEYS("exchange_multisig_keys [force-update-use-with-caution] <string> [<string>...]");
-  const char* USAGE_EXPORT_MULTISIG_INFO("export_multisig_info <filename>");
-  const char* USAGE_IMPORT_MULTISIG_INFO("import_multisig_info <filename> [<filename>...]");
-  const char* USAGE_SIGN_MULTISIG("sign_multisig <filename>");
-  const char* USAGE_SUBMIT_MULTISIG("submit_multisig <filename>");
-  const char* USAGE_EXPORT_RAW_MULTISIG_TX("export_raw_multisig_tx <filename>");
-  const char* USAGE_MMS("mms [<subcommand> [<subcommand_parameters>]]");
-  const char* USAGE_MMS_INIT("mms init <required_signers>/<authorized_signers> <own_label> <own_transport_address>");
-  const char* USAGE_MMS_INFO("mms info");
-  const char* USAGE_MMS_SIGNER("mms signer [<number> <label> [<transport_address> [<xgtx_address>]]]");
-  const char* USAGE_MMS_LIST("mms list");
-  const char* USAGE_MMS_NEXT("mms next [sync]");
-  const char* USAGE_MMS_SYNC("mms sync");
-  const char* USAGE_MMS_TRANSFER("mms transfer <transfer_command_arguments>");
-  const char* USAGE_MMS_DELETE("mms delete (<message_id> | all)");
-  const char* USAGE_MMS_SEND("mms send [<message_id>]");
-  const char* USAGE_MMS_RECEIVE("mms receive");
-  const char* USAGE_MMS_EXPORT("mms export <message_id>");
-  const char* USAGE_MMS_NOTE("mms note [<label> <text>]");
-  const char* USAGE_MMS_SHOW("mms show <message_id>");
-  const char* USAGE_MMS_SET("mms set <option_name> [<option_value>]");
-  const char* USAGE_MMS_SEND_SIGNER_CONFIG("mms send_signer_config");
-  const char* USAGE_MMS_START_AUTO_CONFIG("mms start_auto_config [<label> <label> ...]");
-  const char* USAGE_MMS_CONFIG_CHECKSUM("mms config_checksum");
-  const char* USAGE_MMS_STOP_AUTO_CONFIG("mms stop_auto_config");
-  const char* USAGE_MMS_AUTO_CONFIG("mms auto_config <auto_config_token>");
-  const char* USAGE_PRINT_RING("print_ring <key_image> | <txid>");
-  const char* USAGE_SET_RING("set_ring <filename> | ( <key_image> absolute|relative <index> [<index>...] )");
-  const char* USAGE_UNSET_RING("unset_ring <txid> | ( <key_image> [<key_image>...] )");
-  const char* USAGE_SAVE_KNOWN_RINGS("save_known_rings");
-  const char* USAGE_FREEZE("freeze <key_image>");
-  const char* USAGE_THAW("thaw <key_image>");
-  const char* USAGE_FROZEN("frozen <key_image>");
-  const char* USAGE_LOCK("lock");
-  const char* USAGE_NET_STATS("net_stats");
-  const char* USAGE_PUBLIC_NODES("public_nodes");
-  const char* USAGE_WELCOME("welcome");
-  const char* USAGE_SHOW_QR_CODE("show_qr_code [<subaddress_index>]");
-  const char* USAGE_VERSION("version");
-  const char* USAGE_CLEAR("clear");
-  const char* USAGE_HELP("help [<command> | all]");
-  const char* USAGE_APROPOS("apropos <keyword> [<keyword> ...]");
-  const char* USAGE_SCAN_TX("scan_tx <txid> [<txid> ...]");
-
-  std::string input_line(const std::string& prompt, bool yesno = false)
-  {
-    PAUSE_READLINE();
-    std::cout << prompt;
-    if (yesno)
-      std::cout << " [y/N]";
-    std::cout << ": " << std::flush;
-
-    std::string buf;
-#ifdef _WIN32
-    buf = tools::input_line_win();
-#else
-    std::getline(std::cin, buf);
-#endif
-
-    return epee::string_tools::trim(buf);
-  }
-
-  epee::wipeable_string input_secure_line(const char *prompt)
-  {
-    PAUSE_READLINE();
-    auto pwd_container = tools::password_container::prompt(false, prompt, false);
-    if (!pwd_container)
-    {
-      MERROR("Failed to read secure line");
-      return "";
-    }
-
-    epee::wipeable_string buf = pwd_container->password();
-
-    buf.trim();
-    return buf;
-  }
-
-  boost::optional<tools::password_container> password_prompter(const char *prompt, bool verify)
-  {
-    PAUSE_READLINE();
-    auto pwd_container = tools::password_container::prompt(verify, prompt);
-    if (!pwd_container)
-    {
-      tools::fail_msg_writer() << sw::tr("failed to read password");
-    }
-    return pwd_container;
-  }
-
-  boost::optional<tools::password_container> default_password_prompter(bool verify)
-  {
-    return password_prompter(verify ? sw::tr("Enter a new password for the wallet") : sw::tr("Wallet password"), verify);
-  }
-
-  boost::optional<tools::password_container> background_sync_cache_password_prompter(bool verify)
-  {
-    return password_prompter(verify ? sw::tr("Enter a custom password for the background sync cache") : sw::tr("Background sync cache password"), verify);
-  }
-
-  inline std::string interpret_rpc_response(bool ok, const std::string& status)
-  {
-    std::string err;
-    if (ok)
-    {
-      if (status == CORE_RPC_STATUS_BUSY)
-      {
-        err = sw::tr("daemon is busy. Please try again later.");
-      }
-      else if (status != CORE_RPC_STATUS_OK)
-      {
-        err = status;
-      }
-    }
-    else
-    {
-      err = sw::tr("possibly lost connection to daemon");
-    }
-    return err;
-  }
-
-  tools::scoped_message_writer success_msg_writer(bool color = false)
-  {
-    return tools::scoped_message_writer(color ? console_color_green : console_color_default, false, std::string(), el::Level::Info);
-  }
-
-  tools::scoped_message_writer message_writer(epee::console_colors color = epee::console_color_default, bool bright = false)
-  {
-    return tools::scoped_message_writer(color, bright);
-  }
-
-  tools::scoped_message_writer fail_msg_writer()
-  {
-    return tools::scoped_message_writer(console_color_red, true, sw::tr("Error: "), el::Level::Error);
-  }
-
-  bool parse_bool(const std::string& s, bool& result)
-  {
-    if (s == "1" || command_line::is_yes(s))
-    {
-      result = true;
-      return true;
-    }
-    if (s == "0" || command_line::is_no(s))
-    {
-      result = false;
-      return true;
-    }
-
-    boost::algorithm::is_iequal ignore_case{};
-    if (boost::algorithm::equals("true", s, ignore_case) || boost::algorithm::equals(simple_wallet::tr("true"), s, ignore_case))
-    {
-      result = true;
-      return true;
-    }
-    if (boost::algorithm::equals("false", s, ignore_case) || boost::algorithm::equals(simple_wallet::tr("false"), s, ignore_case))
-    {
-      result = false;
-      return true;
-    }
-
-    return false;
-  }
-
-  template <typename F>
-  bool parse_bool_and_use(const std::string& s, F func)
-  {
-    bool r;
-    if (parse_bool(s, r))
-    {
-      func(r);
-      return true;
-    }
-    else
-    {
-      fail_msg_writer() << sw::tr("invalid argument: must be either 0/1, true/false, y/n, yes/no");
-      return false;
-    }
-  }
-
-  const struct
-  {
-    const char *name;
-    tools::wallet2::RefreshType refresh_type;
-  } refresh_type_names[] =
-  {
-    { "full", tools::wallet2::RefreshFull },
-    { "optimize-coinbase", tools::wallet2::RefreshOptimizeCoinbase },
-    { "optimized-coinbase", tools::wallet2::RefreshOptimizeCoinbase },
-    { "no-coinbase", tools::wallet2::RefreshNoCoinbase },
-    { "default", tools::wallet2::RefreshDefault },
-  };
-
-  bool parse_refresh_type(const std::string &s, tools::wallet2::RefreshType &refresh_type)
-  {
-    for (size_t n = 0; n < sizeof(refresh_type_names) / sizeof(refresh_type_names[0]); ++n)
-    {
-      if (s == refresh_type_names[n].name)
-      {
-        refresh_type = refresh_type_names[n].refresh_type;
-        return true;
-      }
-    }
-    fail_msg_writer() << cryptonote::simple_wallet::tr("failed to parse refresh type");
-    return false;
-  }
-
-  std::string get_refresh_type_name(tools::wallet2::RefreshType type)
-  {
-    for (size_t n = 0; n < sizeof(refresh_type_names) / sizeof(refresh_type_names[0]); ++n)
-    {
-      if (type == refresh_type_names[n].refresh_type)
-        return refresh_type_names[n].name;
-    }
-    return "invalid";
-  }
-
-  const struct
-  {
-    const char *name;
-    tools::wallet2::BackgroundSyncType background_sync_type;
-  } background_sync_type_names[] =
-  {
-    { "off", tools::wallet2::BackgroundSyncOff },
-    { "reuse-wallet-password", tools::wallet2::BackgroundSyncReusePassword },
-    { "custom-background-password", tools::wallet2::BackgroundSyncCustomPassword },
-  };
-
-  bool parse_background_sync_type(const std::string &s, tools::wallet2::BackgroundSyncType &background_sync_type)
-  {
-    for (size_t n = 0; n < sizeof(background_sync_type_names) / sizeof(background_sync_type_names[0]); ++n)
-    {
-      if (s == background_sync_type_names[n].name)
-      {
-        background_sync_type = background_sync_type_names[n].background_sync_type;
-        return true;
-      }
-    }
-    fail_msg_writer() << cryptonote::simple_wallet::tr("failed to parse background sync type");
-    return false;
-  }
-
-  std::string get_background_sync_type_name(tools::wallet2::BackgroundSyncType type)
-  {
-    for (size_t n = 0; n < sizeof(background_sync_type_names) / sizeof(background_sync_type_names[0]); ++n)
-    {
-      if (type == background_sync_type_names[n].background_sync_type)
-        return background_sync_type_names[n].name;
-    }
-    return "invalid";
-  }
-
-  std::string get_version_string(uint32_t version)
-  {
-    return boost::lexical_cast<std::string>(version >> 16) + "." + boost::lexical_cast<std::string>(version & 0xffff);
-  }
-
-  std::string oa_prompter(const std::string &url, const std::vector<std::string> &addresses, bool dnssec_valid)
-  {
-    if (addresses.empty())
-      return {};
-    // prompt user for confirmation.
-    // inform user of DNSSEC validation status as well.
-    std::string dnssec_str;
-    if (dnssec_valid)
-    {
-      dnssec_str = sw::tr("DNSSEC validation passed");
-    }
-    else
-    {
-      dnssec_str = sw::tr("WARNING: DNSSEC validation was unsuccessful, this address may not be correct!");
-    }
-    std::stringstream prompt;
-    prompt << sw::tr("For URL: ") << url
-           << ", " << dnssec_str << std::endl
-           << sw::tr(" XGTX Address = ") << addresses[0]
-           << std::endl
-           << sw::tr("Is this OK?")
-    ;
-    // prompt the user for confirmation given the dns query and dnssec status
-    std::string confirm_dns_ok = input_line(prompt.str(), true);
-    if (std::cin.eof())
-    {
-      return {};
-    }
-    if (!command_line::is_yes(confirm_dns_ok))
-    {
-      std::cout << sw::tr("you have cancelled the transfer request") << std::endl;
-      return {};
-    }
-    return addresses[0];
-  }
-
-  bool parse_subaddress_indices(const std::string& arg, std::set<uint32_t>& subaddr_indices)
-  {
-    subaddr_indices.clear();
-
-    if (arg.substr(0, 6) != "index=")
-      return false;
-    std::string subaddr_indices_str_unsplit = arg.substr(6, arg.size() - 6);
-    std::vector<std::string> subaddr_indices_str;
-    boost::split(subaddr_indices_str, subaddr_indices_str_unsplit, boost::is_any_of(","));
-
-    for (const auto& subaddr_index_str : subaddr_indices_str)
-    {
-      uint32_t subaddr_index;
-      if(!epee::string_tools::get_xtype_from_string(subaddr_index, subaddr_index_str))
-      {
-        fail_msg_writer() << sw::tr("failed to parse index: ") << subaddr_index_str;
-        subaddr_indices.clear();
-        return false;
-      }
-      subaddr_indices.insert(subaddr_index);
-    }
-    return true;
-  }
-
-  boost::optional<std::pair<uint32_t, uint32_t>> parse_subaddress_lookahead(const std::string& str)
-  {
-    auto r = tools::parse_subaddress_lookahead(str);
-    if (!r)
-      fail_msg_writer() << sw::tr("invalid format for subaddress lookahead; must be <major>:<minor>");
-    return r;
-  }
-
-  static constexpr std::string_view SFFD_ARG_NAME{"subtractfeefrom="};
-
-  bool parse_subtract_fee_from_outputs
-  (
-    const std::string& arg,
-    tools::wallet2::unique_index_container& subtract_fee_from_outputs,
-    bool& subtract_fee_from_all,
-    bool& matches
-  )
-  {
-    matches = false;
-    if (!boost::string_ref{arg}.starts_with(SFFD_ARG_NAME.data())) // if arg doesn't match
-      return true;
-    matches = true;
-
-    const char* arg_end = arg.c_str() + arg.size();
-    for (const char* p = arg.c_str() + SFFD_ARG_NAME.size(); p < arg_end;)
-    {
-      const char* new_p = nullptr;
-      const unsigned long dest_index = strtoul(p, const_cast<char**>(&new_p), 10);
-      if (dest_index == 0 && new_p == p) // numerical conversion failed
-      {
-        if (0 != strncmp(p, "all", 3))
-        {
-          fail_msg_writer() << tr("Failed to parse subtractfeefrom list");
-          return false;
-        }
-        subtract_fee_from_all = true;
-        break;
-      }
-      else if (dest_index > std::numeric_limits<uint32_t>::max())
-      {
-        fail_msg_writer() << tr("Destination index is too large") << ": " << dest_index;
-        return false;
-      }
-      else
-      {
-        subtract_fee_from_outputs.insert(dest_index);
-        p = new_p + 1; // skip the comma
-      }
-    }
-
-    return true;
-  }
-  static std::string resolve_wallet_path(const std::string &filename, const std::string &wallet_dir)
-  {
-    boost::filesystem::path path(filename);
-    if (path.is_absolute() || wallet_dir.empty()) return filename;
-    if (!boost::filesystem::path(wallet_dir).is_absolute())
-    {
-      fail_msg_writer() << "--wallet-dir " << tr("argument is not an absolute path, ignoring it.");
-      return filename;
-    }
-    return (boost::filesystem::path(wallet_dir) / path).string();
-  }
-} // anonymous namespace
-
-void simple_wallet::handle_transfer_exception(const std::exception_ptr &e, bool trusted_daemon)
-{
-    bool warn_of_possible_attack = !trusted_daemon;
-    try
-    {
-      std::rethrow_exception(e);
-    }
-    catch (const tools::error::deprecated_rpc_access&)
-    {
-      fail_msg_writer() << tr("Daemon requires deprecated RPC payment, which is not supported by this wallet.");
-    }
-    catch (const tools::error::no_connection_to_daemon&)
-    {
-      fail_msg_writer() << sw::tr("no connection to daemon. Please make sure daemon is running.");
-    }
-    catch (const tools::error::daemon_busy&)
-    {
-      fail_msg_writer() << tr("daemon is busy. Please try again later.");
-    }
-    catch (const tools::error::wallet_rpc_error& e)
-    {
-      LOG_ERROR("RPC error: " << e.to_string());
-      fail_msg_writer() << sw::tr("RPC error: ") << e.what();
-    }
-    catch (const tools::error::get_outs_error &e)
-    {
-      fail_msg_writer() << sw::tr("failed to get random outputs to mix: ") << e.what();
-    }
-    catch (const tools::error::not_enough_unlocked_money& e)
-    {
-      LOG_PRINT_L0(boost::format("not enough money to transfer, available only %s, sent amount %s") %
-        print_money(e.available()) %
-        print_money(e.tx_amount()));
-      fail_msg_writer() << sw::tr("Not enough money in unlocked balance");
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::not_enough_money& e)
-    {
-      LOG_PRINT_L0(boost::format("not enough money to transfer, available only %s, sent amount %s") %
-        print_money(e.available()) %
-        print_money(e.tx_amount()));
-      fail_msg_writer() << sw::tr("Not enough money in unlocked balance");
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::tx_not_possible& e)
-    {
-      LOG_PRINT_L0(boost::format("not enough money to transfer, available only %s, transaction amount %s = %s + %s (fee)") %
-        print_money(e.available()) %
-        print_money(e.tx_amount() + e.fee())  %
-        print_money(e.tx_amount()) %
-        print_money(e.fee()));
-      fail_msg_writer() << sw::tr("Failed to find a way to create transactions. This is usually due to dust which is so small it cannot pay for itself in fees, or trying to send more money than the unlocked balance, or not leaving enough for fees");
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::not_enough_outs_to_mix& e)
-    {
-      auto writer = fail_msg_writer();
-      writer << sw::tr("not enough outputs for specified ring size") << " = " << (e.mixin_count() + 1) << ":";
-      for (std::pair<uint64_t, uint64_t> outs_for_amount : e.scanty_outs())
-      {
-        writer << "\n" << sw::tr("output amount") << " = " << print_money(outs_for_amount.first) << ", " << sw::tr("found outputs to use") << " = " << outs_for_amount.second;
-      }
-      writer << sw::tr("Please use sweep_unmixable.");
-    }
-    catch (const tools::error::tx_not_constructed&)
-    {
-      fail_msg_writer() << sw::tr("transaction was not constructed");
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::tx_rejected& e)
-    {
-      fail_msg_writer() << (boost::format(sw::tr("transaction %s was rejected by daemon")) % get_transaction_hash(e.tx()));
-      std::string reason = e.reason();
-      if (!reason.empty())
-        fail_msg_writer() << sw::tr("Reason: ") << reason;
-    }
-    catch (const tools::error::tx_sum_overflow& e)
-    {
-      fail_msg_writer() << e.what();
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::zero_amount&)
-    {
-      fail_msg_writer() << sw::tr("destination amount is zero");
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::zero_destination&)
-    {
-      fail_msg_writer() << sw::tr("transaction has no destination");
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::tx_too_big& e)
-    {
-      fail_msg_writer() << sw::tr("failed to find a suitable way to split transactions");
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::transfer_error& e)
-    {
-      LOG_ERROR("unknown transfer error: " << e.to_string());
-      fail_msg_writer() << sw::tr("unknown transfer error: ") << e.what();
-    }
-    catch (const tools::error::multisig_export_needed& e)
-    {
-      LOG_ERROR("Multisig error: " << e.to_string());
-      fail_msg_writer() << sw::tr("Multisig error: ") << e.what();
-      warn_of_possible_attack = false;
-    }
-    catch (const tools::error::wallet_internal_error& e)
-    {
-      LOG_ERROR("internal error: " << e.to_string());
-      fail_msg_writer() << sw::tr("internal error: ") << e.what();
-    }
-    catch (const std::exception& e)
-    {
-      LOG_ERROR("unexpected error: " << e.what());
-      fail_msg_writer() << sw::tr("unexpected error: ") << e.what();
-    }
-
-    if (warn_of_possible_attack)
-      fail_msg_writer() << sw::tr("There was an error, which could mean the node may be trying to get you to retry creating a transaction, and zero in on which outputs you own. Or it could be a bona fide error. It may be prudent to disconnect from this node, and not try to send a transaction immediately. Alternatively, connect to another node so the original node cannot correlate information.");
-}
-
-namespace
-{
-  bool check_file_overwrite(const std::string &filename)
-  {
-    boost::system::error_code errcode;
-    if (boost::filesystem::exists(filename, errcode))
-    {
-      if (boost::ends_with(filename, ".keys"))
-      {
-        fail_msg_writer() << boost::format(sw::tr("File %s likely stores wallet private keys! Use a different file name.")) % filename;
-        return false;
-      }
-      return command_line::is_yes(input_line((boost::format(sw::tr("File %s already exists. Are you sure you want to overwrite it?")) % filename).str(), true));
-    }
-    return true;
-  }
-
-  void print_secret_key(const crypto::secret_key &k)
-  {
-    static constexpr const char hex[] = u8"0123456789abcdef";
-    const uint8_t *ptr = (const uint8_t*)k.data;
-    for (size_t i = 0, sz = sizeof(k); i < sz; ++i)
-    {
-      putchar(hex[*ptr >> 4]);
-      putchar(hex[*ptr & 15]);
-      ++ptr;
-    }
-  }
-}
-
-bool parse_priority(const std::string& arg, fee_priority& priority)
-{
-  const auto priority_optional = tools::fee_priority_utilities::from_string(arg);
-  if (!priority_optional.has_value())
-    return false;
-  priority = priority_optional.value();
-  return true;
-}
-
-std::string join_priority_strings(const char *delimiter)
-{
-  std::string s;
-  for (size_t n = 0; n < allowed_priority_strings.size(); ++n)
-  {
-    if (!s.empty())
-      s += delimiter;
-    s += allowed_priority_strings[n];
-  }
-  return s;
-}
-
-std::string simple_wallet::get_commands_str()
-{
-  std::stringstream ss;
-  ss << tr("Commands: ") << ENDL;
-  std::string usage = m_cmd_binder.get_usage();
-  boost::replace_all(usage, "\n", "\n  ");
-  usage.insert(0, "  ");
-  ss << usage << ENDL;
-  return ss.str();
-}
-
-std::string simple_wallet::get_command_usage(const std::vector<std::string> &args)
-{
-  std::pair<std::string, std::string> documentation = m_cmd_binder.get_documentation(args);
-  std::stringstream ss;
-  if(documentation.first.empty())
-  {
-    ss << tr("Unknown command: ") << args.front();
-  }
-  else
-  {
-    std::string usage = documentation.second.empty() ? args.front() : documentation.first;
-    std::string description = documentation.second.empty() ? documentation.first : documentation.second;
-    usage.insert(0, "  ");
-    ss << tr("Command usage: ") << ENDL << usage << ENDL << ENDL;
-    boost::replace_all(description, "\n", "\n  ");
-    description.insert(0, "  ");
-    ss << tr("Command description: ") << ENDL << description << ENDL;
-  }
-  return ss.str();
-}
-
-bool simple_wallet::viewkey(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  // don't log
-  PAUSE_READLINE();
-  SCOPED_WALLET_UNLOCK();
-  crypto::secret_key viewkey = m_wallet->get_account().get_keys().m_view_secret_key;
-  bool available = viewkey != crypto::null_skey;
-  if (!available && m_wallet->key_on_device()) available = m_wallet->get_account().get_device().get_cached_view_key(viewkey);
-  if (available) {
-    printf("secret: ");
-    print_secret_key(viewkey);
-    putchar('\n');
-  } else {
-    std::cout << "secret: On device. Not available" << std::endl;
-  }
-  std::cout << "public: " << string_tools::pod_to_hex(m_wallet->get_account().get_keys().m_account_address.m_view_public_key) << std::endl;
-
-  return true;
-}
-
-bool simple_wallet::spendkey(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and has no spend key");
-    return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("has no spend key");
-  // don't log
-  PAUSE_READLINE();
-  if (m_wallet->key_on_device()) {
-    std::cout << "secret: On device. Not available" << std::endl;
-  } else {
-    SCOPED_WALLET_UNLOCK();
-    printf("secret: ");
-    print_secret_key(m_wallet->get_account().get_keys().m_spend_secret_key);
-    putchar('\n');
-  }
-  std::cout << "public: " << string_tools::pod_to_hex(m_wallet->get_account().get_keys().m_account_address.m_spend_public_key) << std::endl;
-
-  return true;
-}
-
-bool simple_wallet::print_seed(bool encrypted)
-{
-  bool success =  false;
-  epee::wipeable_string seed;
-
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and has no seed");
-    return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("has no seed");
-
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-  if (ms_status.multisig_is_active)
-  {
-    if (!ms_status.is_ready)
-    {
-      fail_msg_writer() << tr("wallet is multisig but not yet finalized");
-      return true;
-    }
-  }
-
-  SCOPED_WALLET_UNLOCK();
-
-  if (!ms_status.multisig_is_active && !m_wallet->is_deterministic())
-  {
-    fail_msg_writer() << tr("wallet is non-deterministic and has no seed");
-    return true;
-  }
-
-  epee::wipeable_string seed_pass;
-  if (encrypted)
-  {
-    auto pwd_container = password_prompter(tr("Enter optional seed offset passphrase, empty to see raw seed"), true);
-    if (std::cin.eof() || !pwd_container)
-      return true;
-    seed_pass = pwd_container->password();
-  }
-
-  if (ms_status.multisig_is_active)
-    success = m_wallet->get_multisig_seed(seed, seed_pass);
-  else if (m_wallet->is_deterministic())
-    success = m_wallet->get_seed(seed, seed_pass);
-
-  if (success) 
-  {
-    print_seed(seed);
-  }
-  else
-  {
-    fail_msg_writer() << tr("Failed to retrieve seed");
-  }
-  return true;
-}
-
-bool simple_wallet::seed(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  return print_seed(false);
-}
-
-bool simple_wallet::encrypted_seed(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  return print_seed(true);
-}
-
-bool simple_wallet::restore_height(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  success_msg_writer() << m_wallet->get_refresh_from_block_height();
-  return true;
-}
-
-bool simple_wallet::seed_set_language(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if (m_wallet->get_multisig_status().multisig_is_active)
-  {
-    fail_msg_writer() << tr("wallet is multisig and has no seed");
-    return true;
-  }
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and has no seed");
-    return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("has no seed");
-
-  epee::wipeable_string password;
-  {
-    SCOPED_WALLET_UNLOCK();
-
-    if (!m_wallet->is_deterministic())
-    {
-      fail_msg_writer() << tr("wallet is non-deterministic and has no seed");
-      return true;
-    }
-
-    // we need the password, even if ask-password is unset
-    if (!pwd_container)
-    {
-      pwd_container = get_and_verify_password();
-      if (pwd_container == boost::none)
-      {
-        fail_msg_writer() << tr("Incorrect password");
-        return true;
-      }
-    }
-    password = pwd_container->password();
-  }
-
-  std::string mnemonic_language = get_mnemonic_language();
-  if (mnemonic_language.empty())
-    return true;
-
-  m_wallet->set_seed_language(std::move(mnemonic_language));
-  m_wallet->rewrite(m_wallet_file, password);
-  return true;
-}
-
-bool simple_wallet::change_password(const std::vector<std::string> &args)
-{ 
-  const auto orig_pwd_container = get_and_verify_password();
-
-  if(orig_pwd_container == boost::none)
-  {
-    fail_msg_writer() << tr("Your original password was incorrect.");
-    return true;
-  }
-
-  // prompts for a new password, pass true to verify the password
-  const auto pwd_container = default_password_prompter(true);
-  if(!pwd_container)
-    return true;
-
-  try
-  {
-    m_wallet->change_password(m_wallet->get_wallet_file(), orig_pwd_container->password(), pwd_container->password());
-  }
-  catch (const tools::error::wallet_logic_error& e)
-  {
-    fail_msg_writer() << tr("Error with wallet rewrite: ") << e.what();
-    return true;
-  }
-
-  return true;
-}
-
-bool simple_wallet::payment_id(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  LONG_PAYMENT_ID_SUPPORT_CHECK();
-}
-
-bool simple_wallet::print_fee_info(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  if (!try_connect_to_daemon())
-    return true;
-  const bool per_byte = m_wallet->use_fork_rules(HF_VERSION_PER_BYTE_FEE);
-  const uint64_t base_fee = m_wallet->get_base_fee();
-  const char *base = per_byte ? "byte" : "kB";
-  const uint64_t typical_size = per_byte ? 2500 : 13;
-  const uint64_t size_granularity = per_byte ? 1 : 1024;
-  message_writer() << (boost::format(tr("Current fee is %s %s per %s")) % print_money(base_fee) % cryptonote::get_unit(cryptonote::get_default_decimal_point()) % base).str();
-
-  std::vector<uint64_t> fees;
-  for (const auto priority : tools::fee_priority_utilities::enums)
-  {
-    if (priority == fee_priority::Default)
-      continue;
-    uint64_t mult = m_wallet->get_fee_multiplier(priority);
-    fees.push_back(base_fee * typical_size * mult);
-  }
-  std::vector<std::pair<uint64_t, uint64_t>> blocks;
-  try
-  {
-    uint64_t base_size = typical_size * size_granularity;
-    blocks = m_wallet->estimate_backlog(base_size, base_size + size_granularity - 1, fees);
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Error: failed to estimate backlog array size: ") << e.what();
-    return true;
-  }
-  if (blocks.size() != 4)
-  {
-    fail_msg_writer() << tr("Error: bad estimated backlog array size");
-    return true;
-  }
-
-  for (const auto priority : tools::fee_priority_utilities::enums)
-  {
-    if (priority == tools::fee_priority::Default)
-      continue;
-
-    const auto lower_priority = tools::fee_priority_utilities::decrease(priority);
-    const auto lower_priority_index = tools::fee_priority_utilities::as_integral(lower_priority);
-    const auto current_priority_index = tools::fee_priority_utilities::as_integral(priority);
-    uint64_t nblocks_low = blocks[lower_priority_index].first;
-    uint64_t nblocks_high = blocks[lower_priority_index].second;
-    if (nblocks_low > 0)
-    {
-      std::string msg;
-      if (priority == m_wallet->get_default_priority() || (m_wallet->get_default_priority() == fee_priority::Default && priority == fee_priority::Normal))
-        msg = tr(" (current)");
-      uint64_t minutes_low = nblocks_low * DIFFICULTY_TARGET_V2 / 60, minutes_high = nblocks_high * DIFFICULTY_TARGET_V2 / 60;
-      if (nblocks_high == nblocks_low)
-        message_writer() << (boost::format(tr("%u block (%u minutes) backlog at priority %u%s")) % nblocks_low % minutes_low % current_priority_index % msg).str();
-      else
-        message_writer() << (boost::format(tr("%u to %u block (%u to %u minutes) backlog at priority %u")) % nblocks_low % nblocks_high % minutes_low % minutes_high % current_priority_index).str();
-    }
-    else
-      message_writer() << tr("No backlog at priority ") << current_priority_index;
-  }
-  return true;
-}
-
-bool simple_wallet::prepare_multisig(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  prepare_multisig_main(args, false);
-  return true;
-}
-
-bool simple_wallet::prepare_multisig_main(const std::vector<std::string> &args, bool called_by_mms)
-{
-  CHECK_MULTISIG_ENABLED();
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return false;
-  }
-  if (m_wallet->get_multisig_status().multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is already multisig");
-    return false;
-  }
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and cannot be made multisig");
-    return false;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("cannot be made multisig");
-
-  if(m_wallet->get_num_transfer_details())
-  {
-    fail_msg_writer() << tr("This wallet has been used before, please use a new wallet to create a multisig wallet");
-    return false;
-  }
-
-  SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(return false;);
-
-  std::string multisig_info = m_wallet->get_multisig_first_kex_msg();
-  success_msg_writer() << multisig_info;
-  success_msg_writer() << tr("Send this multisig info to all other participants, then use make_multisig <threshold> <info1> [<info2>...] with others' multisig info");
-  success_msg_writer() << tr("This includes the PRIVATE view key, so needs to be disclosed only to that multisig wallet's participants ");
-
-  if (called_by_mms)
-  {
-    get_message_store().process_wallet_created_data(get_multisig_wallet_state(), mms::message_type::key_set, multisig_info);
-  }
-
-  return true;
-}
-
-bool simple_wallet::make_multisig(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  make_multisig_main(args, false);
-  return true;
-}
-
-bool simple_wallet::make_multisig_main(const std::vector<std::string> &args, bool called_by_mms)
-{
-  CHECK_MULTISIG_ENABLED();
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return false;
-  }
-  if (m_wallet->get_multisig_status().multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is already multisig");
-    return false;
-  }
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and cannot be made multisig");
-    return false;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("cannot be made multisig");
-
-  if(m_wallet->get_num_transfer_details())
-  {
-    fail_msg_writer() << tr("This wallet has been used before, please use a new wallet to create a multisig wallet");
-    return false;
-  }
-
-  if (args.size() < 2)
-  {
-    PRINT_USAGE(USAGE_MAKE_MULTISIG);
-    return false;
-  }
-
-  // parse threshold
-  uint32_t threshold;
-  if (!string_tools::get_xtype_from_string(threshold, args[0]))
-  {
-    fail_msg_writer() << tr("Invalid threshold");
-    return false;
-  }
-
-  const auto orig_pwd_container = get_and_verify_password();
-  if(orig_pwd_container == boost::none)
-  {
-    fail_msg_writer() << tr("Your original password was incorrect.");
-    return false;
-  }
-
-  LOCK_IDLE_SCOPE();
-
-  try
-  {
-    auto local_args = args;
-    local_args.erase(local_args.begin());
-    std::string multisig_extra_info = m_wallet->make_multisig(orig_pwd_container->password(), local_args, threshold);
-    if (!m_wallet->get_multisig_status().is_ready)
-    {
-      success_msg_writer() << tr("Another step is needed");
-      success_msg_writer() << multisig_extra_info;
-      success_msg_writer() << tr("Send this multisig info to all other participants, then use exchange_multisig_keys <info1> [<info2>...] with others' multisig info");
-      if (called_by_mms)
-      {
-        get_message_store().process_wallet_created_data(get_multisig_wallet_state(), mms::message_type::additional_key_set, multisig_extra_info);
-      }
-      return true;
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Error creating multisig: ") << e.what();
-    return false;
-  }
-
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-  if (!ms_status.multisig_is_active)
-  {
-    fail_msg_writer() << tr("Error creating multisig: new wallet is not multisig");
-    return false;
-  }
-  success_msg_writer() << std::to_string(ms_status.threshold) << "/" << ms_status.total << tr(" multisig address: ")
-      << m_wallet->get_account().get_public_address_str(m_wallet->nettype());
-
-  return true;
-}
-
-bool simple_wallet::exchange_multisig_keys(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  bool force_update_use_with_caution = false;
-
-  auto local_args = args;
-  if (args.size() >= 1 && local_args[0] == "force-update-use-with-caution")
-  {
-    force_update_use_with_caution = true;
-    local_args.erase(local_args.begin());
-  }
-
-  exchange_multisig_keys_main(local_args, force_update_use_with_caution, false);
-  return true;
-}
-
-bool simple_wallet::exchange_multisig_keys_main(const std::vector<std::string> &args,
-  const bool force_update_use_with_caution,
-  const bool called_by_mms) {
-    CHECK_MULTISIG_ENABLED();
-    const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-    if (m_wallet->key_on_device())
-    {
-      fail_msg_writer() << tr("command not supported by HW wallet");
-      return false;
-    }
-    if (!ms_status.multisig_is_active)
-    {
-      fail_msg_writer() << tr("This wallet is not multisig");
-      return false;
-    }
-    if (ms_status.is_ready)
-    {
-      fail_msg_writer() << tr("This wallet is already finalized");
-      return false;
-    }
-
-    const auto orig_pwd_container = get_and_verify_password();
-    if(orig_pwd_container == boost::none)
-    {
-      fail_msg_writer() << tr("Your original password was incorrect.");
-      return false;
-    }
-
-    LOCK_IDLE_SCOPE();
-
-    try
-    {
-      std::string multisig_extra_info = m_wallet->exchange_multisig_keys(orig_pwd_container->password(), args, force_update_use_with_caution);
-      if (!m_wallet->get_multisig_status().is_ready)
-      {
-        message_writer() << tr("Another step is needed");
-        message_writer() << multisig_extra_info;
-        message_writer() << tr("Send this multisig info to all other participants, then use exchange_multisig_keys <info1> [<info2>...] with others' multisig info");
-        if (called_by_mms)
-        {
-          get_message_store().process_wallet_created_data(get_multisig_wallet_state(), mms::message_type::additional_key_set, multisig_extra_info);
-        }
-        return true;
-      } else {
-        const multisig::multisig_account_status ms_status_new{m_wallet->get_multisig_status()};
-        success_msg_writer() << tr("Multisig wallet has been successfully created. Current wallet type: ") << ms_status_new.threshold << "/" << ms_status_new.total;
-        success_msg_writer() << tr("Multisig address: ") << m_wallet->get_account().get_public_address_str(m_wallet->nettype());
-      }
-    }
-    catch (const std::exception &e)
-    {
-      fail_msg_writer() << tr("Failed to perform multisig keys exchange: ") << e.what();
-      return false;
-    }
-
-    return true;
-}
-
-bool simple_wallet::export_multisig(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  export_multisig_main(args, false);
-  return true;
-}
-
-bool simple_wallet::export_multisig_main(const std::vector<std::string> &args, bool called_by_mms)
-{
-  CHECK_MULTISIG_ENABLED();
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return false;
-  }
-  if (!ms_status.multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is not multisig");
-    return false;
-  }
-  if (!ms_status.is_ready)
-  {
-    fail_msg_writer() << tr("This multisig wallet is not yet finalized");
-    return false;
-  }
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_EXPORT_MULTISIG_INFO);
-    return false;
-  }
-
-  const std::string filename = args[0];
-  if (!called_by_mms && m_wallet->confirm_export_overwrite() && !check_file_overwrite(filename))
-    return true;
-
-  SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(return false;);
-
-  try
-  {
-    cryptonote::blobdata ciphertext = m_wallet->export_multisig();
-
-    if (called_by_mms)
-    {
-      get_message_store().process_wallet_created_data(get_multisig_wallet_state(), mms::message_type::multisig_sync_data, ciphertext);
-    }
-    else
-    {
-      bool r = m_wallet->save_to_file(filename, ciphertext);
-      if (!r)
-      {
-        fail_msg_writer() << tr("failed to save file ") << filename;
-        return false;
-      }
-    }
-  }
-  catch (const std::exception &e)
-  {
-    LOG_ERROR("Error exporting multisig info: " << e.what());
-    fail_msg_writer() << tr("Error exporting multisig info: ") << e.what();
-    return false;
-  }
-
-  success_msg_writer() << tr("Multisig info exported to ") << filename;
-  return true;
-}
-
-bool simple_wallet::import_multisig(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  import_multisig_main(args, false);
-  return true;
-}
-
-bool simple_wallet::import_multisig_main(const std::vector<std::string> &args, bool called_by_mms)
-{
-  CHECK_MULTISIG_ENABLED();
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return false;
-  }
-  if (!ms_status.multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is not multisig");
-    return false;
-  }
-  if (!ms_status.is_ready)
-  {
-    fail_msg_writer() << tr("This multisig wallet is not yet finalized");
-    return false;
-  }
-  if (args.size() + 1 < ms_status.threshold)
-  {
-    PRINT_USAGE(USAGE_IMPORT_MULTISIG_INFO);
-    return false;
-  }
-
-  std::vector<cryptonote::blobdata> info;
-  for (size_t n = 0; n < args.size(); ++n)
-  {
-    if (called_by_mms)
-    {
-      info.push_back(args[n]);
-    }
-    else
-    {
-      const std::string &filename = args[n];
-      std::string data;
-      bool r = m_wallet->load_from_file(filename, data);
-      if (!r)
-      {
-        fail_msg_writer() << tr("failed to read file ") << filename;
-        return false;
-      }
-      info.push_back(std::move(data));
-    }
-  }
-
-  SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(return false;);
-
-  // all read and parsed, actually import
-  try
-  {
-    m_in_manual_refresh.store(true, std::memory_order_relaxed);
-    const epee::scope_guard scope_exit_handler([&](){m_in_manual_refresh.store(false, std::memory_order_relaxed);});
-    size_t n_outputs = m_wallet->import_multisig(info);
-    // Clear line "Height xxx of xxx"
-    std::cout << "\r                                                                \r";
-    success_msg_writer() << tr("Multisig info imported. Number of outputs updated: ") << n_outputs;
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Failed to import multisig info: ") << e.what();
-    return false;
-  }
-  if (m_wallet->is_trusted_daemon())
-  {
-    try
-    {
-      m_wallet->rescan_spent();
-    }
-    catch (const std::exception &e)
-    {
-      message_writer() << tr("Failed to update spent status after importing multisig info: ") << e.what();
-      return false;
-    }
-  }
-  else
-  {
-    message_writer() << tr("Untrusted daemon, spent status may be incorrect. Use a trusted daemon and run \"rescan_spent\"");
-    return false;
-  }
-  return true;
-}
-
-bool simple_wallet::accept_loaded_tx(const tools::wallet2::multisig_tx_set &txs)
-{
-  std::string extra_message;
-  return accept_loaded_tx([&txs](){return txs.m_ptx.size();}, [&txs](size_t n)->const tools::wallet2::tx_construction_data&{return txs.m_ptx[n].construction_data;}, extra_message);
-}
-
-bool simple_wallet::sign_multisig(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  sign_multisig_main(args, false);
-  return true;
-}
-
-bool simple_wallet::sign_multisig_main(const std::vector<std::string> &args, bool called_by_mms)
-{
-  CHECK_MULTISIG_ENABLED();
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};\
-
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return false;
-  }
-  if (!ms_status.multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is not multisig");
-    return false;
-  }
-  if (!ms_status.is_ready)
-  {
-    fail_msg_writer() << tr("This multisig wallet is not yet finalized");
-    return false;
-  }
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_SIGN_MULTISIG);
-    return false;
-  }
-
-  SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(return false;);
-
-  std::string filename = args[0];
-  std::vector<crypto::hash> txids;
-  uint32_t signers = 0;
-  try
-  {
-    if (called_by_mms)
-    {
-      tools::wallet2::multisig_tx_set exported_txs;
-      std::string ciphertext;
-      bool r = m_wallet->load_multisig_tx(args[0], exported_txs, [&](const tools::wallet2::multisig_tx_set &tx){ signers = tx.m_signers.size(); return accept_loaded_tx(tx); });
-      if (r)
-      {
-        r = m_wallet->sign_multisig_tx(exported_txs, txids);
-      }
-      if (r)
-      {
-        ciphertext = m_wallet->save_multisig_tx(exported_txs);
-        if (ciphertext.empty())
-        {
-          r = false;
-        }
-      }
-      if (r)
-      {
-        mms::message_type message_type = mms::message_type::fully_signed_tx;
-        if (txids.empty())
-        {
-          message_type = mms::message_type::partially_signed_tx;
-        }
-        get_message_store().process_wallet_created_data(get_multisig_wallet_state(), message_type, ciphertext);
-        filename = "MMS";   // for the messages below
-      }
-      else
-      {
-        fail_msg_writer() << tr("Failed to sign multisig transaction");
-        return false;
-      }
-    }
-    else
-    {
-      bool r = m_wallet->sign_multisig_tx_from_file(filename, txids, [&](const tools::wallet2::multisig_tx_set &tx){ signers = tx.m_signers.size(); return accept_loaded_tx(tx); });
-      if (!r)
-      {
-        fail_msg_writer() << tr("Failed to sign multisig transaction");
-        return false;
-      }
-    }
-  }
-  catch (const tools::error::multisig_export_needed& e)
-  {
-    fail_msg_writer() << tr("Multisig error: ") << e.what();
-    return false;
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Failed to sign multisig transaction: ") << e.what();
-    return false;
-  }
-
-  if (txids.empty())
-  {
-    uint32_t signers_needed = ms_status.threshold - signers - 1;
-    success_msg_writer(true) << tr("Transaction successfully signed to file ") << filename << ", "
-        << signers_needed << " more signer(s) needed";
-    return true;
-  }
-  else
-  {
-    std::string txids_as_text;
-    for (const auto &txid: txids)
-    {
-      if (!txids_as_text.empty())
-        txids_as_text += (", ");
-      txids_as_text += epee::string_tools::pod_to_hex(txid);
-    }
-    success_msg_writer(true) << tr("Transaction successfully signed to file ") << filename << ", txid " << txids_as_text;
-    success_msg_writer(true) << tr("It may be relayed to the network with submit_multisig");
-  }
-  return true;
-}
-
-bool simple_wallet::submit_multisig(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  submit_multisig_main(args, false);
-  return true;
-}
-
-bool simple_wallet::submit_multisig_main(const std::vector<std::string> &args, bool called_by_mms)
-{
-  CHECK_MULTISIG_ENABLED();
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return false;
-  }
-  if (!ms_status.multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is not multisig");
-    return false;
-  }
-  if (!ms_status.is_ready)
-  {
-    fail_msg_writer() << tr("This multisig wallet is not yet finalized");
-    return false;
-  }
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_SUBMIT_MULTISIG);
-    return false;
-  }
-
-  if (!try_connect_to_daemon())
-    return false;
-
-  SCOPED_WALLET_UNLOCK_ON_BAD_PASSWORD(return false;);
-
-  std::string filename = args[0];
-  try
-  {
-    tools::wallet2::multisig_tx_set txs;
-    if (called_by_mms)
-    {
-      bool r = m_wallet->load_multisig_tx(args[0], txs, [&](const tools::wallet2::multisig_tx_set &tx){ return accept_loaded_tx(tx); });
-      if (!r)
-      {
-        fail_msg_writer() << tr("Failed to load multisig transaction from MMS");
-        return false;
-      }
-    }
-    else
-    {
-      bool r = m_wallet->load_multisig_tx_from_file(filename, txs, [&](const tools::wallet2::multisig_tx_set &tx){ return accept_loaded_tx(tx); });
-      if (!r)
-      {
-        fail_msg_writer() << tr("Failed to load multisig transaction from file");
-        return false;
-      }
-    }
-    if (txs.m_signers.size() < ms_status.threshold)
-    {
-      fail_msg_writer() << (boost::format(tr("Multisig transaction signed by only %u signers, needs %u more signatures"))
-          % txs.m_signers.size() % (ms_status.threshold - txs.m_signers.size())).str();
-      return false;
-    }
-
-    // actually commit the transactions
-    commit_or_save(txs.m_ptx, /* do_not_relay */ false);
-  }
-  catch (const std::exception &e)
-  {
-    handle_transfer_exception(std::current_exception(), m_wallet->is_trusted_daemon());
-  }
-  catch (...)
-  {
-    LOG_ERROR("unknown error");
-    fail_msg_writer() << tr("unknown error");
-    return false;
-  }
-
-  return true;
-}
-
-bool simple_wallet::export_raw_multisig(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if (!ms_status.multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is not multisig");
-    return true;
-  }
-  if (!ms_status.is_ready)
-  {
-    fail_msg_writer() << tr("This multisig wallet is not yet finalized");
-    return true;
-  }
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_EXPORT_RAW_MULTISIG_TX);
-    return true;
-  }
-
-  std::string filename = args[0];
-  if (m_wallet->confirm_export_overwrite() && !check_file_overwrite(filename))
-    return true;
-
-  SCOPED_WALLET_UNLOCK();
-
-  try
-  {
-    tools::wallet2::multisig_tx_set txs;
-    bool r = m_wallet->load_multisig_tx_from_file(filename, txs, [&](const tools::wallet2::multisig_tx_set &tx){ return accept_loaded_tx(tx); });
-    if (!r)
-    {
-      fail_msg_writer() << tr("Failed to load multisig transaction from file");
-      return true;
-    }
-    if (txs.m_signers.size() < ms_status.threshold)
-    {
-      fail_msg_writer() << (boost::format(tr("Multisig transaction signed by only %u signers, needs %u more signatures"))
-          % txs.m_signers.size() % (ms_status.threshold - txs.m_signers.size())).str();
-      return true;
-    }
-
-    // save the transactions
-    std::string filenames;
-    for (auto &ptx: txs.m_ptx)
-    {
-      const crypto::hash txid = cryptonote::get_transaction_hash(ptx.tx);
-      const std::string filename = std::string("raw_multisig_xgtx_tx_") + epee::string_tools::pod_to_hex(txid);
-      if (!filenames.empty())
-        filenames += ", ";
-      filenames += filename;
-      if (!m_wallet->save_to_file(filename, cryptonote::tx_to_blob(ptx.tx)))
-      {
-        fail_msg_writer() << tr("Failed to export multisig transaction to file ") << filename;
-        return true;
-      }
-    }
-    success_msg_writer() << tr("Saved exported multisig transaction file(s): ") << filenames;
-  }
-  catch (const std::exception& e)
-  {
-    LOG_ERROR("unexpected error: " << e.what());
-    fail_msg_writer() << tr("unexpected error: ") << e.what();
-  }
-  catch (...)
-  {
-    LOG_ERROR("Unknown error");
-    fail_msg_writer() << tr("unknown error");
-  }
-
-  return true;
-}
-
-bool simple_wallet::print_ring(const std::vector<std::string> &args)
-{
-  crypto::key_image key_image;
-  crypto::hash txid;
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_PRINT_RING);
-    return true;
-  }
-
-  if (!epee::string_tools::hex_to_pod(args[0], key_image))
-  {
-    fail_msg_writer() << tr("Invalid key image");
-    return true;
-  }
-  // this one will always work, they're all 32 byte hex
-  if (!epee::string_tools::hex_to_pod(args[0], txid))
-  {
-    fail_msg_writer() << tr("Invalid txid");
-    return true;
-  }
-
-  std::vector<uint64_t> ring;
-  std::vector<std::pair<crypto::key_image, std::vector<uint64_t>>> rings;
-  try
-  {
-    if (m_wallet->get_ring(key_image, ring))
-      rings.push_back({key_image, ring});
-    else if (!m_wallet->get_rings(txid, rings))
-    {
-      fail_msg_writer() << tr("Key image either not spent, or spent with ring size 1");
-      return true;
-    }
-
-    for (const auto &ring: rings)
-    {
-      std::stringstream str;
-      for (const auto &x: ring.second)
-        str << x<< " ";
-      // do NOT translate this "absolute" below, the lin can be used as input to set_ring
-      success_msg_writer() << epee::string_tools::pod_to_hex(ring.first) <<  " absolute " << str.str();
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Failed to get key image ring: ") << e.what();
-  }
-
-  return true;
-}
-
-bool simple_wallet::set_ring(const std::vector<std::string> &args)
-{
-  crypto::key_image key_image;
-
-  // try filename first
-  if (args.size() == 1)
-  {
-    if (!epee::file_io_utils::is_file_exist(args[0]))
-    {
-      fail_msg_writer() << tr("File doesn't exist");
-      return true;
-    }
-
-    char str[4096];
-    std::unique_ptr<FILE, tools::close_file> f(fopen(args[0].c_str(), "r"));
-    if (f)
-    {
-      while (!feof(f.get()))
-      {
-        if (!fgets(str, sizeof(str), f.get()))
-          break;
-        const size_t len = strlen(str);
-        if (len > 0 && str[len - 1] == '\n')
-          str[len - 1] = 0;
-        if (!str[0])
-          continue;
-        char key_image_str[65], type_str[9];
-        int read_after_key_image = 0, read = 0;
-        int fields = sscanf(str, "%64[abcdefABCDEF0123456789] %n%8s %n", key_image_str, &read_after_key_image, type_str, &read);
-        if (fields != 2)
-        {
-          fail_msg_writer() << tr("Invalid ring specification: ") << str;
-          continue;
-        }
-        key_image_str[64] = 0;
-        type_str[8] = 0;
-        crypto::key_image key_image;
-        if (read_after_key_image == 0 || !epee::string_tools::hex_to_pod(key_image_str, key_image))
-        {
-          fail_msg_writer() << tr("Invalid key image: ") << str;
-          continue;
-        }
-        if (read == read_after_key_image+8 || (strcmp(type_str, "absolute") && strcmp(type_str, "relative")))
-        {
-          fail_msg_writer() << tr("Invalid ring type, expected relative or absolute: ") << str;
-          continue;
-        }
-        bool relative = !strcmp(type_str, "relative");
-        if (read < 0 || (size_t)read > strlen(str))
-        {
-          fail_msg_writer() << tr("Error reading line: ") << str;
-          continue;
-        }
-        bool valid = true;
-        std::vector<uint64_t> ring;
-        const char *ptr = str + read;
-        while (*ptr)
-        {
-          unsigned long offset;
-          int elements = sscanf(ptr, "%lu %n", &offset, &read);
-          if (elements == 0 || read <= 0 || (size_t)read > strlen(str))
-          {
-            fail_msg_writer() << tr("Error reading line: ") << str;
-            valid = false;
-            break;
-          }
-          ring.push_back(offset);
-          ptr += read;
-        }
-        if (!valid)
-          continue;
-        if (ring.empty())
-        {
-          fail_msg_writer() << tr("Invalid ring: ") << str;
-          continue;
-        }
-        if (relative)
-        {
-          for (size_t n = 1; n < ring.size(); ++n)
-          {
-            if (ring[n] <= 0)
-            {
-              fail_msg_writer() << tr("Invalid relative ring: ") << str;
-              valid = false;
-              break;
-            }
-          }
-        }
-        else
-        {
-          for (size_t n = 1; n < ring.size(); ++n)
-          {
-            if (ring[n] <= ring[n-1])
-            {
-              fail_msg_writer() << tr("Invalid absolute ring: ") << str;
-              valid = false;
-              break;
-            }
-          }
-        }
-        if (!valid)
-          continue;
-        if (!m_wallet->set_ring(key_image, ring, relative))
-          fail_msg_writer() << tr("Failed to set ring for key image: ") << key_image << ". " << tr("Continuing.");
-      }
-      f.reset();
-    }
-    return true;
-  }
-
-  if (args.size() < 3)
-  {
-    PRINT_USAGE(USAGE_SET_RING);
-    return true;
-  }
-
-  if (!epee::string_tools::hex_to_pod(args[0], key_image))
-  {
-    fail_msg_writer() << tr("Invalid key image");
-    return true;
-  }
-
-  bool relative;
-  if (args[1] == "absolute")
-  {
-    relative = false;
-  }
-  else if (args[1] == "relative")
-  {
-    relative = true;
-  }
-  else
-  {
-    fail_msg_writer() << tr("Missing absolute or relative keyword");
-    return true;
-  }
-
-  std::vector<uint64_t> ring;
-  for (size_t n = 2; n < args.size(); ++n)
-  {
-    ring.resize(ring.size() + 1);
-    if (!string_tools::get_xtype_from_string(ring.back(), args[n]))
-    {
-      fail_msg_writer() << tr("invalid index: must be a strictly positive unsigned integer");
-      return true;
-    }
-    if (relative)
-    {
-      if (ring.size() > 1 && !ring.back())
-      {
-        fail_msg_writer() << tr("invalid index: must be a strictly positive unsigned integer");
-        return true;
-      }
-      uint64_t sum = 0;
-      for (uint64_t out: ring)
-      {
-        if (out > std::numeric_limits<uint64_t>::max() - sum)
-        {
-          fail_msg_writer() << tr("invalid index: indices wrap");
-          return true;
-        }
-        sum += out;
-      }
-    }
-    else
-    {
-      if (ring.size() > 1 && ring[ring.size() - 2] >= ring[ring.size() - 1])
-      {
-        fail_msg_writer() << tr("invalid index: indices should be in strictly ascending order");
-        return true;
-      }
-    }
-  }
-  if (!m_wallet->set_ring(key_image, ring, relative))
-  {
-    fail_msg_writer() << tr("failed to set ring");
-    return true;
-  }
-
-  return true;
-}
-
-bool simple_wallet::unset_ring(const std::vector<std::string> &args)
-{
-  crypto::hash txid;
-  std::vector<crypto::key_image> key_images;
-
-  if (args.size() < 1)
-  {
-    PRINT_USAGE(USAGE_UNSET_RING);
-    return true;
-  }
-
-  key_images.resize(args.size());
-  for (size_t i = 0; i < args.size(); ++i)
-  {
-    if (!epee::string_tools::hex_to_pod(args[i], key_images[i]))
-    {
-      fail_msg_writer() << tr("Invalid key image or txid");
-      return true;
-    }
-  }
-  static_assert(sizeof(crypto::hash) == sizeof(crypto::key_image), "hash and key_image must have the same size");
-  memcpy(&txid, &key_images[0], sizeof(txid));
-
-  if (!m_wallet->unset_ring(key_images) && !m_wallet->unset_ring(txid))
-  {
-    fail_msg_writer() << tr("failed to unset ring");
-    return true;
-  }
-
-  return true;
-}
-
-bool simple_wallet::save_known_rings(const std::vector<std::string> &args)
-{
-  fail_msg_writer() << tr("save_known_rings is deprecated");
-  return true;
-}
-
-bool simple_wallet::freeze_thaw(const std::vector<std::string> &args, bool freeze)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot freeze/thaw");
-  if (args.empty())
-  {
-    fail_msg_writer() << boost::format(tr("usage: %s <key_image>|<pubkey>")) % (freeze ? "freeze" : "thaw");
-    return true;
-  }
-  crypto::key_image ki;
-  if (!epee::string_tools::hex_to_pod(args[0], ki))
-  {
-    fail_msg_writer() << tr("failed to parse key image");
-    return true;
-  }
-  try
-  {
-    if (freeze)
-      m_wallet->freeze(ki);
-    else
-      m_wallet->thaw(ki);
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << e.what();
-    return true;
-  }
-
-  return true;
-}
-
-bool simple_wallet::freeze(const std::vector<std::string> &args)
-{
-  return freeze_thaw(args, true);
-}
-
-bool simple_wallet::thaw(const std::vector<std::string> &args)
-{
-  return freeze_thaw(args, false);
-}
-
-bool simple_wallet::frozen(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot see frozen key images");
-  if (args.empty())
-  {
-    size_t ntd = m_wallet->get_num_transfer_details();
-    for (size_t i = 0; i < ntd; ++i)
-    {
-      if (!m_wallet->frozen(i))
-        continue;
-      const tools::wallet2::transfer_details &td = m_wallet->get_transfer_details(i);
-      message_writer() << tr("Frozen: ") << td.m_key_image << " " << cryptonote::print_money(td.amount());
-    }
-  }
-  else
-  {
-    crypto::key_image ki;
-    if (!epee::string_tools::hex_to_pod(args[0], ki))
-    {
-      fail_msg_writer() << tr("failed to parse key image");
-      return true;
-    }
-    if (m_wallet->frozen(ki))
-      message_writer() << tr("Frozen: ") << ki;
-    else
-      message_writer() << tr("Not frozen: ") << ki;
-  }
-  return true;
-}
-
-bool simple_wallet::lock(const std::vector<std::string> &args)
-{
-  m_locked = true;
-  check_for_inactivity_lock(true);
-  return true;
-}
-
-bool simple_wallet::net_stats(const std::vector<std::string> &args)
-{
-  message_writer() << std::to_string(m_wallet->get_bytes_sent()) + tr(" bytes sent");
-  message_writer() << std::to_string(m_wallet->get_bytes_received()) + tr(" bytes received");
-  return true;
-}
-
-bool simple_wallet::public_nodes(const std::vector<std::string> &args)
-{
-  try
-  {
-    auto nodes = m_wallet->get_public_nodes(false);
-    if (nodes.empty())
-    {
-      fail_msg_writer() << tr("No known public nodes");
-      return true;
-    }
-
-    const uint64_t now = time(NULL);
-    message_writer() << boost::format("%32s %16s") % tr("address") % tr("last_seen");
-    for (const auto &node: nodes)
-    {
-      const std::string last_seen = node.last_seen == 0 ? tr("never") : tools::get_human_readable_timespan(std::chrono::seconds(now - node.last_seen));
-      std::string host = node.host + ":" + std::to_string(node.rpc_port);
-      message_writer() << boost::format("%32s %16s") % host % last_seen;
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Error retrieving public node list: ") << e.what();
-  }
-  message_writer(console_color_red, true) << tr("Most of these nodes are probably spies. You should not use them unless connecting via Tor or I2P");
-  return true;
-}
-
-bool simple_wallet::welcome(const std::vector<std::string> &args)
-{
-  message_writer() << tr("Welcome to xXGAME-TIMEXx (XGTX).");
-  message_writer() << "";
-  message_writer() << tr("XGTX is the native proof-of-work cryptocurrency of the xXGAME-TIMEXx network.");
-  message_writer() << tr("Use this wallet to manage your XGTX addresses, balances, and transactions.");
-  message_writer() << tr("For help with available wallet commands, type \"help\".");
-  return true;
-}
-
-bool simple_wallet::version(const std::vector<std::string> &args)
-{
-  message_writer() << "xXGAME-TIMEXx '" << MONERO_RELEASE_NAME << "' (v" << MONERO_VERSION_FULL << ")";
-  return true;
-}
-
-bool simple_wallet::clear(const std::vector<std::string> &args)
-{
-  PAUSE_READLINE();
-  tools::clear_screen();
-  return true;
-}
-
-bool simple_wallet::on_unknown_command(const std::vector<std::string> &args)
-{
-  if (args[0] == "exit" || args[0] == "q") // backward compat
-    return false;
-  fail_msg_writer() << boost::format(tr("Unknown command '%s', try 'help'")) % args.front();
-  return true;
-}
-
-bool simple_wallet::on_empty_command()
-{
-  return true;
-}
-
-bool simple_wallet::on_cancelled_command()
-{
-  check_for_inactivity_lock(false);
-  return true;
-}
-
-bool simple_wallet::cold_sign_tx(const std::vector<tools::wallet2::pending_tx>& ptx_vector, tools::wallet2::signed_tx_set &exported_txs, std::vector<cryptonote::address_parse_info> &dsts_info, std::function<bool(const tools::wallet2::signed_tx_set &)> accept_func)
-{
-  std::vector<std::string> tx_aux;
-
-  message_writer(console_color_white, false) << tr("Please confirm the transaction on the device");
-
-  m_wallet->cold_sign_tx(ptx_vector, exported_txs, dsts_info, tx_aux);
-
-  if (accept_func && !accept_func(exported_txs))
-  {
-    MERROR("Transactions rejected by callback");
-    return false;
-  }
-
-  // aux info
-  m_wallet->cold_tx_aux_import(exported_txs.ptx, tx_aux);
-
-  // import key images
-  return m_wallet->import_key_images(exported_txs, 0, true);
-}
-
-bool simple_wallet::show_qr_code(const std::vector<std::string> &args)
-{
-  uint32_t subaddress_index = 0;
-  if (args.size() >= 1)
-  {
-    if (!string_tools::get_xtype_from_string(subaddress_index, args[0]))
-    {
-      fail_msg_writer() << tr("invalid index: must be an unsigned integer");
-      return true;
-    }
-    if (subaddress_index >= m_wallet->get_num_subaddresses(m_current_subaddress_account))
-    {
-      fail_msg_writer() << tr("<subaddress_index> is out of bounds");
-      return true;
-    }
-  }
-
-#ifdef _WIN32
-#define PRINT_UTF8(pre, x) std::wcout << pre ## x
-#define WTEXTON() _setmode(_fileno(stdout), _O_WTEXT)
-#define WTEXTOFF() _setmode(_fileno(stdout), _O_TEXT)
-#else
-#define PRINT_UTF8(pre, x) std::cout << x
-#define WTEXTON()
-#define WTEXTOFF()
-#endif
-
-  WTEXTON();
-  try
-  {
-    const std::string address = "xgtx:" + m_wallet->get_subaddress_as_str({m_current_subaddress_account, subaddress_index});
-    const qrcodegen::QrCode qr = qrcodegen::QrCode::encodeText(address.c_str(), qrcodegen::QrCode::Ecc::LOW);
-    for (int y = -2; y < qr.getSize() + 2; y+=2)
-    {
-      for (int x = -2; x < qr.getSize() + 2; x++)
-      {
-        if (qr.getModule(x, y) && qr.getModule(x, y + 1))
-          PRINT_UTF8(L, "\u2588");
-        else if (qr.getModule(x, y) && !qr.getModule(x, y + 1))
-          PRINT_UTF8(L, "\u2580");
-        else if (!qr.getModule(x, y) && qr.getModule(x, y + 1))
-          PRINT_UTF8(L, "\u2584");
-        else
-          PRINT_UTF8(L, " ");
-      }
-      PRINT_UTF8(, std::endl);
-    }
-  }
-  catch (const std::length_error&)
-  {
-    fail_msg_writer() << tr("Failed to generate QR code, input too large");
-  }
-  WTEXTOFF();
-  return true;
-}
-
-bool simple_wallet::set_always_confirm_transfers(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->always_confirm_transfers(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_print_ring_members(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->print_ring_members(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_store_tx_info(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and cannot transfer");
-    return true;
-  }
- 
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->store_tx_info(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_default_priority(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  uint32_t priority = 0;
-  try
-  {
-    if (strchr(args[1].c_str(), '-'))
-    {
-      fail_msg_writer() << tr("priority must be either 0, 1, 2, 3, or 4, or one of: ") << join_priority_strings(", ");
-      return true;
-    }
-    if (args[1] == "0")
-    {
-      priority = 0;
-    }
-    else
-    {
-      bool found = false;
-      for (size_t n = 0; n < allowed_priority_strings.size(); ++n)
-      {
-        if (allowed_priority_strings[n] == args[1])
-        {
-          found = true;
-          priority = n;
-        }
-      }
-      if (!found)
-      {
-        priority = boost::lexical_cast<int>(args[1]);
-        if (priority < tools::fee_priority_utilities::as_integral(fee_priority::Unimportant) || priority > tools::fee_priority_utilities::as_integral(fee_priority::Priority))
-        {
-          fail_msg_writer() << tr("priority must be either 0, 1, 2, 3, or 4, or one of: ") << join_priority_strings(", ");
-          return true;
-        }
-      }
-    }
- 
-    const auto pwd_container = get_and_verify_password();
-    if (pwd_container)
-    {
-      m_wallet->set_default_priority(tools::fee_priority_utilities::from_integral(priority));
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    }
-    return true;
-  }
-  catch(const boost::bad_lexical_cast &)
-  {
-    fail_msg_writer() << tr("priority must be either 0, 1, 2, 3, or 4, or one of: ") << join_priority_strings(", ");
-    return true;
-  }
-  catch(...)
-  {
-    fail_msg_writer() << tr("could not change default priority");
-    return true;
-  }
-}
-
-bool simple_wallet::set_auto_refresh(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool auto_refresh) {
-      m_auto_refresh_enabled.store(false, std::memory_order_relaxed);
-      m_wallet->auto_refresh(auto_refresh);
-      m_idle_mutex.lock();
-      m_auto_refresh_enabled.store(auto_refresh, std::memory_order_relaxed);
-      m_idle_cond.notify_one();
-      m_idle_mutex.unlock();
-
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_refresh_type(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  tools::wallet2::RefreshType refresh_type;
-  if (!parse_refresh_type(args[1], refresh_type))
-  {
-    return true;
-  }
- 
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    m_wallet->set_refresh_type(refresh_type);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_ask_password(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    tools::wallet2::AskPasswordType ask = tools::wallet2::AskPasswordToDecrypt;
-    if (args[1] == "never" || args[1] == "0")
-      ask = tools::wallet2::AskPasswordNever;
-    else if (args[1] == "action" || args[1] == "1")
-      ask = tools::wallet2::AskPasswordOnAction;
-    else if (args[1] == "encrypt" || args[1] == "decrypt" || args[1] == "2")
-      ask = tools::wallet2::AskPasswordToDecrypt;
-    else
-    {
-      fail_msg_writer() << tr("invalid argument: must be either 0/never, 1/action, or 2/encrypt/decrypt");
-      return true;
-    }
-
-    const tools::wallet2::AskPasswordType cur_ask = m_wallet->ask_password();
-    if (!m_wallet->watch_only())
-    {
-      if (cur_ask == tools::wallet2::AskPasswordToDecrypt && ask != tools::wallet2::AskPasswordToDecrypt)
-        m_wallet->decrypt_keys(pwd_container->password());
-      else if (cur_ask != tools::wallet2::AskPasswordToDecrypt && ask == tools::wallet2::AskPasswordToDecrypt)
-        m_wallet->encrypt_keys(pwd_container->password());
-    }
-    m_wallet->ask_password(ask);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_unit(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const std::string &unit = args[1];
-  unsigned int decimal_point = CRYPTONOTE_DISPLAY_DECIMAL_POINT;
-
-  if (unit == "XGTX" || unit == "xgtx")
-    decimal_point = 10;
-  else if (unit == "mXGTX" || unit == "mxgtx")
-    decimal_point = 7;
-  else if (unit == "uXGTX" || unit == "uxgtx")
-    decimal_point = 4;
-  else if (unit == "nXGTX" || unit == "nxgtx")
-    decimal_point = 1;
-  else if (unit == "atomic" || unit == "atomic-xgtx")
-    decimal_point = 0;
-  else
-  {
-    fail_msg_writer() << tr("invalid unit");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    cryptonote::set_default_decimal_point(decimal_point);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_max_reorg_depth(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  uint64_t depth;
-  if (!epee::string_tools::get_xtype_from_string(depth, args[1]))
-  {
-    fail_msg_writer() << tr("invalid value");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    m_wallet->max_reorg_depth(depth);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_min_output_count(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  uint32_t count;
-  if (!string_tools::get_xtype_from_string(count, args[1]))
-  {
-    fail_msg_writer() << tr("invalid count: must be an unsigned integer");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    m_wallet->set_min_output_count(count);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_min_output_value(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  uint64_t value;
-  if (!cryptonote::parse_amount(value, args[1]))
-  {
-    fail_msg_writer() << tr("invalid value");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    m_wallet->set_min_output_value(value);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_merge_destinations(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->merge_destinations(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_confirm_backlog(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->confirm_backlog(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_confirm_backlog_threshold(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  uint32_t threshold;
-  if (!string_tools::get_xtype_from_string(threshold, args[1]))
-  {
-    fail_msg_writer() << tr("invalid count: must be an unsigned integer");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    m_wallet->set_confirm_backlog_threshold(threshold);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_confirm_export_overwrite(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->confirm_export_overwrite(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_refresh_from_block_height(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    uint64_t height;
-    if (!epee::string_tools::get_xtype_from_string(height, args[1]))
-    {
-      fail_msg_writer() << tr("Invalid height");
-      return true;
-    }
-    m_wallet->set_refresh_from_block_height(height);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_auto_low_priority(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->auto_low_priority(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_segregate_pre_fork_outputs(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->segregate_pre_fork_outputs(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_key_reuse_mitigation2(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->key_reuse_mitigation2(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_subaddress_lookahead(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    auto lookahead = parse_subaddress_lookahead(args[1]);
-    if (lookahead)
-    {
-      m_wallet->set_subaddress_lookahead(lookahead->first, lookahead->second);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    }
-  }
-  return true;
-}
-
-bool simple_wallet::set_segregation_height(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    uint64_t height;
-    if (!epee::string_tools::get_xtype_from_string(height, args[1]))
-    {
-      fail_msg_writer() << tr("Invalid height");
-      return true;
-    }
-    m_wallet->segregation_height(height);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_ignore_fractional_outputs(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->ignore_fractional_outputs(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-
-bool simple_wallet::set_ignore_outputs_above(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    uint64_t amount;
-    if (!cryptonote::parse_amount(amount, args[1]))
-    {
-      fail_msg_writer() << tr("Invalid amount");
-      return true;
-    }
-    if (amount == 0)
-      amount = MONEY_SUPPLY;
-    m_wallet->ignore_outputs_above(amount);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_ignore_outputs_below(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    uint64_t amount;
-    if (!cryptonote::parse_amount(amount, args[1]))
-    {
-      fail_msg_writer() << tr("Invalid amount");
-      return true;
-    }
-    m_wallet->ignore_outputs_below(amount);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_track_uses(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->track_uses(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::setup_background_sync(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  if (m_wallet->get_multisig_status().multisig_is_active)
-  {
-    fail_msg_writer() << tr("background sync not implemented for multisig wallet");
-    return true;
-  }
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("background sync not implemented for watch only wallet");
-    return true;
-  }
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-
-  tools::wallet2::BackgroundSyncType background_sync_type;
-  if (!parse_background_sync_type(args[1], background_sync_type))
-  {
-    fail_msg_writer() << tr("invalid option");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (!pwd_container)
-    return true;
-
-  try
-  {
-    boost::optional<epee::wipeable_string> background_cache_password = boost::none;
-    if (background_sync_type == tools::wallet2::BackgroundSyncCustomPassword)
-    {
-      const auto background_pwd_container = background_sync_cache_password_prompter(true);
-      if (!background_pwd_container)
-        return true;
-      background_cache_password = background_pwd_container->password();
-    }
-
-    LOCK_IDLE_SCOPE();
-    m_wallet->setup_background_sync(background_sync_type, pwd_container->password(), background_cache_password);
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Error setting background sync type: ") << e.what();
-  }
-
-  return true;
-}
-
-bool simple_wallet::set_show_wallet_name_when_locked(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->show_wallet_name_when_locked(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_inactivity_lock_timeout(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-#ifdef _WIN32
-  tools::fail_msg_writer() << tr("Inactivity lock timeout disabled on Windows");
-  return true;
-#endif
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    uint32_t r;
-    if (epee::string_tools::get_xtype_from_string(r, args[1]))
-    {
-      m_wallet->inactivity_lock_timeout(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    }
-    else
-    {
-      tools::fail_msg_writer() << tr("Invalid number of seconds");
-    }
-  }
-  return true;
-}
-
-bool simple_wallet::set_setup_background_mining(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    tools::wallet2::BackgroundMiningSetupType setup = tools::wallet2::BackgroundMiningMaybe;
-    if (args[1] == "yes" || args[1] == "1")
-      setup = tools::wallet2::BackgroundMiningYes;
-    else if (args[1] == "no" || args[1] == "0")
-      setup = tools::wallet2::BackgroundMiningNo;
-    else
-    {
-      fail_msg_writer() << tr("invalid argument: must be either 1/yes or 0/no");
-      return true;
-    }
-    m_wallet->setup_background_mining(setup);
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    if (setup == tools::wallet2::BackgroundMiningYes)
-      start_background_mining();
-    else
-      stop_background_mining();
-  }
-  return true;
-}
-
-bool simple_wallet::set_device_name(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    m_wallet->device_name(args[1]);
-    bool r = false;
-    try {
-      r = m_wallet->reconnect_device();
-      if (!r){
-        fail_msg_writer() << tr("Device reconnect failed");
-      }
-
-    } catch(const std::exception & e){
-      MWARNING("Device reconnect failed: " << e.what());
-      fail_msg_writer() << tr("Device reconnect failed: ") << e.what();
-    }
-
-  }
-  return true;
-}
-
-bool simple_wallet::set_export_format(const std::vector<std::string> &args/* = std::vector<std::string()*/)
-{
-  if (args.size() < 2)
-  {
-    fail_msg_writer() << tr("Export format not specified");
-    return true;
-  }
-
-  if (boost::algorithm::iequals(args[1], "ascii"))
-  {
-    m_wallet->set_export_format(tools::wallet2::ExportFormat::Ascii);
-  }
-  else if (boost::algorithm::iequals(args[1], "binary"))
-  {
-    m_wallet->set_export_format(tools::wallet2::ExportFormat::Binary);
-  }
-  else
-  {
-    fail_msg_writer() << tr("Export format not recognized.");
-    return true;
-  }
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    m_wallet->rewrite(m_wallet_file, pwd_container->password());
-  }
-  return true;
-}
-
-bool simple_wallet::set_load_deprecated_formats(const std::vector<std::string> &args/* = std::vector<std::string()*/)
-{
-  if (args.size() < 2)
-  {
-    fail_msg_writer() << tr("Value not specified");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      if (r)
-        fail_msg_writer() << tr("Warning: deprecated formats use boost serialization, which has buffer overflows and crashes. Support for them has been discontinued.");
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::set_enable_multisig(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  if (args.size() < 2)
-  {
-    fail_msg_writer() << tr("Value not specified");
-    return true;
-  }
-
-  const auto pwd_container = get_and_verify_password();
-  if (pwd_container)
-  {
-    parse_bool_and_use(args[1], [&](bool r) {
-      m_wallet->enable_multisig(r);
-      m_wallet->rewrite(m_wallet_file, pwd_container->password());
-    });
-  }
-  return true;
-}
-
-bool simple_wallet::help(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  if(args.empty())
-  {
-    message_writer() << "";
-    message_writer() << tr("Important commands:");
-    message_writer() << "";
-    message_writer() << tr("\"welcome\" - Show welcome message.");
-    message_writer() << tr("\"help all\" - Show the list of all available commands.");
-    message_writer() << tr("\"help <command>\" - Show a command's documentation.");
-    message_writer() << tr("\"apropos <keyword>\" - Show commands related to a keyword.");
-    message_writer() << "";
-    message_writer() << tr("\"wallet_info\" - Show wallet main address and other info.");
-    message_writer() << tr("\"balance\" - Show balance.");
-    message_writer() << tr("\"address all\" - Show all addresses.");
-    message_writer() << tr("\"address new\" - Create new subaddress.");
-    message_writer() << tr("\"transfer <address> <amount>\" - Send XGTX to an address.");
-    message_writer() << tr("\"show_transfers [in|out|pending|failed|pool]\" - Show transactions.");
-    message_writer() << tr("\"sweep_all <address>\" - Send whole balance to another wallet.");
-    message_writer() << tr("\"seed\" - Show secret 25 words that can be used to recover this wallet.");
-    message_writer() << tr("\"refresh\" - Synchronize wallet with the xXGAME-TIMEXx network.");
-    message_writer() << tr("\"status\" - Check current status of wallet.");
-    message_writer() << tr("\"version\" - Check software version.");
-    message_writer() << tr("\"exit\" - Exit wallet.");
-    message_writer() << "";
-    message_writer() << "";
-  }
-  else if ((args.size() == 1) && (args.front() == "all"))
-  {
-    success_msg_writer() << get_commands_str();
-  }
-  else if ((args.size() == 2) && (args.front() == "mms"))
-  {
-    // Little hack to be able to do "help mms <subcommand>"
-    std::vector<std::string> mms_args(1, args.front() + " " + args.back());
-    success_msg_writer() << get_command_usage(mms_args);
-  }
-  else
-  {
-    success_msg_writer() << get_command_usage(args);
-  }
-  return true;
-}
-
-bool simple_wallet::apropos(const std::vector<std::string> &args)
-{
-  if (args.empty())
-  {
-    PRINT_USAGE(USAGE_APROPOS);
-    return true;
-  }
-  const std::vector<std::string>& command_list = m_cmd_binder.get_command_list(args);
-  if (command_list.empty())
-  {
-    fail_msg_writer() << tr("No commands found mentioning keyword(s)");
-    return true;
-  }
-
-  success_msg_writer() << "";
-  for(auto const& command:command_list)
-  {
-    std::vector<std::string> cmd;
-    cmd.push_back(command);
-    std::pair<std::string, std::string> documentation = m_cmd_binder.get_documentation(cmd);
-    success_msg_writer() << "  " << documentation.first;
-  }
-  success_msg_writer() << "";
-
-  return true;
-}
-
-bool simple_wallet::scan_tx(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot scan tx");
-  if (args.empty())
-  {
-    PRINT_USAGE(USAGE_SCAN_TX);
-    return true;
-  }
-
-  // Parse and dedup args
-  std::unordered_set<crypto::hash> txids;
-  for (const auto &s : args) {
-    crypto::hash txid;
-    if (!epee::string_tools::hex_to_pod(s, txid)) {
-      fail_msg_writer() << tr("Invalid txid specified: ") << s;
-      return true;
-    }
-    txids.insert(txid);
-  }
-
-  if (!m_wallet->is_trusted_daemon()) {
-    message_writer(console_color_red, true) << tr("WARNING: this operation may reveal the txids to the remote node and affect your privacy");
-    if (!command_line::is_yes(input_line("Do you want to continue?", true))) {
-      message_writer() << tr("You have canceled the operation");
-      return true;
-    }
-  }
-
-  LOCK_IDLE_SCOPE();
-  m_in_manual_refresh.store(true);
-  try {
-    m_wallet->scan_tx(txids);
-  } catch (const tools::error::wont_reprocess_recent_txs_via_untrusted_daemon &e) {
-    fail_msg_writer() << e.what() << ". Either connect to a trusted daemon by passing --trusted-daemon when starting the wallet, or use rescan_bc to rescan the chain.";
-  } catch (const std::exception &e) {
-    fail_msg_writer() << e.what();
-  }
-  m_in_manual_refresh.store(false);
-  return true;
-}
-
-simple_wallet::simple_wallet()
-  : m_refresh_progress_reporter(*this)
-  , m_idle_run(true)
-  , m_auto_refresh_enabled(false)
-  , m_auto_refresh_refreshing(false)
-  , m_in_manual_refresh(false)
-  , m_current_subaddress_account(0)
-  , m_last_activity_time(time(NULL))
-  , m_locked(false)
-  , m_in_command(false)
-{
-  m_cmd_binder.set_handler("start_mining",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::start_mining, _1),
-                           tr(USAGE_START_MINING),
-                           tr("Start mining in the daemon (bg_mining and ignore_battery are optional booleans)."));
-  m_cmd_binder.set_handler("stop_mining",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::stop_mining, _1),
-                           tr("Stop mining in the daemon."));
-  m_cmd_binder.set_handler("set_daemon",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::set_daemon, _1),
-                           tr(USAGE_SET_DAEMON),
-                           tr("Set another daemon to connect to. If it's not yours, it'll probably spy on you."));
-  m_cmd_binder.set_handler("save_bc",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::save_bc, _1),
-                           tr("Save the current blockchain data."));
-  m_cmd_binder.set_handler("refresh",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::refresh, _1),
-                           tr("Synchronize the transactions and balance."));
-  m_cmd_binder.set_handler("balance",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::show_balance, _1),
-                           tr(USAGE_SHOW_BALANCE),
-                           tr("Show the wallet's balance of the currently selected account."));
-  m_cmd_binder.set_handler("incoming_transfers",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::show_incoming_transfers,_1),
-                           tr(USAGE_INCOMING_TRANSFERS),
-                           tr("Show the incoming transfers, all or filtered by availability and address index.\n\n"
-                              "Output format:\n"
-                              "Amount, Spent(\"T\"|\"F\"), \"frozen\"|\"locked\"|\"unlocked\", RingCT, Global Index, Transaction Hash, Address Index, [Public Key, Key Image] "));
-  m_cmd_binder.set_handler("payments",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::show_payments,_1),
-                           tr(USAGE_PAYMENTS),
-                           tr("Show the payments for the given payment IDs."));
-  m_cmd_binder.set_handler("bc_height",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::show_blockchain_height, _1),
-                           tr("Show the blockchain height."));
-  m_cmd_binder.set_handler("transfer", boost::bind(&simple_wallet::on_command, this, &simple_wallet::transfer, _1),
-                           tr(USAGE_TRANSFER),
-                           tr("Transfer <address> <amount>. If the parameter \"index=<N1>[,<N2>,...]\" is specified, the wallet uses outputs received by addresses of those indices. If omitted, the wallet randomly chooses address indices to be used. In any case, it tries its best not to combine outputs across multiple addresses. <priority> is the priority of the transaction. The higher the priority, the higher the transaction fee. Valid values in priority order (from lowest to highest) are: unimportant, normal, elevated, priority. If omitted, the default value (see the command \"set priority\") is used. <ring_size> is the number of inputs to include for untraceability. Multiple payments can be made at once by adding URI_2 or <address_2> <amount_2> etcetera (before the payment ID, if it's included). The \"subtractfeefrom=\" list allows you to choose which destinations to fund the tx fee from instead of the change output. The fee will be split across the chosen destinations proportionally equally. For example, to make 3 transfers where the fee is taken from the first and third destinations, one could do: \"transfer <addr1> 3 <addr2> 0.5 <addr3> 1 subtractfeefrom=0,2\". Let's say the tx fee is 0.1. The balance would drop by exactly 4.5 XGTX including fees, and addr1 & addr3 would receive 2.925 & 0.975 XGTX, respectively. Use \"subtractfeefrom=all\" to spread the fee across all destinations."));
-  m_cmd_binder.set_handler("sweep_unmixable",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::sweep_unmixable, _1),
-                           tr("Send all unmixable outputs to yourself with ring_size 1"));
-  m_cmd_binder.set_handler("sweep_all", boost::bind(&simple_wallet::on_command, this, &simple_wallet::sweep_all, _1),
-                           tr(USAGE_SWEEP_ALL),
-                           tr("Send all unlocked balance to an address. If the parameter \"index=<N1>[,<N2>,...]\" or \"index=all\" is specified, the wallet sweeps outputs received by those or all address indices, respectively. If omitted, the wallet randomly chooses an address index to be used. If the parameter \"outputs=<N>\" is specified and  N > 0, wallet splits the transaction into N even outputs."));
-  m_cmd_binder.set_handler("sweep_account", boost::bind(&simple_wallet::on_command, this, &simple_wallet::sweep_account, _1),
-                           tr(USAGE_SWEEP_ACCOUNT),
-                           tr("Send all unlocked balance from a given account to an address. If the parameter \"index=<N1>[,<N2>,...]\" or \"index=all\" is specified, the wallet sweeps outputs received by those or all address indices, respectively. If omitted, the wallet randomly chooses an address index to be used. If the parameter \"outputs=<N>\" is specified and  N > 0, wallet splits the transaction into N even outputs."));
-  m_cmd_binder.set_handler("sweep_below",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::sweep_below, _1),
-                           tr(USAGE_SWEEP_BELOW),
-                           tr("Send all unlocked outputs below the threshold to an address."));
-  m_cmd_binder.set_handler("sweep_single",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::sweep_single, _1),
-                           tr(USAGE_SWEEP_SINGLE),
-                           tr("Send a single output of the given key image to an address without change."));
-  m_cmd_binder.set_handler("sign_transfer",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::sign_transfer, _1),
-                           tr(USAGE_SIGN_TRANSFER),
-                           tr("Sign a transaction from a file. If the parameter \"export_raw\" is specified, transaction raw hex data suitable for the daemon RPC /sendrawtransaction is exported.\n"
-                              "Use the parameter <filename> to specify the file to read from. If not specified, the default \"unsigned_xgtx_tx\" will be used."));
-  m_cmd_binder.set_handler("submit_transfer",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::submit_transfer, _1),
-                           tr("Submit a signed transaction from a file."));
-  m_cmd_binder.set_handler("set_log",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::set_log, _1),
-                           tr(USAGE_SET_LOG),
-                           tr("Change the current log detail (level must be <0-4>)."));
-  m_cmd_binder.set_handler("account",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::account, _1),
-                           tr(USAGE_ACCOUNT),
-                           tr("If no arguments are specified, the wallet shows all the existing accounts along with their balances.\n"
-                              "If the \"new\" argument is specified, the wallet creates a new account with its label initialized by the provided label text (which can be empty).\n"
-                              "If the \"switch\" argument is specified, the wallet switches to the account specified by <index>.\n"
-                              "If the \"label\" argument is specified, the wallet sets the label of the account specified by <index> to the provided label text.\n"
-                              "If the \"tag\" argument is specified, a tag <tag_name> is assigned to the specified accounts <account_index_1>, <account_index_2>, ....\n"
-                              "If the \"untag\" argument is specified, the tags assigned to the specified accounts <account_index_1>, <account_index_2> ..., are removed.\n"
-                              "If the \"tag_description\" argument is specified, the tag <tag_name> is assigned an arbitrary text <description>."));
-  m_cmd_binder.set_handler("address",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::print_address, _1),
-                           tr(USAGE_ADDRESS),
-                           tr("If no arguments are specified or <index> is specified, the wallet shows the default or specified address. If \"all\" is specified, the wallet shows all the existing addresses in the currently selected account. If \"new \" is specified, the wallet creates a new address with the provided label text (which can be empty). If \"mnew\" is specified, the wallet creates as many new addresses as specified by the argument; the default label is set for the new addresses. If \"label\" is specified, the wallet sets the label of the address specified by <index> to the provided label text. If \"one-off\" is specified, the address for the specified index is generated and displayed, and remembered by the wallet"));
-  m_cmd_binder.set_handler("pq_address",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::transparent_pq_address, _1),
-                           tr("pq_address [create]"),
-                           tr("Show or create the opt-in TRANSPARENT post-quantum address. Spending from this address reveals the protected output and is not private."));
-  m_cmd_binder.set_handler("integrated_address",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::print_integrated_address, _1),
-                           tr(USAGE_INTEGRATED_ADDRESS),
-                           tr("Encode a payment ID into an integrated address for the current wallet public address (no argument uses a random payment ID), or decode an integrated address to standard address and payment ID"));
-  m_cmd_binder.set_handler("address_book",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::address_book,_1),
-                           tr(USAGE_ADDRESS_BOOK),
-                           tr("Print all entries in the address book, optionally adding/deleting an entry to/from it."));
-  m_cmd_binder.set_handler("save",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::save, _1),
-                           tr("Save the wallet data."));
-  m_cmd_binder.set_handler("save_watch_only",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::save_watch_only, _1),
-                           tr("Save a watch-only keys file."));
-  m_cmd_binder.set_handler("viewkey",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::viewkey, _1),
-                           tr("Display the private view key."));
-  m_cmd_binder.set_handler("spendkey",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::spendkey, _1),
-                           tr("Display the private spend key."));
-  m_cmd_binder.set_handler("seed",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::seed, _1),
-                           tr("Display the Electrum-style mnemonic seed"));
-  m_cmd_binder.set_handler("restore_height",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::restore_height, _1),
-                           tr("Display the restore height"));
-  m_cmd_binder.set_handler("set",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::set_variable, _1),
-                           tr(USAGE_SET_VARIABLE),
-                           tr("Available options:\n "
-                                  "seed language\n "
-                                  "  Set the wallet's seed language.\n "
-                                  "always-confirm-transfers <1|0>\n "
-                                  "  Whether to confirm unsplit txes.\n "
-                                  "print-ring-members <1|0>\n "
-                                  "  Whether to print detailed information about ring members during confirmation.\n "
-                                  "store-tx-info <1|0>\n "
-                                  "  Whether to store outgoing tx info (destination address, payment ID, tx secret key) for future reference.\n "
-                                  "auto-refresh <1|0>\n "
-                                  "  Whether to automatically synchronize new blocks from the daemon.\n "
-                                  "refresh-type <full|optimize-coinbase|no-coinbase|default>\n "
-                                  "  Set the wallet's refresh behaviour.\n "
-                                  "priority [0|1|2|3|4]\n "
-                                  "  Set the fee to default/unimportant/normal/elevated/priority.\n "
-                                  "confirm-missing-payment-id <1|0> (obsolete)\n "
-                                  "ask-password <0|1|2   (or never|action|decrypt)>\n "
-                                  "  action: ask the password before many actions such as transfer, etc\n "
-                                  "  decrypt: same as action, but keeps the spend key encrypted in memory when not needed\n "
-                                  "unit <XGTX|mXGTX|uXGTX|nXGTX|atomic>\n "
-                                  "  Set the default XGTX (sub-)unit.\n "
-                                  "max-reorg-depth <unsigned int>\n "
-                                  "  Set the maximum amount of blocks to accept in a reorg.\n "
-                                  "min-outputs-count [n]\n "
-                                  "  Try to keep at least that many outputs of value at least min-outputs-value.\n "
-                                  "min-outputs-value [n]\n "
-                                  "  Try to keep at least min-outputs-count outputs of at least that value.\n "
-                                  "merge-destinations <1|0>\n "
-                                  "  Whether to merge multiple payments to the same destination address.\n "
-                                  "confirm-backlog <1|0>\n "
-                                  "  Whether to warn if there is transaction backlog.\n "
-                                  "confirm-backlog-threshold [n]\n "
-                                  "  Set a threshold for confirm-backlog to only warn if the transaction backlog is greater than n blocks.\n "
-                                  "confirm-export-overwrite <1|0>\n "
-                                  "  Whether to warn if the file to be exported already exists.\n "
-                                  "refresh-from-block-height [n]\n "
-                                  "  Set the height before which to ignore blocks.\n "
-                                  "auto-low-priority <1|0>\n "
-                                  "  Whether to automatically use the low priority fee level when it's safe to do so.\n "
-                                  "segregate-pre-fork-outputs <1|0>\n "
-                                  "  Set this if you intend to spend outputs on both XGTX AND a key reusing fork.\n "
-                                  "key-reuse-mitigation2 <1|0>\n "
-                                  "  Set this if you are not sure whether you will spend on a key reusing XGTX fork later.\n "
-                                  "subaddress-lookahead <major>:<minor>\n "
-                                  "  Set the lookahead sizes for the subaddress hash table.\n "
-                                  "segregation-height <n>\n "
-                                  "  Set to the height of a key reusing fork you want to use, 0 to use default.\n "
-                                  "ignore-fractional-outputs <1|0>\n "
-                                  "  Whether to ignore fractional outputs that result in net loss when spending due to fee.\n "
-                                  "ignore-outputs-above <amount>\n "
-                                  "  Ignore outputs of amount above this threshold when spending. Value 0 is translated to the maximum value (18 million) which disables this filter.\n "
-                                  "ignore-outputs-below <amount>\n "
-                                  "  Ignore outputs of amount below this threshold when spending.\n "
-                                  "track-uses <1|0>\n "
-                                  "  Whether to keep track of owned outputs uses.\n "
-                                  "background-sync <off|reuse-wallet-password|custom-background-password>\n "
-                                  "  Set this to enable scanning in the background with just the view key while the wallet is locked.\n "
-                                  "setup-background-mining <1|0>\n "
-                                  "  Whether to enable background mining. Set this to support the network and to get a chance to receive new XGTX.\n "
-                                  "device-name <device_name[:device_spec]>\n "
-                                  "  Device name for hardware wallet.\n "
-                                  "export-format <\"binary\"|\"ascii\">\n "
-                                  "  Save all exported files as binary (cannot be copied and pasted) or ascii (can be).\n "
-                                  "load-deprecated-formats <1|0>\n "
-                                  "  Whether to enable importing data in deprecated formats.\n "
-                                  "show-wallet-name-when-locked <1|0>\n "
-                                  "  Set this if you would like to display the wallet name when locked.\n "
-                                  "enable-multisig-experimental <1|0>\n "
-                                  "  Set this to allow multisig commands. Multisig may currently be exploitable if parties do not trust each other.\n "
-                                  "inactivity-lock-timeout <unsigned int>\n "
-                                  "  How many seconds to wait before locking the wallet (0 to disable)."));
-  m_cmd_binder.set_handler("encrypted_seed",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::encrypted_seed, _1),
-                           tr("Display the encrypted Electrum-style mnemonic seed."));
-  m_cmd_binder.set_handler("rescan_spent",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::rescan_spent, _1),
-                           tr("Rescan the blockchain for spent outputs."));
-  m_cmd_binder.set_handler("get_tx_key",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::get_tx_key, _1),
-                           tr(USAGE_GET_TX_KEY),
-                           tr("Get the transaction key (r) for a given <txid>."));
-  m_cmd_binder.set_handler("set_tx_key",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::set_tx_key, _1),
-                           tr(USAGE_SET_TX_KEY),
-                           tr("Set the transaction key (r) for a given <txid> in case the tx was made by some other device or 3rd party wallet."));
-  m_cmd_binder.set_handler("check_tx_key",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::check_tx_key, _1),
-                           tr(USAGE_CHECK_TX_KEY),
-                           tr("Check the amount going to <address> in <txid>."));
-  m_cmd_binder.set_handler("get_tx_proof",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::get_tx_proof, _1),
-                           tr(USAGE_GET_TX_PROOF),
-                           tr("Generate a signature proving funds sent to <address> in <txid>, optionally with a challenge string <message>, using either the transaction secret key (when <address> is not your wallet's address) or the view secret key (otherwise), which does not disclose the secret key."));
-  m_cmd_binder.set_handler("check_tx_proof",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::check_tx_proof, _1),
-                           tr(USAGE_CHECK_TX_PROOF),
-                           tr("Check the proof for funds going to <address> in <txid> with the challenge string <message> if any."));
-  m_cmd_binder.set_handler("get_spend_proof",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::get_spend_proof, _1),
-                           tr(USAGE_GET_SPEND_PROOF),
-                           tr("Generate a signature proving that you generated <txid> using the spend secret key, optionally with a challenge string <message>."));
-  m_cmd_binder.set_handler("check_spend_proof",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::check_spend_proof, _1),
-                           tr(USAGE_CHECK_SPEND_PROOF),
-                           tr("Check a signature proving that the signer generated <txid>, optionally with a challenge string <message>."));
-  m_cmd_binder.set_handler("get_reserve_proof",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::get_reserve_proof, _1),
-                           tr(USAGE_GET_RESERVE_PROOF),
-                           tr("Generate a signature proving that you own at least this much, optionally with a challenge string <message>.\n"
-                              "If 'all' is specified, you prove the entire sum of all of your existing accounts' balances.\n"
-                              "Otherwise, you prove the reserve of the smallest possible amount above <amount> available in your current account."));
-  m_cmd_binder.set_handler("check_reserve_proof",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::check_reserve_proof, _1),
-                           tr(USAGE_CHECK_RESERVE_PROOF),
-                           tr("Check a signature proving that the owner of <address> holds at least this much, optionally with a challenge string <message>."));
-  m_cmd_binder.set_handler("show_transfers",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::show_transfers, _1),
-                           tr(USAGE_SHOW_TRANSFERS),
-                           // Seemingly broken formatting to compensate for the backslash before the quotes.
-                           tr("Show the incoming/outgoing transfers within an optional height range.\n\n"
-                              "Output format:\n"
-                              "In or Coinbase:    Block Number, \"block\"|\"in\",              Time, Amount,  Transaction Hash, Payment ID, Subaddress Index,                     \"-\", Note\n"
-                              "Out:               Block Number, \"out\",                     Time, Amount*, Transaction Hash, Payment ID, Fee, Destinations, Input addresses**, \"-\", Note\n"
-                              "Pool:                            \"pool\", \"in\",              Time, Amount,  Transaction Hash, Payment Id, Subaddress Index,                     \"-\", Note, Double Spend Note\n"
-                              "Pending or Failed:               \"failed\"|\"pending\", \"out\", Time, Amount*, Transaction Hash, Payment ID, Fee, Input addresses**,               \"-\", Note\n\n"
-                              "* Excluding change and fee.\n"
-                              "** Set of address indices used as inputs in this transfer."));
-  m_cmd_binder.set_handler("export_transfers",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::export_transfers, _1),
-                           tr("export_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]] [output=<filepath>] [option=<with_keys>]"),
-                           tr("Export to CSV the incoming/outgoing transfers within an optional height range."));
-  m_cmd_binder.set_handler("unspent_outputs",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::unspent_outputs, _1),
-                           tr(USAGE_UNSPENT_OUTPUTS),
-                           tr("Show the unspent outputs of a specified address within an optional amount range."));
-  m_cmd_binder.set_handler("rescan_bc",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::rescan_blockchain, _1),
-                           tr(USAGE_RESCAN_BC),
-                           tr("Rescan the blockchain from scratch. If \"hard\" is specified, you will lose any information which can not be recovered from the blockchain itself."));
-  m_cmd_binder.set_handler("set_tx_note",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::set_tx_note, _1),
-                           tr(USAGE_SET_TX_NOTE),
-                           tr("Set an arbitrary string note for a <txid>."));
-  m_cmd_binder.set_handler("get_tx_note",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::get_tx_note, _1),
-                           tr(USAGE_GET_TX_NOTE),
-                           tr("Get a string note for a txid."));
-  m_cmd_binder.set_handler("set_description",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::set_description, _1),
-                           tr(USAGE_SET_DESCRIPTION),
-                           tr("Set an arbitrary description for the wallet."));
-  m_cmd_binder.set_handler("get_description",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::get_description, _1),
-                           tr(USAGE_GET_DESCRIPTION),
-                           tr("Get the description of the wallet."));
-  m_cmd_binder.set_handler("status",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::status, _1),
-                           tr("Show the wallet's status."));
-  m_cmd_binder.set_handler("wallet_info",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::wallet_info, _1),
-                           tr("Show the wallet's information."));
-  m_cmd_binder.set_handler("sign",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::sign, _1),
-                           tr(USAGE_SIGN),
-                           tr("Sign the contents of a file with the given subaddress (or the main address if not specified)"));
-  m_cmd_binder.set_handler("verify",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::verify, _1),
-                           tr(USAGE_VERIFY),
-                           tr("Verify a signature on the contents of a file."));
-  m_cmd_binder.set_handler("export_key_images",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::export_key_images, _1),
-                           tr(USAGE_EXPORT_KEY_IMAGES),
-                           tr("Export a signed set of key images to a <filename>."));
-  m_cmd_binder.set_handler("import_key_images",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::import_key_images, _1),
-                           tr(USAGE_IMPORT_KEY_IMAGES),
-                           tr("Import a signed key images list and verify their spent status."));
-  m_cmd_binder.set_handler("hw_key_images_sync",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::hw_key_images_sync, _1),
-                           tr(USAGE_HW_KEY_IMAGES_SYNC),
-                           tr("Synchronizes key images with the hw wallet."));
-  m_cmd_binder.set_handler("hw_reconnect",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::hw_reconnect, _1),
-                           tr(USAGE_HW_RECONNECT),
-                           tr("Attempts to reconnect HW wallet."));
-  m_cmd_binder.set_handler("export_outputs",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::export_outputs, _1),
-                           tr(USAGE_EXPORT_OUTPUTS),
-                           tr("Export a set of outputs owned by this wallet."));
-  m_cmd_binder.set_handler("import_outputs",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::import_outputs, _1),
-                           tr(USAGE_IMPORT_OUTPUTS),
-                           tr("Import a set of outputs owned by this wallet."));
-  m_cmd_binder.set_handler("show_transfer",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::show_transfer, _1),
-                           tr(USAGE_SHOW_TRANSFER),
-                           tr("Show information about a transfer to/from this address."));
-  m_cmd_binder.set_handler("password",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::change_password, _1),
-                           tr("Change the wallet's password."));
-  m_cmd_binder.set_handler("payment_id",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::payment_id, _1),
-                           tr(USAGE_PAYMENT_ID),
-                           tr("Generate a new random full size payment id (obsolete). These will be unencrypted on the blockchain, see integrated_address for encrypted short payment ids."));
-  m_cmd_binder.set_handler("fee",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::print_fee_info, _1),
-                           tr("Print the information about the current fee and transaction backlog."));
-  m_cmd_binder.set_handler("prepare_multisig", boost::bind(&simple_wallet::on_command, this, &simple_wallet::prepare_multisig, _1),
-                           tr("Export data needed to create a multisig wallet"));
-  m_cmd_binder.set_handler("make_multisig", boost::bind(&simple_wallet::on_command, this, &simple_wallet::make_multisig, _1),
-                           tr(USAGE_MAKE_MULTISIG),
-                           tr("Turn this wallet into a multisig wallet"));
-  m_cmd_binder.set_handler("exchange_multisig_keys",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::exchange_multisig_keys, _1),
-                           tr(USAGE_EXCHANGE_MULTISIG_KEYS),
-                           tr("Performs extra multisig keys exchange rounds. Needed for arbitrary M/N multisig wallets"));
-  m_cmd_binder.set_handler("export_multisig_info",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::export_multisig, _1),
-                           tr(USAGE_EXPORT_MULTISIG_INFO),
-                           tr("Export multisig info for other participants"));
-  m_cmd_binder.set_handler("import_multisig_info",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::import_multisig, _1),
-                           tr(USAGE_IMPORT_MULTISIG_INFO),
-                           tr("Import multisig info from other participants"));
-  m_cmd_binder.set_handler("sign_multisig",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::sign_multisig, _1),
-                           tr(USAGE_SIGN_MULTISIG),
-                           tr("Sign a multisig transaction from a file"));
-  m_cmd_binder.set_handler("submit_multisig",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::submit_multisig, _1),
-                           tr(USAGE_SUBMIT_MULTISIG),
-                           tr("Submit a signed multisig transaction from a file"));
-  m_cmd_binder.set_handler("export_raw_multisig_tx",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::export_raw_multisig, _1),
-                           tr(USAGE_EXPORT_RAW_MULTISIG_TX),
-                           tr("Export a signed multisig transaction to a file"));
-  m_cmd_binder.set_handler("mms",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS),
-                           tr("Interface with the MMS (Multisig Messaging System)\n"
-                              "<subcommand> is one of:\n"
-                              "  init, info, signer, list, next, sync, transfer, delete, send, receive, export, note, show, set, help\n"
-                              "  send_signer_config, start_auto_config, stop_auto_config, auto_config, config_checksum\n"
-                              "Get help about a subcommand with: help mms <subcommand>, or help mms <subcommand>"));
-  m_cmd_binder.set_handler("mms init",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_INIT),
-                           tr("Initialize and configure the MMS for M/N = number of required signers/number of authorized signers multisig"));
-  m_cmd_binder.set_handler("mms info",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_INFO),
-                           tr("Display current MMS configuration"));
-  m_cmd_binder.set_handler("mms signer",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_SIGNER),
-                           tr("Set or modify authorized signer info (single-word label, transport address, XGTX address), or list all signers"));
-  m_cmd_binder.set_handler("mms list",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_LIST),
-                           tr("List all messages"));
-  m_cmd_binder.set_handler("mms next",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_NEXT),
-                           tr("Evaluate the next possible multisig-related action(s) according to wallet state, and execute or offer for choice\n"
-                              "By using 'sync' processing of waiting messages with multisig sync info can be forced regardless of wallet state"));
-  m_cmd_binder.set_handler("mms sync",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_SYNC),
-                           tr("Force generation of multisig sync info regardless of wallet state, to recover from special situations like \"stale data\" errors"));
-  m_cmd_binder.set_handler("mms transfer",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_TRANSFER),
-                           tr("Initiate transfer with MMS support; arguments identical to normal 'transfer' command arguments, for info see there"));
-  m_cmd_binder.set_handler("mms delete",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_DELETE),
-                           tr("Delete a single message by giving its id, or delete all messages by using 'all'"));
-  m_cmd_binder.set_handler("mms send",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_SEND),
-                           tr("Send a single message by giving its id, or send all waiting messages"));
-  m_cmd_binder.set_handler("mms receive",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_RECEIVE),
-                           tr("Check right away for new messages to receive"));
-  m_cmd_binder.set_handler("mms export",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_EXPORT),
-                           tr("Write the content of a message to a file \"mms_message_content\""));
-  m_cmd_binder.set_handler("mms note",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_NOTE),
-                           tr("Send a one-line message to an authorized signer, identified by its label, or show any waiting unread notes"));
-  m_cmd_binder.set_handler("mms show",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_SHOW),
-                           tr("Show detailed info about a single message"));
-  m_cmd_binder.set_handler("mms set",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_SET),
-                           tr("Available options:\n "
-                                  "auto-send <1|0>\n "
-                                  "  Whether to automatically send newly generated messages right away.\n "));
-  m_cmd_binder.set_handler("mms send_signer_config",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_SEND_SIGNER_CONFIG),
-                           tr("Send completed signer config to all other authorized signers"));
-  m_cmd_binder.set_handler("mms start_auto_config",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_START_AUTO_CONFIG),
-                           tr("Start auto-config at the auto-config manager's wallet by issuing auto-config tokens and optionally set others' labels"));
-  m_cmd_binder.set_handler("mms config_checksum",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_CONFIG_CHECKSUM),
-                           tr("Get a checksum that allows signers to easily check for identical MMS configuration"));
-  m_cmd_binder.set_handler("mms stop_auto_config",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_STOP_AUTO_CONFIG),
-                           tr("Delete any auto-config tokens and abort a auto-config process"));
-  m_cmd_binder.set_handler("mms auto_config",
-                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::mms, _1),
-                           tr(USAGE_MMS_AUTO_CONFIG),
-                           tr(â€¦36569 tokens truncatedâ€¦_writer() << tr("failed to set up payment id, though it was decoded correctly");
-      return true;
-    }
-    payment_id_seen = true;
-  }
-
-  SCOPED_WALLET_UNLOCK();
-
-  try
-  {
-    // figure out what tx will be necessary
-    auto ptx_vector = m_wallet->create_transactions_single(ki, info.address, info.is_subaddress, outputs, fake_outs_count, priority, extra);
-
-    if (ptx_vector.empty())
-    {
-      fail_msg_writer() << tr("No outputs found");
-      return true;
-    }
-    if (ptx_vector.size() > 1)
-    {
-      fail_msg_writer() << tr("Multiple transactions are created, which is not supposed to happen");
-      return true;
-    }
-    if (ptx_vector[0].selected_transfers.size() != 1)
-    {
-      fail_msg_writer() << tr("The transaction uses multiple or no inputs, which is not supposed to happen");
-      return true;
-    }
-
-    // give user total and fee, and prompt to confirm
-    uint64_t total_fee = ptx_vector[0].fee;
-    uint64_t total_sent = m_wallet->get_transfer_details(ptx_vector[0].selected_transfers.front()).amount();
-    std::ostringstream prompt;
-    if (!process_ring_members(ptx_vector, prompt, m_wallet->print_ring_members()))
-      return true;
-    prompt << boost::format(tr("Sweeping %s for a total fee of %s.  Is this okay?")) %
-      print_money(total_sent) %
-      print_money(total_fee);
-    std::string accepted = input_line(prompt.str(), true);
-    if (std::cin.eof())
-      return true;
-    if (!command_line::is_yes(accepted))
-    {
-      fail_msg_writer() << tr("transaction cancelled.");
-      return true;
-    }
-
-    // actually commit the transactions
-    if (m_wallet->get_multisig_status().multisig_is_active)
-    {
-      CHECK_MULTISIG_ENABLED();
-      bool r = m_wallet->save_multisig_tx(ptx_vector, "multisig_xgtx_tx");
-      if (!r)
-      {
-        fail_msg_writer() << tr("Failed to write transaction(s) to file");
-      }
-      else
-      {
-        success_msg_writer(true) << tr("Unsigned transaction(s) successfully written to file: ") << "multisig_xgtx_tx";
-      }
-    }
-    else if (m_wallet->get_account().get_device().has_tx_cold_sign())
-    {
-      try
-      {
-        tools::wallet2::signed_tx_set signed_tx;
-        std::vector<cryptonote::address_parse_info> dsts_info;
-        dsts_info.push_back(info);
-
-        if (!cold_sign_tx(ptx_vector, signed_tx, dsts_info, [&](const tools::wallet2::signed_tx_set &tx){ return accept_loaded_tx(tx); })){
-          fail_msg_writer() << tr("Failed to cold sign transaction with HW wallet");
-          return true;
-        }
-
-        commit_or_save(signed_tx.ptx, m_do_not_relay);
-      }
-      catch (const std::exception& e)
-      {
-        handle_transfer_exception(std::current_exception(), m_wallet->is_trusted_daemon());
-      }
-      catch (...)
-      {
-        LOG_ERROR("Unknown error");
-        fail_msg_writer() << tr("unknown error");
-      }
-    }
-    else if (m_wallet->watch_only())
-    {
-      bool r = m_wallet->save_tx(ptx_vector, "unsigned_xgtx_tx");
-      if (!r)
-      {
-        fail_msg_writer() << tr("Failed to write transaction(s) to file");
-      }
-      else
-      {
-        success_msg_writer(true) << tr("Unsigned transaction(s) successfully written to file: ") << "unsigned_xgtx_tx";
-      }
-    }
-    else
-    {
-      commit_or_save(ptx_vector, m_do_not_relay);
-    }
-
-  }
-  catch (const std::exception& e)
-  {
-    handle_transfer_exception(std::current_exception(), m_wallet->is_trusted_daemon());
-  }
-  catch (...)
-  {
-    LOG_ERROR("unknown error");
-    fail_msg_writer() << tr("unknown error");
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::sweep_all(const std::vector<std::string> &args_)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot sweep");
-  sweep_main(m_current_subaddress_account, 0, args_);
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::sweep_account(const std::vector<std::string> &args_)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot sweep");
-  auto local_args = args_;
-  if (local_args.empty())
-  {
-    PRINT_USAGE(USAGE_SWEEP_ACCOUNT);
-    return true;
-  }
-  uint32_t account = 0;
-  if (!epee::string_tools::get_xtype_from_string(account, local_args[0]))
-  {
-    fail_msg_writer() << tr("Invalid account");
-    return true;
-  }
-  local_args.erase(local_args.begin());
-
-  sweep_main(account, 0, local_args);
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::sweep_below(const std::vector<std::string> &args_)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot sweep");
-  uint64_t below = 0;
-  if (args_.size() < 1)
-  {
-    fail_msg_writer() << tr("missing threshold amount");
-    PRINT_USAGE(USAGE_SWEEP_BELOW);
-    return true;
-  }
-  if (!cryptonote::parse_amount(below, args_[0]))
-  {
-    fail_msg_writer() << tr("invalid amount threshold");
-    return true;
-  }
-  sweep_main(m_current_subaddress_account, below, std::vector<std::string>(++args_.begin(), args_.end()));
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::accept_loaded_tx(const std::function<size_t()> get_num_txes, const std::function<const tools::wallet2::tx_construction_data&(size_t)> &get_tx, const std::string &extra_message)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot load tx");
-  // gather info to ask the user
-  uint64_t amount = 0, amount_to_dests = 0, change = 0;
-  size_t min_ring_size = ~0;
-  std::unordered_map<cryptonote::account_public_address, std::pair<std::string, uint64_t>> dests;
-  int first_known_non_zero_change_index = -1;
-  std::string payment_id_string = "";
-  for (size_t n = 0; n < get_num_txes(); ++n)
-  {
-    const tools::wallet2::tx_construction_data &cd = get_tx(n);
-
-    std::vector<tx_extra_field> tx_extra_fields;
-    bool has_encrypted_payment_id = false;
-    crypto::hash8 payment_id8 = crypto::null_hash8;
-    if (cryptonote::parse_tx_extra(cd.extra, tx_extra_fields))
-    {
-      tx_extra_nonce extra_nonce;
-      if (find_tx_extra_field_by_type(tx_extra_fields, extra_nonce))
-      {
-        crypto::hash payment_id;
-        if(get_encrypted_payment_id_from_tx_extra_nonce(extra_nonce.nonce, payment_id8))
-        {
-          if (!payment_id_string.empty())
-            payment_id_string += ", ";
-
-          // if none of the addresses are integrated addresses, it's a dummy one
-          bool is_dummy = true;
-          for (const auto &e: cd.dests)
-            if (e.is_integrated)
-              is_dummy = false;
-
-          CHECK_AND_ASSERT_MES(is_dummy == (payment_id8 == crypto::null_hash8), false, "Bad loaded tx: mismatched payment ID info");
-
-          if (is_dummy)
-          {
-            payment_id_string += std::string("dummy encrypted payment ID");
-          }
-          else
-          {
-            payment_id_string += std::string("encrypted payment ID ") + epee::string_tools::pod_to_hex(payment_id8);
-            has_encrypted_payment_id = true;
-          }
-        }
-        else if (get_payment_id_from_tx_extra_nonce(extra_nonce.nonce, payment_id))
-        {
-          if (!payment_id_string.empty())
-            payment_id_string += ", ";
-          payment_id_string += std::string("unencrypted payment ID ") + epee::string_tools::pod_to_hex(payment_id);
-          payment_id_string += " (OBSOLETE)";
-        }
-      }
-    }
-
-    for (size_t s = 0; s < cd.sources.size(); ++s)
-    {
-      amount += cd.sources[s].amount;
-      size_t ring_size = cd.sources[s].outputs.size();
-      if (ring_size < min_ring_size)
-        min_ring_size = ring_size;
-    }
-    for (size_t d = 0; d < cd.splitted_dsts.size(); ++d)
-    {
-      const tx_destination_entry &entry = cd.splitted_dsts[d];
-      std::string address, standard_address = get_account_address_as_str(m_wallet->nettype(), entry.is_subaddress, entry.addr);
-      if (has_encrypted_payment_id && !entry.is_subaddress)
-      {
-        address = get_account_integrated_address_as_str(m_wallet->nettype(), entry.addr, payment_id8);
-        address += std::string(" (" + standard_address + " with encrypted payment id " + epee::string_tools::pod_to_hex(payment_id8) + ")");
-      }
-      else
-        address = standard_address;
-      auto i = dests.find(entry.addr);
-      if (i == dests.end())
-        dests.insert(std::make_pair(entry.addr, std::make_pair(address, entry.amount)));
-      else
-        i->second.second += entry.amount;
-      amount_to_dests += entry.amount;
-    }
-    if (cd.change_dts.amount > 0)
-    {
-      auto it = dests.find(cd.change_dts.addr);
-      if (it == dests.end())
-      {
-        fail_msg_writer() << tr("Claimed change does not go to a paid address");
-        return false;
-      }
-      if (it->second.second < cd.change_dts.amount)
-      {
-        fail_msg_writer() << tr("Claimed change is larger than payment to the change address");
-        return false;
-      }
-      if (cd.change_dts.amount > 0)
-      {
-        if (first_known_non_zero_change_index == -1)
-          first_known_non_zero_change_index = n;
-        if (memcmp(&cd.change_dts.addr, &get_tx(first_known_non_zero_change_index).change_dts.addr, sizeof(cd.change_dts.addr)))
-        {
-          fail_msg_writer() << tr("Change goes to more than one address");
-          return false;
-        }
-      }
-      change += cd.change_dts.amount;
-      it->second.second -= cd.change_dts.amount;
-      if (it->second.second == 0)
-        dests.erase(cd.change_dts.addr);
-    }
-  }
-
-  if (payment_id_string.empty())
-    payment_id_string = "no payment ID";
-
-  std::string dest_string;
-  size_t n_dummy_outputs = 0;
-  for (auto i = dests.begin(); i != dests.end(); )
-  {
-    if (i->second.second > 0)
-    {
-      if (!dest_string.empty())
-        dest_string += ", ";
-      dest_string += (boost::format(tr("sending %s to %s")) % print_money(i->second.second) % i->second.first).str();
-    }
-    else
-      ++n_dummy_outputs;
-    ++i;
-  }
-  if (n_dummy_outputs > 0)
-  {
-    if (!dest_string.empty())
-      dest_string += ", ";
-    dest_string += std::to_string(n_dummy_outputs) + tr(" dummy output(s)");
-  }
-  if (dest_string.empty())
-    dest_string = tr("with no destinations");
-
-  std::string change_string;
-  if (change > 0)
-  {
-    const tools::wallet2::tx_construction_data &cd = get_tx(first_known_non_zero_change_index);
-    std::string address = get_account_address_as_str(m_wallet->nettype(), cd.subaddr_account > 0, cd.change_dts.addr);
-    change_string += (boost::format(tr("%s change to %s")) % print_money(change) % address).str();
-  }
-  else
-    change_string += tr("no change");
-
-  uint64_t fee = amount - amount_to_dests;
-  std::string prompt_str = (boost::format(tr("Loaded %lu transactions, for %s, fee %s, %s, %s, with min ring size %lu, %s. %sIs this okay?")) % (unsigned long)get_num_txes() % print_money(amount) % print_money(fee) % dest_string % change_string % (unsigned long)min_ring_size % payment_id_string % extra_message).str();
-  return command_line::is_yes(input_line(prompt_str, true));
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::accept_loaded_tx(const tools::wallet2::unsigned_tx_set &txs)
-{
-  std::string extra_message;
-  if (!std::get<2>(txs.new_transfers).empty())
-    extra_message = (boost::format("%u outputs to import. ") % (unsigned)std::get<2>(txs.new_transfers).size()).str();
-  else if (!std::get<2>(txs.transfers).empty())
-    extra_message = (boost::format("%u outputs to import. ") % (unsigned)std::get<2>(txs.transfers).size()).str();
-  return accept_loaded_tx([&txs](){return txs.txes.size();}, [&txs](size_t n)->const tools::wallet2::tx_construction_data&{return txs.txes[n];}, extra_message);
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::accept_loaded_tx(const tools::wallet2::signed_tx_set &txs)
-{
-  std::string extra_message;
-  if (!txs.key_images.empty())
-    extra_message = (boost::format("%u key images to import. ") % (unsigned)txs.key_images.size()).str();
-  return accept_loaded_tx([&txs](){return txs.ptx.size();}, [&txs](size_t n)->const tools::wallet2::tx_construction_data&{return txs.ptx[n].construction_data;}, extra_message);
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::sign_transfer(const std::vector<std::string> &args_)
-{
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if(m_wallet->get_multisig_status().multisig_is_active)
-  {
-     fail_msg_writer() << tr("This is a multisig wallet, it can only sign with sign_multisig");
-     return true;
-  }
-  if(m_wallet->watch_only())
-  {
-     fail_msg_writer() << tr("This is a watch only wallet");
-     return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("cannot sign transfer");
-
-  bool export_raw = false;
-  std::string unsigned_filename = "unsigned_xgtx_tx";
-  if (args_.size() > 2 || (args_.size() == 2 && args_[0] != "export_raw"))
-  {
-    PRINT_USAGE(USAGE_SIGN_TRANSFER);
-    return true;
-  }
-  else if (args_.size() == 2)
-  {
-    export_raw = true;
-    unsigned_filename = args_[1];
-  }
-  else if (args_.size() == 1)
-  {
-    if (args_[0] == "export_raw")
-      export_raw = true;
-    else
-      unsigned_filename = args_[0];
-  }
-
-  SCOPED_WALLET_UNLOCK();
-
-  std::vector<tools::wallet2::pending_tx> ptx;
-  try
-  {
-    bool r = m_wallet->sign_tx(unsigned_filename, "signed_xgtx_tx", ptx, [&](const tools::wallet2::unsigned_tx_set &tx){ return accept_loaded_tx(tx); }, export_raw);
-    if (!r)
-    {
-      fail_msg_writer() << tr("Failed to sign transaction");
-      return true;
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Failed to sign transaction: ") << e.what();
-    return true;
-  }
-
-  std::string txids_as_text;
-  for (const auto &t: ptx)
-  {
-    if (!txids_as_text.empty())
-      txids_as_text += (", ");
-    txids_as_text += epee::string_tools::pod_to_hex(get_transaction_hash(t.tx));
-  }
-  success_msg_writer(true) << tr("Transaction successfully signed to file ") << "signed_xgtx_tx" << ", txid " << txids_as_text;
-  if (export_raw)
-  {
-    std::string rawfiles_as_text;
-    for (size_t i = 0; i < ptx.size(); ++i)
-    {
-      if (i > 0)
-        rawfiles_as_text += ", ";
-      rawfiles_as_text += "signed_xgtx_tx_raw" + (ptx.size() == 1 ? "" : ("_" + std::to_string(i)));
-    }
-    success_msg_writer(true) << tr("Transaction raw hex data exported to ") << rawfiles_as_text;
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::submit_transfer(const std::vector<std::string> &args_)
-{
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if (!try_connect_to_daemon())
-    return true;
-
-  try
-  {
-    std::vector<tools::wallet2::pending_tx> ptx_vector;
-    bool r = m_wallet->load_tx("signed_xgtx_tx", ptx_vector, [&](const tools::wallet2::signed_tx_set &tx){ return accept_loaded_tx(tx); });
-    if (!r)
-    {
-      fail_msg_writer() << tr("Failed to load transaction from file");
-      return true;
-    }
-
-    commit_or_save(ptx_vector, false);
-  }
-  catch (const std::exception& e)
-  {
-    handle_transfer_exception(std::current_exception(), m_wallet->is_trusted_daemon());
-  }
-  catch (...)
-  {
-    LOG_ERROR("Unknown error");
-    fail_msg_writer() << tr("unknown error");
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-std::string get_tx_key_stream(crypto::secret_key tx_key, std::vector<crypto::secret_key> additional_tx_keys)
-{
-  ostringstream oss;
-  oss << epee::string_tools::pod_to_hex(unwrap(unwrap(tx_key)));
-  for (size_t i = 0; i < additional_tx_keys.size(); ++i)
-    oss << epee::string_tools::pod_to_hex(unwrap(unwrap(additional_tx_keys[i])));
-  return oss.str();
-}
-
-bool simple_wallet::get_tx_key(const std::vector<std::string> &args_)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot get tx key");
-
-  std::vector<std::string> local_args = args_;
-
-  if (m_wallet->key_on_device() && m_wallet->get_account().get_device().get_type() != hw::device::TREZOR)
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if(local_args.size() != 1) {
-    PRINT_USAGE(USAGE_GET_TX_KEY);
-    return true;
-  }
-
-  crypto::hash txid;
-  if (!epee::string_tools::hex_to_pod(local_args[0], txid))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-
-  SCOPED_WALLET_UNLOCK();
-
-  crypto::secret_key tx_key;
-  std::vector<crypto::secret_key> additional_tx_keys;
-
-  bool found_tx_key = m_wallet->get_tx_key(txid, tx_key, additional_tx_keys);
-  if (found_tx_key)
-  {
-    std::string stream = get_tx_key_stream(tx_key, additional_tx_keys);
-    success_msg_writer() << tr("Tx key: ") << stream;
-    return true;
-  }
-  else
-  {
-    fail_msg_writer() << tr("no tx keys found for this txid");
-    return true;
-  }
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::set_tx_key(const std::vector<std::string> &args_)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot set tx key");
-
-  std::vector<std::string> local_args = args_;
-
-  if(local_args.size() != 2 && local_args.size() != 3) {
-    PRINT_USAGE(USAGE_SET_TX_KEY);
-    return true;
-  }
-
-  boost::optional<cryptonote::account_public_address> single_destination_subaddress;
-  if (local_args.size() > 1)
-  {
-    cryptonote::address_parse_info info;
-    if (cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), local_args.back(), m_wallet->is_dns_enabled(), oa_prompter))
-    {
-      if (!info.is_subaddress)
-      {
-        fail_msg_writer() << tr("Last argument is an address, but not a subaddress");
-        return true;
-      }
-      single_destination_subaddress = info.address;
-      local_args.pop_back();
-    }
-  }
-
-  crypto::hash txid;
-  if (!epee::string_tools::hex_to_pod(local_args[0], txid))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-
-  crypto::secret_key tx_key;
-  std::vector<crypto::secret_key> additional_tx_keys;
-  try
-  {
-    if (!epee::string_tools::hex_to_pod(local_args[1].substr(0, 64), tx_key))
-    {
-      fail_msg_writer() << tr("failed to parse tx_key");
-      return true;
-    }
-    while(true)
-    {
-      local_args[1] = local_args[1].substr(64);
-      if (local_args[1].empty())
-        break;
-      additional_tx_keys.resize(additional_tx_keys.size() + 1);
-      if (!epee::string_tools::hex_to_pod(local_args[1].substr(0, 64), additional_tx_keys.back()))
-      {
-        fail_msg_writer() << tr("failed to parse tx_key");
-        return true;
-      }
-    }
-  }
-  catch (const std::out_of_range &e)
-  {
-    fail_msg_writer() << tr("failed to parse tx_key");
-    return true;
-  }
-
-  LOCK_IDLE_SCOPE();
-
-  try
-  {
-    m_wallet->set_tx_key(txid, tx_key, additional_tx_keys, single_destination_subaddress);
-    success_msg_writer() << tr("Tx key successfully stored.");
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Failed to store tx key: ") << e.what();
-    if (!single_destination_subaddress)
-      fail_msg_writer() << tr("It could be because the transfer was to a subaddress. If this is the case, pass the subaddress last");
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::get_tx_proof(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot get tx proof");
-
-  if (args.size() != 2 && args.size() != 3)
-  {
-    PRINT_USAGE(USAGE_GET_TX_PROOF);
-    return true;
-  }
-
-  crypto::hash txid;
-  if(!epee::string_tools::hex_to_pod(args[0], txid))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-
-  cryptonote::address_parse_info info;
-  if(!cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), args[1], m_wallet->is_dns_enabled(), oa_prompter))
-  {
-    fail_msg_writer() << tr("failed to parse address");
-    return true;
-  }
-
-  SCOPED_WALLET_UNLOCK();
-
-  try
-  {
-    std::string sig_str = m_wallet->get_tx_proof(txid, info.address, info.is_subaddress, args.size() == 3 ? args[2] : "");
-    const std::string filename = "xgtx_tx_proof";
-    if (m_wallet->save_to_file(filename, sig_str, true))
-      success_msg_writer() << tr("signature file saved to: ") << filename;
-    else
-      fail_msg_writer() << tr("failed to save signature file");
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("error: ") << e.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::check_tx_key(const std::vector<std::string> &args_)
-{
-  std::vector<std::string> local_args = args_;
-
-  if(local_args.size() != 3) {
-    PRINT_USAGE(USAGE_CHECK_TX_KEY);
-    return true;
-  }
-
-  if (!try_connect_to_daemon())
-    return true;
-
-  if (!m_wallet)
-  {
-    fail_msg_writer() << tr("wallet is null");
-    return true;
-  }
-  crypto::hash txid;
-  if(!epee::string_tools::hex_to_pod(local_args[0], txid))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-
-  crypto::secret_key tx_key;
-  std::vector<crypto::secret_key> additional_tx_keys;
-  if(!epee::string_tools::hex_to_pod(local_args[1].substr(0, 64), tx_key))
-  {
-    fail_msg_writer() << tr("failed to parse tx key");
-    return true;
-  }
-  local_args[1] = local_args[1].substr(64);
-  while (!local_args[1].empty())
-  {
-    additional_tx_keys.resize(additional_tx_keys.size() + 1);
-    if(!epee::string_tools::hex_to_pod(local_args[1].substr(0, 64), additional_tx_keys.back()))
-    {
-      fail_msg_writer() << tr("failed to parse tx key");
-      return true;
-    }
-    local_args[1] = local_args[1].substr(64);
-  }
-
-  cryptonote::address_parse_info info;
-  if(!cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), local_args[2], m_wallet->is_dns_enabled(), oa_prompter))
-  {
-    fail_msg_writer() << tr("failed to parse address");
-    return true;
-  }
-
-  try
-  {
-    uint64_t received;
-    bool in_pool;
-    uint64_t confirmations;
-    m_wallet->check_tx_key(txid, tx_key, additional_tx_keys, info.address, received, in_pool, confirmations);
-
-    if (received > 0)
-    {
-      success_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received") << " " << print_money(received) << " " << tr("in txid") << " " << txid;
-      if (in_pool)
-      {
-        success_msg_writer() << tr("WARNING: this transaction is not yet included in the blockchain!");
-      }
-      else
-      {
-        if (confirmations != (uint64_t)-1)
-        {
-          success_msg_writer() << boost::format(tr("This transaction has %u confirmations")) % confirmations;
-        }
-        else
-        {
-          success_msg_writer() << tr("WARNING: failed to determine number of confirmations!");
-        }
-      }
-    }
-    else
-    {
-      fail_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received nothing in txid") << " " << txid;
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("error: ") << e.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::check_tx_proof(const std::vector<std::string> &args)
-{
-  if(args.size() != 3 && args.size() != 4) {
-    PRINT_USAGE(USAGE_CHECK_TX_PROOF);
-    return true;
-  }
-
-  if (!try_connect_to_daemon())
-    return true;
-
-  // parse txid
-  crypto::hash txid;
-  if(!epee::string_tools::hex_to_pod(args[0], txid))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-
-  // parse address
-  cryptonote::address_parse_info info;
-  if(!cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), args[1], m_wallet->is_dns_enabled(), oa_prompter))
-  {
-    fail_msg_writer() << tr("failed to parse address");
-    return true;
-  }
-
-  // read signature file
-  std::string sig_str;
-  if (!m_wallet->load_from_file(args[2], sig_str))
-  {
-    fail_msg_writer() << tr("failed to load signature file");
-    return true;
-  }
-
-  try
-  {
-    uint64_t received;
-    bool in_pool;
-    uint64_t confirmations;
-    if (m_wallet->check_tx_proof(txid, info.address, info.is_subaddress, args.size() == 4 ? args[3] : "", sig_str, received, in_pool, confirmations))
-    {
-      success_msg_writer() << tr("Good signature");
-      if (received > 0)
-      {
-        success_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received") << " " << print_money(received) << " " << tr("in txid") << " " << txid;
-        if (in_pool)
-        {
-          success_msg_writer() << tr("WARNING: this transaction is not yet included in the blockchain!");
-        }
-        else
-        {
-          if (confirmations != (uint64_t)-1)
-          {
-            success_msg_writer() << boost::format(tr("This transaction has %u confirmations")) % confirmations;
-          }
-          else
-          {
-            success_msg_writer() << tr("WARNING: failed to determine number of confirmations!");
-          }
-        }
-      }
-      else
-      {
-        fail_msg_writer() << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address) << " " << tr("received nothing in txid") << " " << txid;
-      }
-    }
-    else
-    {
-      fail_msg_writer() << tr("Bad signature");
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("error: ") << e.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::get_spend_proof(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot get spend proof");
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if(args.size() != 1 && args.size() != 2) {
-    PRINT_USAGE(USAGE_GET_SPEND_PROOF);
-    return true;
-  }
-
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and cannot generate the proof");
-    return true;
-  }
-
-  crypto::hash txid;
-  if (!epee::string_tools::hex_to_pod(args[0], txid))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-
-  if (!try_connect_to_daemon())
-    return true;
-
-  SCOPED_WALLET_UNLOCK();
-
-  try
-  {
-    const std::string sig_str = m_wallet->get_spend_proof(txid, args.size() == 2 ? args[1] : "");
-    const std::string filename = "xgtx_spend_proof";
-    if (m_wallet->save_to_file(filename, sig_str, true))
-      success_msg_writer() << tr("signature file saved to: ") << filename;
-    else
-      fail_msg_writer() << tr("failed to save signature file");
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << e.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::check_spend_proof(const std::vector<std::string> &args)
-{
-  if(args.size() != 2 && args.size() != 3) {
-    PRINT_USAGE(USAGE_CHECK_SPEND_PROOF);
-    return true;
-  }
-
-  crypto::hash txid;
-  if (!epee::string_tools::hex_to_pod(args[0], txid))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-
-  if (!try_connect_to_daemon())
-    return true;
-
-  std::string sig_str;
-  if (!m_wallet->load_from_file(args[1], sig_str))
-  {
-    fail_msg_writer() << tr("failed to load signature file");
-    return true;
-  }
-
-  try
-  {
-    if (m_wallet->check_spend_proof(txid, args.size() == 3 ? args[2] : "", sig_str))
-      success_msg_writer() << tr("Good signature");
-    else
-      fail_msg_writer() << tr("Bad signature");
-  }
-  catch (const std::exception& e)
-  {
-    fail_msg_writer() << e.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::get_reserve_proof(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot get reserve proof");
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if(args.size() != 1 && args.size() != 2) {
-    PRINT_USAGE(USAGE_GET_RESERVE_PROOF);
-    return true;
-  }
-
-  if (m_wallet->watch_only() || m_wallet->get_multisig_status().multisig_is_active)
-  {
-    fail_msg_writer() << tr("The reserve proof can be generated only by a full wallet");
-    return true;
-  }
-
-  boost::optional<std::pair<uint32_t, uint64_t>> account_minreserve;
-  if (args[0] != "all")
-  {
-    account_minreserve = std::pair<uint32_t, uint64_t>();
-    account_minreserve->first = m_current_subaddress_account;
-    if (!cryptonote::parse_amount(account_minreserve->second, args[0]))
-    {
-      fail_msg_writer() << tr("amount is wrong: ") << args[0];
-      return true;
-    }
-  }
-
-  if (!try_connect_to_daemon())
-    return true;
-
-  SCOPED_WALLET_UNLOCK();
-
-  try
-  {
-    const std::string sig_str = m_wallet->get_reserve_proof(account_minreserve, args.size() == 2 ? args[1] : "");
-    const std::string filename = "xgtx_reserve_proof";
-    if (m_wallet->save_to_file(filename, sig_str, true))
-      success_msg_writer() << tr("signature file saved to: ") << filename;
-    else
-      fail_msg_writer() << tr("failed to save signature file");
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << e.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::check_reserve_proof(const std::vector<std::string> &args)
-{
-  if(args.size() != 2 && args.size() != 3) {
-    PRINT_USAGE(USAGE_CHECK_RESERVE_PROOF);
-    return true;
-  }
-
-  if (!try_connect_to_daemon())
-    return true;
-
-  cryptonote::address_parse_info info;
-  if(!cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), args[0], m_wallet->is_dns_enabled(), oa_prompter))
-  {
-    fail_msg_writer() << tr("failed to parse address");
-    return true;
-  }
-  if (info.is_subaddress)
-  {
-    fail_msg_writer() << tr("Address must not be a subaddress");
-    return true;
-  }
-
-  std::string sig_str;
-  if (!m_wallet->load_from_file(args[1], sig_str))
-  {
-    fail_msg_writer() << tr("failed to load signature file");
-    return true;
-  }
-
-  LOCK_IDLE_SCOPE();
-
-  try
-  {
-    uint64_t total, spent;
-    if (m_wallet->check_reserve_proof(info.address, args.size() == 3 ? args[2] : "", sig_str, total, spent))
-    {
-      success_msg_writer() << boost::format(tr("Good signature -- total: %s, spent: %s, unspent: %s")) % print_money(total) % print_money(spent) % print_money(total - spent);
-    }
-    else
-    {
-      fail_msg_writer() << tr("Bad signature");
-    }
-  }
-  catch (const std::exception& e)
-  {
-    fail_msg_writer() << e.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-// mutates local_args as it parses and consumes arguments
-bool simple_wallet::get_transfers(std::vector<std::string>& local_args, std::vector<transfer_view>& transfers)
-{
-  bool in = true;
-  bool out = true;
-  bool pending = true;
-  bool failed = true;
-  bool pool = true;
-  bool coinbase = true;
-  uint64_t min_height = 0;
-  uint64_t max_height = (uint64_t)-1;
-
-  // optional in/out selector
-  if (local_args.size() > 0) {
-    if (local_args[0] == "in" || local_args[0] == "incoming") {
-      out = pending = failed = false;
-      local_args.erase(local_args.begin());
-    }
-    else if (local_args[0] == "out" || local_args[0] == "outgoing") {
-      in = pool = coinbase = false;
-      local_args.erase(local_args.begin());
-    }
-    else if (local_args[0] == "pending") {
-      in = out = failed = coinbase = false;
-      local_args.erase(local_args.begin());
-    }
-    else if (local_args[0] == "failed") {
-      in = out = pending = pool = coinbase = false;
-      local_args.erase(local_args.begin());
-    }
-    else if (local_args[0] == "pool") {
-      in = out = pending = failed = coinbase = false;
-      local_args.erase(local_args.begin());
-    }
-    else if (local_args[0] == "coinbase") {
-      in = out = pending = failed = pool = false;
-      coinbase = true;
-      local_args.erase(local_args.begin());
-    }
-    else if (local_args[0] == "all" || local_args[0] == "both") {
-      local_args.erase(local_args.begin());
-    }
-  }
-
-  // subaddr_index
-  std::set<uint32_t> subaddr_indices;
-  if (local_args.size() > 0 && local_args[0].substr(0, 6) == "index=")
-  {
-    if (!parse_subaddress_indices(local_args[0], subaddr_indices))
-      return false;
-    local_args.erase(local_args.begin());
-  }
-
-  // min height
-  if (local_args.size() > 0 && local_args[0].find('=') == std::string::npos) {
-    try {
-      min_height = boost::lexical_cast<uint64_t>(local_args[0]);
-    }
-    catch (const boost::bad_lexical_cast &) {
-      fail_msg_writer() << tr("bad min_height parameter:") << " " << local_args[0];
-      return false;
-    }
-    local_args.erase(local_args.begin());
-  }
-
-  // max height
-  if (local_args.size() > 0 && local_args[0].find('=') == std::string::npos) {
-    try {
-      max_height = boost::lexical_cast<uint64_t>(local_args[0]);
-    }
-    catch (const boost::bad_lexical_cast &) {
-      fail_msg_writer() << tr("bad max_height parameter:") << " " << local_args[0];
-      return false;
-    }
-    local_args.erase(local_args.begin());
-  }
-
-  const uint64_t last_block_height = m_wallet->get_blockchain_current_height();
-
-  if (in || coinbase) {
-    std::list<std::pair<crypto::hash, tools::wallet2::payment_details>> payments;
-    m_wallet->get_payments(payments, min_height, max_height, m_current_subaddress_account, subaddr_indices);
-    for (std::list<std::pair<crypto::hash, tools::wallet2::payment_details>>::const_iterator i = payments.begin(); i != payments.end(); ++i) {
-      const tools::wallet2::payment_details &pd = i->second;
-      if (!pd.m_coinbase && !in)
-        continue;
-      std::string payment_id = string_tools::pod_to_hex(i->first);
-      if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-        payment_id = payment_id.substr(0,16);
-      std::string note = m_wallet->get_tx_note(pd.m_tx_hash);
-      std::string destination = m_wallet->get_subaddress_as_str({m_current_subaddress_account, pd.m_subaddr_index.minor});
-      const std::string type = pd.m_coinbase ? tr("block") : tr("in");
-      const bool unlocked = m_wallet->is_transfer_unlocked(pd.m_unlock_time, pd.m_block_height);
-      std::string locked_msg = "unlocked";
-      if (!unlocked)
-      {
-        locked_msg = "locked";
-        if (pd.m_unlock_time < CRYPTONOTE_MAX_BLOCK_NUMBER)
-        {
-          uint64_t bh = std::max(pd.m_unlock_time, pd.m_block_height + CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE);
-          if (bh >= last_block_height)
-            locked_msg = std::to_string(bh - last_block_height) + " blks";
-        }
-        else
-        {
-          const uint64_t adjusted_time = m_wallet->get_daemon_adjusted_time();
-          uint64_t threshold = adjusted_time + (m_wallet->use_fork_rules(2, 0) ? CRYPTONOTE_LOCKED_TX_ALLOWED_DELTA_SECONDS_V2 : CRYPTONOTE_LOCKED_TX_ALLOWED_DELTA_SECONDS_V1);
-          if (threshold < pd.m_unlock_time)
-            locked_msg = tools::get_human_readable_timespan(std::chrono::seconds(pd.m_unlock_time - threshold));
-        }
-      }
-      transfers.push_back({
-        type,
-        pd.m_block_height,
-        pd.m_timestamp,
-        type,
-        true,
-        pd.m_amount,
-        pd.m_tx_hash,
-        payment_id,
-        0,
-        {{destination, pd.m_amount}},
-        {pd.m_subaddr_index.minor},
-        note,
-        locked_msg
-      });
-    }
-  }
-
-  if (out) {
-    std::list<std::pair<crypto::hash, tools::wallet2::confirmed_transfer_details>> payments;
-    m_wallet->get_payments_out(payments, min_height, max_height, m_current_subaddress_account, subaddr_indices);
-    for (std::list<std::pair<crypto::hash, tools::wallet2::confirmed_transfer_details>>::const_iterator i = payments.begin(); i != payments.end(); ++i) {
-      const tools::wallet2::confirmed_transfer_details &pd = i->second;
-      uint64_t change = pd.m_change == (uint64_t)-1 ? 0 : pd.m_change; // change may not be known
-      uint64_t fee = pd.m_amount_in - pd.m_amount_out;
-      std::vector<std::pair<std::string, uint64_t>> destinations;
-      for (const auto &d: pd.m_dests) {
-        destinations.push_back({d.address(m_wallet->nettype(), pd.m_payment_id), d.amount});
-      }
-      std::string payment_id = string_tools::pod_to_hex(i->second.m_payment_id);
-      if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-        payment_id = payment_id.substr(0,16);
-      std::string note = m_wallet->get_tx_note(i->first);
-      transfers.push_back({
-        "out",
-        pd.m_block_height,
-        pd.m_timestamp,
-        "out",
-        true,
-        pd.m_amount_in - change - fee,
-        i->first,
-        payment_id,
-        fee,
-        destinations,
-        pd.m_subaddr_indices,
-        note,
-        "-"
-      });
-    }
-  }
-
-  if (pool) {
-    try
-    {
-      m_in_manual_refresh.store(true, std::memory_order_relaxed);
-      const epee::scope_guard scope_exit_handler([&](){m_in_manual_refresh.store(false, std::memory_order_relaxed);});
-
-      std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> process_txs;
-      m_wallet->update_pool_state(process_txs);
-      if (!process_txs.empty())
-        m_wallet->process_pool_state(process_txs);
-
-      std::list<std::pair<crypto::hash, tools::wallet2::pool_payment_details>> payments;
-      m_wallet->get_unconfirmed_payments(payments, m_current_subaddress_account, subaddr_indices);
-      for (std::list<std::pair<crypto::hash, tools::wallet2::pool_payment_details>>::const_iterator i = payments.begin(); i != payments.end(); ++i) {
-        const tools::wallet2::payment_details &pd = i->second.m_pd;
-        std::string payment_id = string_tools::pod_to_hex(i->first);
-        if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-          payment_id = payment_id.substr(0,16);
-        std::string note = m_wallet->get_tx_note(pd.m_tx_hash);
-        std::string destination = m_wallet->get_subaddress_as_str({m_current_subaddress_account, pd.m_subaddr_index.minor});
-        std::string double_spend_note;
-        if (i->second.m_double_spend_seen)
-          double_spend_note = tr("[Double spend seen on the network: this transaction may or may not end up being mined] ");
-        transfers.push_back({
-          "pool",
-          "pool",
-          pd.m_timestamp,
-          "in",
-          false,
-          pd.m_amount,
-          pd.m_tx_hash,
-          payment_id,
-          0,
-          {{destination, pd.m_amount}},
-          {pd.m_subaddr_index.minor},
-          note + double_spend_note,
-          "locked"
-        });
-      }
-    }
-    catch (const std::exception& e)
-    {
-      fail_msg_writer() << "Failed to get pool state:" << e.what();
-    }
-  }
-
-  // print unconfirmed last
-  if (pending || failed) {
-    std::list<std::pair<crypto::hash, tools::wallet2::unconfirmed_transfer_details>> upayments;
-    m_wallet->get_unconfirmed_payments_out(upayments, m_current_subaddress_account, subaddr_indices);
-    for (std::list<std::pair<crypto::hash, tools::wallet2::unconfirmed_transfer_details>>::const_iterator i = upayments.begin(); i != upayments.end(); ++i) {
-      const tools::wallet2::unconfirmed_transfer_details &pd = i->second;
-      uint64_t amount = pd.m_amount_in;
-      uint64_t fee = amount - pd.m_amount_out;
-      std::vector<std::pair<std::string, uint64_t>> destinations;
-      for (const auto &d: pd.m_dests) {
-        destinations.push_back({d.address(m_wallet->nettype(), pd.m_payment_id), d.amount});
-      }
-      std::string payment_id = string_tools::pod_to_hex(i->second.m_payment_id);
-      if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-        payment_id = payment_id.substr(0,16);
-      std::string note = m_wallet->get_tx_note(i->first);
-      bool is_failed = pd.m_state == tools::wallet2::unconfirmed_transfer_details::failed;
-      if ((failed && is_failed) || (!is_failed && pending)) {
-        transfers.push_back({
-          (is_failed ? "failed" : "pending"),
-          (is_failed ? "failed" : "pending"),
-          pd.m_timestamp,
-          "out",
-          false,
-          amount - pd.m_change - fee,
-          i->first,
-          payment_id,
-          fee,
-          destinations,
-          pd.m_subaddr_indices,
-          note,
-          "-"
-        });
-      }
-    }
-  }
-  // sort by block, then by timestamp (unconfirmed last)
-  std::sort(transfers.begin(), transfers.end(), [](const transfer_view& a, const transfer_view& b) -> bool {
-    if (a.confirmed && !b.confirmed)
-      return true;
-    if (a.block == b.block)
-      return a.timestamp < b.timestamp;
-    return a.block < b.block;
-  });
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::show_transfers(const std::vector<std::string> &args_)
-{
-  std::vector<std::string> local_args = args_;
-
-  if(local_args.size() > 4) {
-    fail_msg_writer() << tr("usage: show_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]]");
-    return true;
-  }
-
-  LOCK_IDLE_SCOPE();
-
-  std::vector<transfer_view> all_transfers;
-
-  if (!get_transfers(local_args, all_transfers))
-    return true;
-
-  PAUSE_READLINE();
-
-  auto formatter = boost::format("%8.8s %6.6s %8.8s %25.25s %20.20s %64.64s %16.16s %14.14s %s %s - %s");
-  message_writer(console_color_default, false) << formatter
-  % "Block"
-  % "In/Out"
-  % "Locked?"
-  % "Timestamp"
-  % "Amount"
-  % "Tx Hash"
-  % "Tx Payment ID"
-  % "Tx Fee"
-  % "Destination(s)"
-  % "Index"
-  % "Tx Note";
-
-  formatter = boost::format("%8.8llu %6.6s %8.8s %25.25s %20.20s %64.64s %16.16s %14.14s %s %s - %s");
-
-  for (const auto& transfer : all_transfers)
-  {
-    const auto color = transfer.type == "failed" ? console_color_red : transfer.confirmed ? ((transfer.direction == "in" || transfer.direction == "block") ? console_color_green : console_color_magenta) : console_color_default;
-
-    std::string destinations = "-";
-    if (!transfer.outputs.empty())
-    {
-      destinations = "";
-      for (const auto& output : transfer.outputs)
-      {
-        if (!destinations.empty())
-          destinations += ", ";
-        destinations += (transfer.direction == "in" ? output.first.substr(0, 6) : output.first) + ":" + print_money(output.second);
-      }
-    }
-
-    message_writer(color, false) << formatter
-      % transfer.block
-      % transfer.direction
-      % transfer.unlocked
-      % tools::get_human_readable_timestamp(transfer.timestamp)
-      % print_money(transfer.amount)
-      % string_tools::pod_to_hex(transfer.hash)
-      % transfer.payment_id
-      % print_money(transfer.fee)
-      % destinations
-      % boost::algorithm::join(transfer.index | boost::adaptors::transformed([](uint32_t i) { return std::to_string(i); }), ", ")
-      % transfer.note;
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::export_transfers(const std::vector<std::string>& args_)
-{
-  std::vector<std::string> local_args = args_;
-
-  if(local_args.size() > 6) {
-    fail_msg_writer() << tr("usage: export_transfers [in|out|all|pending|failed|pool|coinbase] [index=<N1>[,<N2>,...]] [<min_height> [<max_height>]] [output=<path>] [option=<with_keys>]");
-    return true;
-  }
-
-  std::vector<transfer_view> all_transfers;
-
-  // might consumes arguments in local_args
-  if (!get_transfers(local_args, all_transfers))
-    return true;
-
-  // output filename
-  std::string filename = (boost::format("output%u.csv") % m_current_subaddress_account).str();
-  if (local_args.size() > 0 && local_args[0].substr(0, 7) == "output=")
-  {
-    filename = local_args[0].substr(7, -1);
-    local_args.erase(local_args.begin());
-  }
-  // check for export with tx keys
-  bool export_keys = false;
-  if (local_args.size() > 0 && local_args[0].substr(0, 7) == "option=")
-  {
-    export_keys = local_args[0].substr(7, -1) == "with_keys";
-    local_args.erase(local_args.begin());
-  }
-  if (export_keys)
-  {
-    if (m_wallet->key_on_device() && m_wallet->get_account().get_device().get_type() != hw::device::TREZOR)
-    {
-      fail_msg_writer() << tr("command not supported by HW wallet");
-      return true;
-    }
-    SCOPED_WALLET_UNLOCK();
-  } else 
-  {
-    LOCK_IDLE_SCOPE();
-  }
-
-  std::ofstream file(filename);
-  if(file.fail()) {
-    fail_msg_writer() << boost::format(tr("Failed to open %s for writing")) % filename;
-    return true;
-  }
-
-  // header
-  file <<
-      boost::format("%8.8s,%9.9s,%8.8s,%25.25s,%20.20s,%20.20s,%64.64s,%16.16s,%14.14s,%106.106s,%20.20s,%s,%s,%s") %
-      tr("block") % tr("direction") % tr("unlocked") % tr("timestamp") % tr("transaction amount") % tr("running balance") % tr("hash") % tr("payment ID") % tr("fee") % tr("destination") % tr("destination amount") % tr("index") % tr("note") % tr("tx key")
-      << std::endl;
-
-  uint64_t running_balance = 0;
-  auto formatter = boost::format("%8.8llu,%9.9s,%8.8s,%25.25s,%20.20s,%20.20s,%64.64s,%16.16s,%14.14s,%106.106s,%20.20s,\"%s\",\"%s\",%s");
-
-  for (const auto& transfer : all_transfers)
-  {
-    // ignore unconfirmed transfers in running balance
-    if (transfer.confirmed)
-    {
-      if (transfer.direction == "in" || transfer.direction == "block")
-        running_balance += transfer.amount;
-      else
-        running_balance -= transfer.amount + transfer.fee;
-    }
-
-    std::string key_string;
-    if (export_keys)
-    {
-      crypto::secret_key tx_key;
-      std::vector<crypto::secret_key> additional_tx_keys;
-      if (m_wallet->get_tx_key(transfer.hash, tx_key, additional_tx_keys))
-        key_string = get_tx_key_stream(tx_key, additional_tx_keys);
-    }
-
-    std::string note = transfer.note;
-    boost::replace_all(note, "\"", "\"\"");
-
-    file << formatter
-      % transfer.block
-      % transfer.direction
-      % transfer.unlocked
-      % tools::get_human_readable_timestamp(transfer.timestamp)
-      % print_money(transfer.amount)
-      % print_money(running_balance)
-      % string_tools::pod_to_hex(transfer.hash)
-      % transfer.payment_id
-      % print_money(transfer.fee)
-      % (transfer.outputs.size() ? transfer.outputs[0].first : "-")
-      % (transfer.outputs.size() ? print_money(transfer.outputs[0].second) : "")
-      % boost::algorithm::join(transfer.index | boost::adaptors::transformed([](uint32_t i) { return std::to_string(i); }), ", ")
-      % note
-      % key_string
-      << std::endl;
-
-    for (size_t i = 1; i < transfer.outputs.size(); ++i)
-    {
-      file << formatter
-        % ""
-        % ""
-        % ""
-        % ""
-        % ""
-        % ""
-        % ""
-        % ""
-        % ""
-        % transfer.outputs[i].first
-        % print_money(transfer.outputs[i].second)
-        % ""
-        % ""
-        % ""
-        << std::endl;
-    }
-  }
-  file.close();
-
-  if(file.fail()) {
-    fail_msg_writer() << tr("Failed to export CSV to ") << filename;
-  } else {
-    success_msg_writer() << tr("CSV exported to ") << filename;
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::unspent_outputs(const std::vector<std::string> &args_)
-{
-  if(args_.size() > 3)
-  {
-    PRINT_USAGE(USAGE_UNSPENT_OUTPUTS);
-    return true;
-  }
-  auto local_args = args_;
-
-  std::set<uint32_t> subaddr_indices;
-  if (local_args.size() > 0 && local_args[0].substr(0, 6) == "index=")
-  {
-    if (!parse_subaddress_indices(local_args[0], subaddr_indices))
-      return true;
-    local_args.erase(local_args.begin());
-  }
-
-  uint64_t min_amount = 0;
-  uint64_t max_amount = std::numeric_limits<uint64_t>::max();
-  if (local_args.size() > 0)
-  {
-    if (!cryptonote::parse_amount(min_amount, local_args[0]))
-    {
-      fail_msg_writer() << tr("amount is wrong: ") << local_args[0];
-      return true;
-    }
-    local_args.erase(local_args.begin());
-    if (local_args.size() > 0)
-    {
-      if (!cryptonote::parse_amount(max_amount, local_args[0]))
-      {
-        fail_msg_writer() << tr("amount is wrong: ") << local_args[0];
-        return true;
-      }
-      local_args.erase(local_args.begin());
-    }
-    if (min_amount > max_amount)
-    {
-      fail_msg_writer() << tr("<min_amount> should be smaller than <max_amount>");
-      return true;
-    }
-  }
-  tools::wallet2::transfer_container transfers;
-  m_wallet->get_transfers(transfers);
-  std::map<uint64_t, tools::wallet2::transfer_container> amount_to_tds;
-  uint64_t min_height = std::numeric_limits<uint64_t>::max();
-  uint64_t max_height = 0;
-  uint64_t found_min_amount = std::numeric_limits<uint64_t>::max();
-  uint64_t found_max_amount = 0;
-  uint64_t found_sum_amount = 0;
-  uint64_t count = 0;
-  for (const auto& td : transfers)
-  {
-    uint64_t amount = td.amount();
-    if (td.m_spent || amount < min_amount || amount > max_amount || td.m_subaddr_index.major != m_current_subaddress_account || (subaddr_indices.count(td.m_subaddr_index.minor) == 0 && !subaddr_indices.empty()))
-      continue;
-    amount_to_tds[amount].push_back(td);
-    if (min_height > td.m_block_height) min_height = td.m_block_height;
-    if (max_height < td.m_block_height) max_height = td.m_block_height;
-    if (found_min_amount > amount) found_min_amount = amount;
-    if (found_max_amount < amount) found_max_amount = amount;
-    found_sum_amount += amount;
-    ++count;
-  }
-  if (amount_to_tds.empty())
-  {
-    success_msg_writer() << tr("There is no unspent output in the specified address");
-    return true;
-  }
-  for (const auto& amount_tds : amount_to_tds)
-  {
-    auto& tds = amount_tds.second;
-    success_msg_writer() << tr("\nAmount: ") << print_money(amount_tds.first) << tr(", number of keys: ") << tds.size();
-    for (size_t i = 0; i < tds.size(); )
-    {
-      std::ostringstream oss;
-      for (size_t j = 0; j < 8 && i < tds.size(); ++i, ++j)
-        oss << tds[i].m_block_height << tr(" ");
-      success_msg_writer() << oss.str();
-    }
-  }
-  success_msg_writer()
-    << tr("\nMin block height: ") << min_height
-    << tr("\nMax block height: ") << max_height
-    << tr("\nMin amount found: ") << print_money(found_min_amount)
-    << tr("\nMax amount found: ") << print_money(found_max_amount)
-    << tr("\nSum amount found: ") << print_money(found_sum_amount)
-    << tr("\nTotal count: ") << count;
-  const size_t histogram_height = 10;
-  const size_t histogram_width  = 50;
-  double bin_size = (max_height - min_height + 1.0) / histogram_width;
-  size_t max_bin_count = 0;
-  std::vector<size_t> histogram(histogram_width, 0);
-  for (const auto& amount_tds : amount_to_tds)
-  {
-    for (auto& td : amount_tds.second)
-    {
-      uint64_t bin_index = (td.m_block_height - min_height + 1) / bin_size;
-      if (bin_index >= histogram_width)
-        bin_index = histogram_width - 1;
-      histogram[bin_index]++;
-      if (max_bin_count < histogram[bin_index])
-        max_bin_count = histogram[bin_index];
-    }
-  }
-  for (size_t x = 0; x < histogram_width; ++x)
-  {
-    double bin_count = histogram[x];
-    if (max_bin_count > histogram_height)
-      bin_count *= histogram_height / (double)max_bin_count;
-    if (histogram[x] > 0 && bin_count < 1.0)
-      bin_count = 1.0;
-    histogram[x] = bin_count;
-  }
-  std::vector<std::string> histogram_line(histogram_height, std::string(histogram_width, ' '));
-  for (size_t y = 0; y < histogram_height; ++y)
-  {
-    for (size_t x = 0; x < histogram_width; ++x)
-    {
-      if (y < histogram[x])
-        histogram_line[y][x] = '*';
-    }
-  }
-  double count_per_star = max_bin_count / (double)histogram_height;
-  if (count_per_star < 1)
-    count_per_star = 1;
-  success_msg_writer()
-    << tr("\nBin size: ") << bin_size
-    << tr("\nOutputs per *: ") << count_per_star;
-  ostringstream histogram_str;
-  histogram_str << tr("count\n  ^\n");
-  for (size_t y = histogram_height; y > 0; --y)
-    histogram_str << tr("  |") << histogram_line[y - 1] << tr("|\n");
-  histogram_str
-    << tr("  +") << std::string(histogram_width, '-') << tr("+--> block height\n")
-    << tr("   ^") << std::string(histogram_width - 2, ' ') << tr("^\n")
-    << tr("  ") << min_height << std::string(histogram_width - 8, ' ') << max_height;
-  success_msg_writer() << histogram_str.str();
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::rescan_blockchain(const std::vector<std::string> &args_)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot rescan");
-
-  uint64_t start_height = 0;
-  ResetType reset_type = ResetSoft;
-
-  if (!args_.empty())
-  {
-    if (args_[0] == "hard")
-    {
-      reset_type = ResetHard;
-    }
-    else if (args_[0] == "soft")
-    {
-      reset_type = ResetSoft;
-    }
-    else if (args_[0] == "keep_ki")
-    {
-      reset_type = ResetSoftKeepKI;
-    }
-    else
-    {
-      PRINT_USAGE(USAGE_RESCAN_BC);
-      return true;
-    }
-
-    if (args_.size() > 1)
-    {
-      try
-      {
-        start_height = boost::lexical_cast<uint64_t>( args_[1] );
-      }
-      catch(const boost::bad_lexical_cast &)
-      {
-        start_height = 0;
-      }
-    }
-  }
-
-  if (reset_type == ResetHard)
-  {
-    message_writer() << tr("Warning: this will lose any information which can not be recovered from the blockchain.");
-    message_writer() << tr("This includes destination addresses, tx secret keys, tx notes, etc");
-    std::string confirm = input_line(tr("Rescan anyway?"), true);
-    if(!std::cin.eof())
-    {
-      if (!command_line::is_yes(confirm))
-        return true;
-    }
-  }
-
-  const uint64_t wallet_from_height = m_wallet->get_refresh_from_block_height();
-  if (start_height > wallet_from_height)
-  {
-    message_writer() << tr("Warning: your restore height is higher than wallet restore height: ") << wallet_from_height;
-    std::string confirm = input_line(tr("Rescan anyway?"), true);
-    if(!std::cin.eof())
-    {
-      if (!command_line::is_yes(confirm))
-        return true;
-    }
-  }
-
-  m_in_manual_refresh.store(true, std::memory_order_relaxed);
-  const epee::scope_guard scope_exit_handler([&](){m_in_manual_refresh.store(false, std::memory_order_relaxed);});
-  return refresh_main(start_height, reset_type, true);
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::check_for_messages()
-{
-  try
-  {
-    std::vector<mms::message> new_messages;
-    bool new_message = get_message_store().check_for_messages(get_multisig_wallet_state(), new_messages);
-    if (new_message)
-    {
-      message_writer(console_color_magenta, true) << tr("MMS received new message");
-      list_mms_messages(new_messages);
-      m_cmd_binder.print_prompt();
-    }
-  }
-  catch(...) {}
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::wallet_idle_thread()
-{
-  const boost::posix_time::ptime start_time = boost::posix_time::microsec_clock::universal_time();
-  while (true)
-  {
-    boost::unique_lock<boost::mutex> lock(m_idle_mutex);
-    if (!m_idle_run.load(std::memory_order_relaxed))
-      break;
-
-    // if another thread was busy (ie, a foreground refresh thread), we'll end up here at
-    // some random time that's not what we slept for, so we should not call refresh now
-    // or we'll be leaking that fact through timing
-    const boost::posix_time::ptime now0 = boost::posix_time::microsec_clock::universal_time();
-    const uint64_t dt_actual = (now0 - start_time).total_microseconds() % 1000000;
-#ifdef _WIN32
-    static const uint64_t threshold = 10000;
-#else
-    static const uint64_t threshold = 2000;
-#endif
-    if (dt_actual < threshold) // if less than a threshold... would a very slow machine always miss it ?
-    {
-#ifndef _WIN32
-      m_inactivity_checker.do_call(boost::bind(&simple_wallet::check_inactivity, this));
-#endif
-      m_refresh_checker.do_call(boost::bind(&simple_wallet::check_refresh, this));
-      m_mms_checker.do_call(boost::bind(&simple_wallet::check_mms, this));
-
-      if (!m_idle_run.load(std::memory_order_relaxed))
-        break;
-    }
-
-    // aim for the next multiple of 1 second
-    const boost::posix_time::ptime now = boost::posix_time::microsec_clock::universal_time();
-    const auto dt = (now - start_time).total_microseconds();
-    const auto wait = 1000000 - dt % 1000000;
-    m_idle_cond.wait_for(lock, boost::chrono::microseconds(wait));
-  }
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::check_inactivity()
-{
-    // inactivity lock
-    if (!m_locked && !m_in_command)
-    {
-      const uint32_t seconds = m_wallet->inactivity_lock_timeout();
-      if (seconds > 0 && time(NULL) - m_last_activity_time > seconds)
-      {
-        m_locked = true;
-        m_cmd_binder.cancel_input();
-      }
-    }
-    return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::check_refresh()
-{
-    // auto refresh
-    if (m_auto_refresh_enabled)
-    {
-      m_auto_refresh_refreshing = true;
-      try
-      {
-        uint64_t fetched_blocks;
-        bool received_money;
-        if (try_connect_to_daemon(true))
-          m_wallet->refresh(m_wallet->is_trusted_daemon(), 0, fetched_blocks, received_money, false); // don't check the pool in background mode
-      }
-      catch(...) {}
-      m_auto_refresh_refreshing = false;
-    }
-    return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::check_mms()
-{
-    // Check for new MMS messages;
-    // For simplicity auto message check is ALSO controlled by "m_auto_refresh_enabled" and has no
-    // separate thread either; thread syncing is tricky enough with only this one idle thread here
-    if (m_auto_refresh_enabled && get_message_store().get_active())
-    {
-      check_for_messages();
-    }
-    return true;
-}
-//----------------------------------------------------------------------------------------------------
-std::string simple_wallet::get_prompt() const
-{
-  if (m_locked)
-    return std::string("[") + tr("locked due to inactivity") + "]";
-  std::string addr_start = m_wallet->get_subaddress_as_str({m_current_subaddress_account, 0}).substr(0, 6);
-  std::string prompt = std::string("[") + tr("wallet") + " " + addr_start;
-  if (!m_wallet->check_connection(NULL))
-    prompt += tr(" (no daemon)");
-  else if (!m_wallet->is_synced())
-    prompt += tr(" (out of sync)");
-  prompt += "]: ";
-  return prompt;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::run()
-{
-  // check and display warning, but go on anyway
-  try_connect_to_daemon();
-
-  refresh_main(0, ResetNone, true);
-
-  m_auto_refresh_enabled = !m_wallet->is_offline() && m_wallet->auto_refresh();
-  m_idle_thread = boost::thread([&]{wallet_idle_thread();});
-
-  message_writer(console_color_green, false) << "Background refresh thread started";
-  return m_cmd_binder.run_handling([this](){return get_prompt();}, "");
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::stop()
-{
-  m_cmd_binder.stop_handling();
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::account(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  // Usage:
-  //   account
-  //   account new <label text with white spaces allowed>
-  //   account switch <index>
-  //   account label <index> <label text with white spaces allowed>
-  //   account tag <tag_name> <account_index_1> [<account_index_2> ...]
-  //   account untag <account_index_1> [<account_index_2> ...]
-  //   account tag_description <tag_name> <description>
-
-  if (args.empty())
-  {
-    // print all the existing accounts
-    LOCK_IDLE_SCOPE();
-    print_accounts();
-    return true;
-  }
-
-  std::vector<std::string> local_args = args;
-  std::string command = local_args[0];
-  local_args.erase(local_args.begin());
-  if (command == "new")
-  {
-    // create a new account and switch to it
-    CHECK_IF_BACKGROUND_SYNCING("cannot create new account");
-    std::string label = boost::join(local_args, " ");
-    if (label.empty())
-      label = tr("(Untitled account)");
-    m_wallet->add_subaddress_account(label);
-    m_current_subaddress_account = m_wallet->get_num_subaddress_accounts() - 1;
-    // update_prompt();
-    LOCK_IDLE_SCOPE();
-    print_accounts();
-  }
-  else if (command == "switch" && local_args.size() == 1)
-  {
-    // switch to the specified account
-    uint32_t index_major;
-    if (!epee::string_tools::get_xtype_from_string(index_major, local_args[0]))
-    {
-      fail_msg_writer() << tr("failed to parse index: ") << local_args[0];
-      return true;
-    }
-    if (index_major >= m_wallet->get_num_subaddress_accounts())
-    {
-      fail_msg_writer() << tr("specify an index between 0 and ") << (m_wallet->get_num_subaddress_accounts() - 1);
-      return true;
-    }
-    m_current_subaddress_account = index_major;
-    // update_prompt();
-    show_balance();
-  }
-  else if (command == "label" && local_args.size() >= 1)
-  {
-    // set label of the specified account
-    CHECK_IF_BACKGROUND_SYNCING("cannot modify account");
-    uint32_t index_major;
-    if (!epee::string_tools::get_xtype_from_string(index_major, local_args[0]))
-    {
-      fail_msg_writer() << tr("failed to parse index: ") << local_args[0];
-      return true;
-    }
-    local_args.erase(local_args.begin());
-    std::string label = boost::join(local_args, " ");
-    try
-    {
-      m_wallet->set_subaddress_label({index_major, 0}, label);
-      LOCK_IDLE_SCOPE();
-      print_accounts();
-    }
-    catch (const std::exception& e)
-    {
-      fail_msg_writer() << e.what();
-    }
-  }
-  else if (command == "tag" && local_args.size() >= 2)
-  {
-    CHECK_IF_BACKGROUND_SYNCING("cannot modify account");
-    const std::string tag = local_args[0];
-    std::set<uint32_t> account_indices;
-    for (size_t i = 1; i < local_args.size(); ++i)
-    {
-      uint32_t account_index;
-      if (!epee::string_tools::get_xtype_from_string(account_index, local_args[i]))
-      {
-        fail_msg_writer() << tr("failed to parse index: ") << local_args[i];
-        return true;
-      }
-      account_indices.insert(account_index);
-    }
-    try
-    {
-      m_wallet->set_account_tag(account_indices, tag);
-      print_accounts(tag);
-    }
-    catch (const std::exception& e)
-    {
-      fail_msg_writer() << e.what();
-    }
-  }
-  else if (command == "untag" && local_args.size() >= 1)
-  {
-    CHECK_IF_BACKGROUND_SYNCING("cannot modify account");
-    std::set<uint32_t> account_indices;
-    for (size_t i = 0; i < local_args.size(); ++i)
-    {
-      uint32_t account_index;
-      if (!epee::string_tools::get_xtype_from_string(account_index, local_args[i]))
-      {
-        fail_msg_writer() << tr("failed to parse index: ") << local_args[i];
-        return true;
-      }
-      account_indices.insert(account_index);
-    }
-    try
-    {
-      m_wallet->set_account_tag(account_indices, "");
-      print_accounts();
-    }
-    catch (const std::exception& e)
-    {
-      fail_msg_writer() << e.what();
-    }
-  }
-  else if (command == "tag_description" && local_args.size() >= 1)
-  {
-    CHECK_IF_BACKGROUND_SYNCING("cannot modify account");
-    const std::string tag = local_args[0];
-    std::string description;
-    if (local_args.size() > 1)
-    {
-      local_args.erase(local_args.begin());
-      description = boost::join(local_args, " ");
-    }
-    try
-    {
-      m_wallet->set_account_tag_description(tag, description);
-      print_accounts(tag);
-    }
-    catch (const std::exception& e)
-    {
-      fail_msg_writer() << e.what();
-    }
-  }
-  else
-  {
-    PRINT_USAGE(USAGE_ACCOUNT);
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::print_accounts()
-{
-  const std::pair<std::map<std::string, std::string>, std::vector<std::string>>& account_tags = m_wallet->get_account_tags();
-  size_t num_untagged_accounts = m_wallet->get_num_subaddress_accounts();
-  for (const std::pair<const std::string, std::string>& p : account_tags.first)
-  {
-    const std::string& tag = p.first;
-    print_accounts(tag);
-    num_untagged_accounts -= std::count(account_tags.second.begin(), account_tags.second.end(), tag);
-    success_msg_writer() << "";
-  }
-
-  if (num_untagged_accounts > 0)
-    print_accounts("");
-
-  if (num_untagged_accounts < m_wallet->get_num_subaddress_accounts())
-    success_msg_writer() << tr("\nGrand total:\n  Balance: ") << print_money(m_wallet->balance_all(false)) << tr(", unlocked balance: ") << print_money(m_wallet->unlocked_balance_all(false));
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::print_accounts(const std::string& tag)
-{
-  const std::pair<std::map<std::string, std::string>, std::vector<std::string>>& account_tags = m_wallet->get_account_tags();
-  if (tag.empty())
-  {
-    success_msg_writer() << tr("Untagged accounts:");
-  }
-  else
-  {
-    if (account_tags.first.count(tag) == 0)
-    {
-      fail_msg_writer() << boost::format(tr("Tag %s is unregistered.")) % tag;
-      return;
-    }
-    success_msg_writer() << tr("Accounts with tag: ") << tag;
-    success_msg_writer() << tr("Tag's description: ") << account_tags.first.find(tag)->second;
-  }
-  success_msg_writer() << boost::format("  %15s %21s %21s %21s") % tr("Account") % tr("Balance") % tr("Unlocked balance") % tr("Label");
-  uint64_t total_balance = 0, total_unlocked_balance = 0;
-  for (uint32_t account_index = 0; account_index < m_wallet->get_num_subaddress_accounts(); ++account_index)
-  {
-    if (account_tags.second[account_index] != tag)
-      continue;
-    success_msg_writer() << boost::format(tr(" %c%8u %6s %21s %21s %21s"))
-      % (m_current_subaddress_account == account_index ? '*' : ' ')
-      % account_index
-      % m_wallet->get_subaddress_as_str({account_index, 0}).substr(0, 6)
-      % print_money(m_wallet->balance(account_index, false))
-      % print_money(m_wallet->unlocked_balance(account_index, false))
-      % m_wallet->get_subaddress_label({account_index, 0});
-    total_balance += m_wallet->balance(account_index, false);
-    total_unlocked_balance += m_wallet->unlocked_balance(account_index, false);
-  }
-  success_msg_writer() << tr("------------------------------------------------------------------------------------");
-  success_msg_writer() << boost::format(tr("%15s   %21s %21s")) % "Total" % print_money(total_balance) % print_money(total_unlocked_balance);
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::print_address(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  // Usage:
-  //  address
-  //  address new <label text with white spaces allowed>
-  //  address all
-  //  address <index_min> [<index_max>]
-  //  address label <index> <label text with white spaces allowed>
-  //  address device [<index>]
-
-  std::vector<std::string> local_args = args;
-  tools::wallet2::transfer_container transfers;
-  m_wallet->get_transfers(transfers);
-
-  auto print_address_sub = [this, &transfers](uint32_t index)
-  {
-    bool used = std::find_if(
-      transfers.begin(), transfers.end(),
-      [this, &index](const tools::wallet2::transfer_details& td) {
-        return td.m_subaddr_index == cryptonote::subaddress_index{ m_current_subaddress_account, index };
-      }) != transfers.end();
-    success_msg_writer() << index << "  " << m_wallet->get_subaddress_as_str({m_current_subaddress_account, index}) << "  " << (index == 0 ? tr("Primary address") : m_wallet->get_subaddress_label({m_current_subaddress_account, index})) << " " << (used ? tr("(used)") : "");
-  };
-
-  uint32_t index = 0;
-  if (local_args.empty())
-  {
-    print_address_sub(index);
-  }
-  else if (local_args.size() == 1 && local_args[0] == "all")
-  {
-    local_args.erase(local_args.begin());
-    for (; index < m_wallet->get_num_subaddresses(m_current_subaddress_account); ++index)
-      print_address_sub(index);
-  }
-  else if (local_args[0] == "new")
-  {
-    CHECK_IF_BACKGROUND_SYNCING("cannot add address");
-    local_args.erase(local_args.begin());
-    std::string label;
-    if (local_args.size() > 0)
-      label = boost::join(local_args, " ");
-    if (label.empty())
-      label = tr("(Untitled address)");
-    m_wallet->add_subaddress(m_current_subaddress_account, label);
-    print_address_sub(m_wallet->get_num_subaddresses(m_current_subaddress_account) - 1);
-    m_wallet->device_show_address(m_current_subaddress_account, m_wallet->get_num_subaddresses(m_current_subaddress_account) - 1, boost::none);
-  }
-  else if (local_args[0] == "mnew")
-  {
-    CHECK_IF_BACKGROUND_SYNCING("cannot add addresses");
-    local_args.erase(local_args.begin());
-    if (local_args.size() != 1)
-    {
-      fail_msg_writer() << tr("Expected exactly one argument for the amount of new addresses");
-      return true;
-    }
-    uint32_t n;
-    if (!epee::string_tools::get_xtype_from_string(n, local_args[0]))
-    {
-      fail_msg_writer() << tr("failed to parse the amount of new addresses: ") << local_args[0];
-      return true;
-    }
-    if (n > MAX_MNEW_ADDRESSES)
-    {
-      fail_msg_writer() << tr("the amount of new addresses must be lower or equal to ") << MAX_MNEW_ADDRESSES;
-      return true;
-    }
-    for (uint32_t i = 0; i < n; ++i)
-    {
-      m_wallet->add_subaddress(m_current_subaddress_account, tr("(Untitled address)"));
-      print_address_sub(m_wallet->get_num_subaddresses(m_current_subaddress_account) - 1);
-    }
-  }
-  else if (local_args[0] == "one-off")
-  {
-    CHECK_IF_BACKGROUND_SYNCING("cannot add address");
-    local_args.erase(local_args.begin());
-    std::string label;
-    if (local_args.size() != 2)
-    {
-      fail_msg_writer() << tr("Expected exactly two arguments for index");
-      return true;
-    }
-    uint32_t major, minor;
-    if (!epee::string_tools::get_xtype_from_string(major, local_args[0]) || !epee::string_tools::get_xtype_from_string(minor, local_args[1]))
-    {
-      fail_msg_writer() << tr("failed to parse index: ") << local_args[0] << " " << local_args[1];
-      return true;
-    }
-    m_wallet->create_one_off_subaddress({major, minor});
-    success_msg_writer() << boost::format(tr("Address at %u %u: %s")) % major % minor % m_wallet->get_subaddress_as_str({major, minor});
-  }
-  else if (local_args.size() >= 2 && local_args[0] == "label")
-  {
-    CHECK_IF_BACKGROUND_SYNCING("cannot modify address");
-    if (!epee::string_tools::get_xtype_from_string(index, local_args[1]))
-    {
-      fail_msg_writer() << tr("failed to parse index: ") << local_args[1];
-      return true;
-    }
-    if (index >= m_wallet->get_num_subaddresses(m_current_subaddress_account))
-    {
-      fail_msg_writer() << tr("specify an index between 0 and ") << (m_wallet->get_num_subaddresses(m_current_subaddress_account) - 1);
-      return true;
-    }
-    local_args.erase(local_args.begin());
-    local_args.erase(local_args.begin());
-    std::string label = boost::join(local_args, " ");
-    m_wallet->set_subaddress_label({m_current_subaddress_account, index}, label);
-    print_address_sub(index);
-  }
-  else if (local_args.size() <= 2 && epee::string_tools::get_xtype_from_string(index, local_args[0]))
-  {
-    local_args.erase(local_args.begin());
-    uint32_t index_min = index;
-    uint32_t index_max = index_min;
-    if (local_args.size() > 0)
-    {
-      if (!epee::string_tools::get_xtype_from_string(index_max, local_args[0]))
-      {
-        fail_msg_writer() << tr("failed to parse index: ") << local_args[0];
-        return true;
-      }
-      local_args.erase(local_args.begin());
-    }
-    if (index_max < index_min)
-      std::swap(index_min, index_max);
-    if (index_min >= m_wallet->get_num_subaddresses(m_current_subaddress_account))
-    {
-      fail_msg_writer() << tr("<index_min> is already out of bound");
-      return true;
-    }
-    if (index_max >= m_wallet->get_num_subaddresses(m_current_subaddress_account))
-    {
-      message_writer() << tr("<index_max> exceeds the bound");
-      index_max = m_wallet->get_num_subaddresses(m_current_subaddress_account) - 1;
-    }
-    for (index = index_min; index <= index_max; ++index)
-      print_address_sub(index);
-  }
-  else if (local_args[0] == "device")
-  {
-    index = 0;
-    local_args.erase(local_args.begin());
-    if (local_args.size() > 0)
-    {
-      if (!epee::string_tools::get_xtype_from_string(index, local_args[0]))
-      {
-        fail_msg_writer() << tr("failed to parse index: ") << local_args[0];
-        return true;
-      }
-      if (index >= m_wallet->get_num_subaddresses(m_current_subaddress_account))
-      {
-        fail_msg_writer() << tr("<index> is out of bounds");
-        return true;
-      }
-    }
-
-    print_address_sub(index);
-    m_wallet->device_show_address(m_current_subaddress_account, index, boost::none);
-  }
-  else
-  {
-    PRINT_USAGE(USAGE_ADDRESS);
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::transparent_pq_address(const std::vector<std::string> &args)
-{
-  if (args.size() > 1 || (!args.empty() && args[0] != "create"))
-  {
-    fail_msg_writer() << tr("Usage: pq_address [create]");
-    return true;
-  }
-  try
-  {
-    if (!args.empty())
-    {
-      if (m_wallet->has_transparent_pq_address())
-      {
-        fail_msg_writer() << tr("This wallet already has a transparent PQ address");
-        return true;
-      }
-      const std::string address = m_wallet->create_transparent_pq_address();
-      m_wallet->store();
-      success_msg_writer() << tr("Created and encrypted the transparent PQ key in this wallet file.");
-      success_msg_writer() << address;
-    }
-    else
-    {
-      if (!m_wallet->has_transparent_pq_address())
-      {
-        fail_msg_writer() << tr("No transparent PQ address. Use: pq_address create");
-        return true;
-      }
-      success_msg_writer() << m_wallet->get_transparent_pq_address();
-    }
-    message_writer(console_color_yellow, true) <<
-        tr("PRIVACY WARNING: this is an opt-in transparent address. Its spend reveals the protected output.");
-  }
-  catch (const std::exception& error)
-  {
-    fail_msg_writer() << tr("Transparent PQ address error: ") << error.what();
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::print_integrated_address(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  crypto::hash8 payment_id;
-  bool display_on_device = false;
-  std::vector<std::string> local_args = args;
-
-  if (local_args.size() > 0 && local_args[0] == "device")
-  {
-    local_args.erase(local_args.begin());
-    display_on_device = true;
-  }
-
-  auto device_show_integrated = [this, display_on_device](crypto::hash8 payment_id)
-  {
-    if (display_on_device)
-    {
-      m_wallet->device_show_address(m_current_subaddress_account, 0, payment_id);
-    }
-  };
-
-  if (local_args.size() > 1)
-  {
-    PRINT_USAGE(USAGE_INTEGRATED_ADDRESS);
-    return true;
-  }
-  if (local_args.size() == 0)
-  {
-    if (m_current_subaddress_account != 0)
-    {
-      fail_msg_writer() << tr("Integrated addresses can only be created for account 0");
-      return true;
-    }
-    payment_id = crypto::rand<crypto::hash8>();
-    success_msg_writer() << tr("Random payment ID: ") << payment_id;
-    success_msg_writer() << tr("Matching integrated address: ") << m_wallet->get_account().get_public_integrated_address_str(payment_id, m_wallet->nettype());
-    device_show_integrated(payment_id);
-    return true;
-  }
-  if(tools::wallet2::parse_short_payment_id(local_args.back(), payment_id))
-  {
-    if (m_current_subaddress_account != 0)
-    {
-      fail_msg_writer() << tr("Integrated addresses can only be created for account 0");
-      return true;
-    }
-    success_msg_writer() << m_wallet->get_account().get_public_integrated_address_str(payment_id, m_wallet->nettype());
-    device_show_integrated(payment_id);
-    return true;
-  }
-  else {
-    address_parse_info info;
-    if(get_account_address_from_str(info, m_wallet->nettype(), local_args.back()))
-    {
-      if (info.has_payment_id)
-      {
-        success_msg_writer() << boost::format(tr("Standard address: %s, payment ID: %s")) %
-          get_account_address_as_str(m_wallet->nettype(), false, info.address) % epee::string_tools::pod_to_hex(info.payment_id);
-        device_show_integrated(info.payment_id);
-      }
-      else
-      {
-        success_msg_writer() << (info.is_subaddress ? tr("Subaddress: ") : tr("Standard address: ")) << get_account_address_as_str(m_wallet->nettype(), info.is_subaddress, info.address);
-      }
-      return true;
-    }
-  }
-  fail_msg_writer() << tr("failed to parse payment ID or address");
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::address_book(const std::vector<std::string> &args/* = std::vector<std::string>()*/)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot get address book");
-
-  if (args.size() == 0)
-  {
-  }
-  else if (args.size() == 1 || (args[0] != "add" && args[0] != "delete"))
-  {
-    PRINT_USAGE(USAGE_ADDRESS_BOOK);
-    return true;
-  }
-  else if (args[0] == "add")
-  {
-    cryptonote::address_parse_info info;
-    if(!cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), args[1], m_wallet->is_dns_enabled(), oa_prompter))
-    {
-      fail_msg_writer() << tr("failed to parse address");
-      return true;
-    }
-    size_t description_start = 2;
-    std::string description;
-    for (size_t i = description_start; i < args.size(); ++i)
-    {
-      if (i > description_start)
-        description += " ";
-      description += args[i];
-    }
-    m_wallet->add_address_book_row(info.address, info.has_payment_id ? &info.payment_id : NULL, description, info.is_subaddress);
-  }
-  else
-  {
-    size_t row_id;
-    if(!epee::string_tools::get_xtype_from_string(row_id, args[1]))
-    {
-      fail_msg_writer() << tr("failed to parse index");
-      return true;
-    }
-    m_wallet->delete_address_book_row(row_id);
-  }
-  auto address_book = m_wallet->get_address_book();
-  if (address_book.empty())
-  {
-    success_msg_writer() << tr("Address book is empty.");
-  }
-  else
-  {
-    for (size_t i = 0; i < address_book.size(); ++i) {
-      auto& row = address_book[i];
-      success_msg_writer() << tr("Index: ") << i;
-      std::string address;
-      if (row.m_has_payment_id)
-        address = cryptonote::get_account_integrated_address_as_str(m_wallet->nettype(), row.m_address, row.m_payment_id);
-      else
-        address = get_account_address_as_str(m_wallet->nettype(), row.m_is_subaddress, row.m_address);
-      success_msg_writer() << tr("Address: ") << address;
-      success_msg_writer() << tr("Description: ") << row.m_description << "\n";
-    }
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::set_tx_note(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot set tx note");
-
-  if (args.size() == 0)
-  {
-    PRINT_USAGE(USAGE_SET_TX_NOTE);
-    return true;
-  }
-
-  cryptonote::blobdata txid_data;
-  if(!epee::string_tools::parse_hexstr_to_binbuff(args.front(), txid_data) || txid_data.size() != sizeof(crypto::hash))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-  crypto::hash txid = *reinterpret_cast<const crypto::hash*>(txid_data.data());
-
-  std::string note = "";
-  for (size_t n = 1; n < args.size(); ++n)
-  {
-    if (n > 1)
-      note += " ";
-    note += args[n];
-  }
-  m_wallet->set_tx_note(txid, note);
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::get_tx_note(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot get tx note");
-
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_GET_TX_NOTE);
-    return true;
-  }
-
-  cryptonote::blobdata txid_data;
-  if(!epee::string_tools::parse_hexstr_to_binbuff(args.front(), txid_data) || txid_data.size() != sizeof(crypto::hash))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-  crypto::hash txid = *reinterpret_cast<const crypto::hash*>(txid_data.data());
-
-  std::string note = m_wallet->get_tx_note(txid);
-  if (note.empty())
-    success_msg_writer() << "no note found";
-  else
-    success_msg_writer() << "note found: " << note;
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::set_description(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot set description");
-
-  // 0 arguments allowed, for setting the description to empty string
-
-  std::string description = "";
-  for (size_t n = 0; n < args.size(); ++n)
-  {
-    if (n > 0)
-      description += " ";
-    description += args[n];
-  }
-  m_wallet->set_description(description);
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::get_description(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot get description");
-
-  if (args.size() != 0)
-  {
-    PRINT_USAGE(USAGE_GET_DESCRIPTION);
-    return true;
-  }
-
-  std::string description = m_wallet->get_description();
-  if (description.empty())
-    success_msg_writer() << tr("no description found");
-  else
-    success_msg_writer() << tr("description found: ") << description;
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::status(const std::vector<std::string> &args)
-{
-  uint64_t local_height = m_wallet->get_blockchain_current_height();
-  uint32_t version = 0;
-  bool ssl = false;
-  if (!m_wallet->check_connection(&version, &ssl))
-  {
-    success_msg_writer() << "Refreshed " << local_height << "/?, no daemon connected";
-    return true;
-  }
-
-  std::string err;
-  uint64_t bc_height = get_daemon_blockchain_height(err);
-  if (err.empty())
-  {
-    bool synced = local_height == bc_height;
-    success_msg_writer() << "Refreshed " << local_height << "/" << bc_height << ", " << (synced ? "synced" : "syncing")
-        << ", daemon RPC v" << get_version_string(version) << ", " << (ssl ? "SSL" : "no SSL");
-  }
-  else
-  {
-    fail_msg_writer() << "Refreshed " << local_height << "/?, daemon connection error";
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::wallet_info(const std::vector<std::string> &args)
-{
-  const multisig::multisig_account_status ms_status{m_wallet->get_multisig_status()};
-
-  std::string description = m_wallet->get_description();
-  if (description.empty())
-  {
-    description = "<Not set>"; 
-  }
-  message_writer() << tr("Filename: ") << m_wallet->get_wallet_file();
-  message_writer() << tr("Description: ") << description;
-  message_writer() << tr("Address: ") << m_wallet->get_account().get_public_address_str(m_wallet->nettype());
-  std::string type;
-  if (m_wallet->watch_only())
-    type = tr("Watch only");
-  else if (ms_status.multisig_is_active)
-    type = (boost::format(tr("%u/%u multisig%s")) % ms_status.threshold % ms_status.total % (ms_status.is_ready ? "" : " (not yet finalized)")).str();
-  else if (m_wallet->is_background_wallet())
-    type = tr("Background wallet");
-  else
-    type = tr("Normal");
-  message_writer() << tr("Type: ") << type;
-  message_writer() << tr("Network type: ") << (
-    m_wallet->nettype() == cryptonote::TESTNET ? tr("Testnet") :
-    m_wallet->nettype() == cryptonote::STAGENET ? tr("Stagenet") : tr("Mainnet"));
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::sign(const std::vector<std::string> &args)
-{
-  CHECK_IF_BACKGROUND_SYNCING("cannot sign");
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  if (args.size() != 1 && args.size() != 2 && args.size() != 3)
-  {
-    PRINT_USAGE(USAGE_SIGN);
-    return true;
-  }
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and cannot sign");
-    return true;
-  }
-  if (m_wallet->get_multisig_status().multisig_is_active)
-  {
-    fail_msg_writer() << tr("This wallet is multisig and cannot sign");
-    return true;
-  }
-
-  tools::wallet2::message_signature_type_t message_signature_type = tools::wallet2::sign_with_spend_key;
-  subaddress_index index{0, 0};
-  for (unsigned int idx = 0; idx + 1 < args.size(); ++idx)
-  {
-    unsigned int a, b;
-    if (sscanf(args[idx].c_str(), "%u,%u", &a, &b) == 2)
-    {
-      index.major = a;
-      index.minor = b;
-    }
-    else if (args[idx] == "--spend")
-    {
-      message_signature_type = tools::wallet2::sign_with_spend_key;
-    }
-    else if (args[idx] == "--view")
-    {
-      message_signature_type = tools::wallet2::sign_with_view_key;
-    }
-    else
-    {
-      fail_msg_writer() << tr("Invalid subaddress index format, and not a signature type: ") << args[idx];
-      return true;
-    }
-  }
-
-  const std::string &filename = args.back();
-  std::string data;
-  bool r = m_wallet->load_from_file(filename, data);
-  if (!r)
-  {
-    fail_msg_writer() << tr("failed to read file ") << filename;
-    return true;
-  }
-
-  SCOPED_WALLET_UNLOCK();
-
-  std::string signature = m_wallet->sign(data, message_signature_type, index);
-  success_msg_writer() << signature;
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::verify(const std::vector<std::string> &args)
-{
-  if (args.size() != 3)
-  {
-    PRINT_USAGE(USAGE_VERIFY);
-    return true;
-  }
-  std::string filename = args[0];
-  std::string address_string = args[1];
-  std::string signature= args[2];
-
-  std::string data;
-  bool r = m_wallet->load_from_file(filename, data);
-  if (!r)
-  {
-    fail_msg_writer() << tr("failed to read file ") << filename;
-    return true;
-  }
-
-  cryptonote::address_parse_info info;
-  if(!cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), address_string, m_wallet->is_dns_enabled(), oa_prompter))
-  {
-    fail_msg_writer() << tr("failed to parse address");
-    return true;
-  }
-
-  tools::wallet2::message_signature_result_t result = m_wallet->verify(data, info.address, signature);
-  if (!result.valid)
-  {
-    fail_msg_writer() << tr("Bad signature from ") << address_string;
-  }
-  else
-  {
-    success_msg_writer() << tr("Good signature from ") << address_string << (result.old ? " (using old signature algorithm)" : "") << " with " << (result.type == tools::wallet2::sign_with_spend_key ? "spend key" : result.type == tools::wallet2::sign_with_view_key ? "view key" : "unknown key combination (suspicious)");
-  }
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::export_key_images(const std::vector<std::string> &args_)
-{
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("cannot export key images");
-  auto args = args_;
-
-  if (m_wallet->watch_only())
-  {
-    fail_msg_writer() << tr("wallet is watch-only and cannot export key images");
-    return true;
-  }
-
-  bool all = false;
-  if (args.size() >= 2 && args[0] == "all")
-  {
-    all = true;
-    args.erase(args.begin());
-  }
-
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_EXPORT_KEY_IMAGES);
-    return true;
-  }
-
-  std::string filename = args[0];
-  if (m_wallet->confirm_export_overwrite() && !check_file_overwrite(filename))
-    return true;
-
-  SCOPED_WALLET_UNLOCK();
-
-  try
-  {
-    if (!m_wallet->export_key_images(filename, all))
-    {
-      fail_msg_writer() << tr("failed to save file ") << filename;
-      return true;
-    }
-  }
-  catch (const std::exception &e)
-  {
-    LOG_ERROR("Error exporting key images: " << e.what());
-    fail_msg_writer() << "Error exporting key images: " << e.what();
-    return true;
-  }
-
-  success_msg_writer() << tr("Signed key images exported to ") << filename;
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::import_key_images(const std::vector<std::string> &args)
-{
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("cannot import key images");
-  if (!m_wallet->is_trusted_daemon())
-  {
-    fail_msg_writer() << tr("this command requires a trusted daemon. Enable with --trusted-daemon");
-    return true;
-  }
-
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_IMPORT_KEY_IMAGES);
-    return true;
-  }
-  std::string filename = args[0];
-
-  LOCK_IDLE_SCOPE();
-  try
-  {
-    uint64_t spent = 0, unspent = 0;
-    uint64_t height = m_wallet->import_key_images(filename, spent, unspent);
-    success_msg_writer() << "Signed key images imported to height " << height << ", "
-        << print_money(spent) << " spent, " << print_money(unspent) << " unspent"; 
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << "Failed to import key images: " << e.what();
-    return true;
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::hw_key_images_sync(const std::vector<std::string> &args)
-{
-  if (!m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command only supported by HW wallet");
-    return true;
-  }
-  if (!m_wallet->get_account().get_device().has_ki_cold_sync())
-  {
-    fail_msg_writer() << tr("hw wallet does not support cold KI sync");
-    return true;
-  }
-
-  LOCK_IDLE_SCOPE();
-  key_images_sync_intern();
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::key_images_sync_intern(){
-  try
-  {
-    message_writer(console_color_white, false) << tr("Please confirm the key image sync on the device");
-
-    uint64_t spent = 0, unspent = 0;
-    uint64_t height = m_wallet->cold_key_image_sync(spent, unspent);
-    if (height > 0)
-    {
-      success_msg_writer() << tr("Key images synchronized to height ") << height;
-      if (!m_wallet->is_trusted_daemon())
-      {
-        message_writer() << tr("Running untrusted daemon, cannot determine which transaction output is spent. Use a trusted daemon with --trusted-daemon and run rescan_spent");
-      } else
-      {
-        success_msg_writer() << print_money(spent) << tr(" spent, ") << print_money(unspent) << tr(" unspent");
-      }
-    }
-    else {
-      fail_msg_writer() << tr("Failed to import key images");
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Failed to import key images: ") << e.what();
-  }
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::hw_reconnect(const std::vector<std::string> &args)
-{
-  if (!m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command only supported by HW wallet");
-    return true;
-  }
-
-  LOCK_IDLE_SCOPE();
-  try
-  {
-    bool r = m_wallet->reconnect_device();
-    if (!r){
-      fail_msg_writer() << tr("Failed to reconnect device");
-    }
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Failed to reconnect device: ") << tr(e.what());
-    return true;
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::export_outputs(const std::vector<std::string> &args_)
-{
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("cannot export outputs");
-  auto args = args_;
-
-  bool all = false;
-  if (args.size() >= 2 && args[0] == "all")
-  {
-    all = true;
-    args.erase(args.begin());
-  }
-
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_EXPORT_OUTPUTS);
-    return true;
-  }
-
-  std::string filename = args[0];
-  if (m_wallet->confirm_export_overwrite() && !check_file_overwrite(filename))
-    return true;
-
-  SCOPED_WALLET_UNLOCK();
-
-  try
-  {
-    std::string data = m_wallet->export_outputs_to_str(all);
-    bool r = m_wallet->save_to_file(filename, data);
-    if (!r)
-    {
-      fail_msg_writer() << tr("failed to save file ") << filename;
-      return true;
-    }
-  }
-  catch (const std::exception &e)
-  {
-    LOG_ERROR("Error exporting outputs: " << e.what());
-    fail_msg_writer() << "Error exporting outputs: " << e.what();
-    return true;
-  }
-
-  success_msg_writer() << tr("Outputs exported to ") << filename;
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::import_outputs(const std::vector<std::string> &args)
-{
-  if (m_wallet->key_on_device())
-  {
-    fail_msg_writer() << tr("command not supported by HW wallet");
-    return true;
-  }
-  CHECK_IF_BACKGROUND_SYNCING("cannot import outputs");
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_IMPORT_OUTPUTS);
-    return true;
-  }
-  std::string filename = args[0];
-
-  std::string data;
-  bool r = m_wallet->load_from_file(filename, data);
-  if (!r)
-  {
-    fail_msg_writer() << tr("failed to read file ") << filename;
-    return true;
-  }
-
-  try
-  {
-    SCOPED_WALLET_UNLOCK();
-    size_t n_outputs = m_wallet->import_outputs_from_str(data);
-    success_msg_writer() << boost::lexical_cast<std::string>(n_outputs) << " outputs imported";
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << "Failed to import outputs " << filename << ": " << e.what();
-    return true;
-  }
-
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::show_transfer(const std::vector<std::string> &args)
-{
-  if (args.size() != 1)
-  {
-    PRINT_USAGE(USAGE_SHOW_TRANSFER);
-    return true;
-  }
-
-  cryptonote::blobdata txid_data;
-  if(!epee::string_tools::parse_hexstr_to_binbuff(args.front(), txid_data) || txid_data.size() != sizeof(crypto::hash))
-  {
-    fail_msg_writer() << tr("failed to parse txid");
-    return true;
-  }
-  crypto::hash txid = *reinterpret_cast<const crypto::hash*>(txid_data.data());
-
-  const uint64_t last_block_height = m_wallet->get_blockchain_current_height();
-
-  std::list<std::pair<crypto::hash, tools::wallet2::payment_details>> payments;
-  m_wallet->get_payments(payments, 0, (uint64_t)-1, m_current_subaddress_account);
-  for (std::list<std::pair<crypto::hash, tools::wallet2::payment_details>>::const_iterator i = payments.begin(); i != payments.end(); ++i) {
-    const tools::wallet2::payment_details &pd = i->second;
-    if (pd.m_tx_hash == txid) {
-      std::string payment_id = string_tools::pod_to_hex(i->first);
-      if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-        payment_id = payment_id.substr(0,16);
-      success_msg_writer() << "Incoming transaction found";
-      success_msg_writer() << "txid: " << txid;
-      success_msg_writer() << "Height: " << pd.m_block_height;
-      success_msg_writer() << "Timestamp: " << tools::get_human_readable_timestamp(pd.m_timestamp);
-      success_msg_writer() << "Amount: " << print_money(pd.m_amount);
-      success_msg_writer() << "Payment ID: " << payment_id;
-      if (pd.m_unlock_time < CRYPTONOTE_MAX_BLOCK_NUMBER)
-      {
-        uint64_t bh = std::max(pd.m_unlock_time, pd.m_block_height + CRYPTONOTE_DEFAULT_TX_SPENDABLE_AGE);
-        const uint64_t confirmations = last_block_height > pd.m_block_height ? last_block_height - pd.m_block_height : 0;
-        uint64_t last_block_reward = m_wallet->get_last_block_reward();
-        uint64_t suggested_threshold = last_block_reward ? (pd.m_amount + last_block_reward - 1) / last_block_reward : 0;
-        if (bh >= last_block_height)
-          success_msg_writer() << "Locked: " << (bh - last_block_height) << " blocks to unlock";
-        else if (confirmations < suggested_threshold)
-          success_msg_writer() << std::to_string(confirmations) << " confirmations (" << suggested_threshold << " suggested for this amount)";
-        else
-          success_msg_writer() << std::to_string(confirmations) << " confirmations";
-      }
-      else
-      {
-        const uint64_t adjusted_time = m_wallet->get_daemon_adjusted_time();
-        uint64_t threshold = adjusted_time + (m_wallet->use_fork_rules(2, 0) ? CRYPTONOTE_LOCKED_TX_ALLOWED_DELTA_SECONDS_V2 : CRYPTONOTE_LOCKED_TX_ALLOWED_DELTA_SECONDS_V1);
-        if (threshold >= pd.m_unlock_time)
-          success_msg_writer() << "unlocked for " << tools::get_human_readable_timespan(std::chrono::seconds(threshold - pd.m_unlock_time));
-        else
-          success_msg_writer() << "locked for " << tools::get_human_readable_timespan(std::chrono::seconds(pd.m_unlock_time - threshold));
-      }
-      success_msg_writer() << "Address index: " << pd.m_subaddr_index.minor;
-      success_msg_writer() << "Note: " << m_wallet->get_tx_note(txid);
-      return true;
-    }
-  }
-
-  std::list<std::pair<crypto::hash, tools::wallet2::confirmed_transfer_details>> payments_out;
-  m_wallet->get_payments_out(payments_out, 0, (uint64_t)-1, m_current_subaddress_account);
-  for (std::list<std::pair<crypto::hash, tools::wallet2::confirmed_transfer_details>>::const_iterator i = payments_out.begin(); i != payments_out.end(); ++i) {
-    if (i->first == txid)
-    {
-      const tools::wallet2::confirmed_transfer_details &pd = i->second;
-      uint64_t change = pd.m_change == (uint64_t)-1 ? 0 : pd.m_change; // change may not be known
-      uint64_t fee = pd.m_amount_in - pd.m_amount_out;
-      std::string dests;
-      for (const auto &d: pd.m_dests) {
-        if (!dests.empty())
-          dests += ", ";
-        dests +=  d.address(m_wallet->nettype(), pd.m_payment_id) + ": " + print_money(d.amount);
-      }
-      std::string payment_id = string_tools::pod_to_hex(i->second.m_payment_id);
-      if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-        payment_id = payment_id.substr(0,16);
-      success_msg_writer() << "Outgoing transaction found";
-      success_msg_writer() << "txid: " << txid;
-      success_msg_writer() << "Height: " << pd.m_block_height;
-      success_msg_writer() << "Timestamp: " << tools::get_human_readable_timestamp(pd.m_timestamp);
-      success_msg_writer() << "Amount: " << print_money(pd.m_amount_in - change - fee);
-      success_msg_writer() << "Payment ID: " << payment_id;
-      success_msg_writer() << "Change: " << print_money(change);
-      success_msg_writer() << "Fee: " << print_money(fee);
-      success_msg_writer() << "Destinations: " << dests;
-      success_msg_writer() << "Note: " << m_wallet->get_tx_note(txid);
-      return true;
-    }
-  }
-
-  try
-  {
-    std::vector<std::tuple<cryptonote::transaction, crypto::hash, bool>> process_txs;
-    m_wallet->update_pool_state(process_txs);
-    if (!process_txs.empty())
-      m_wallet->process_pool_state(process_txs);
-
-    std::list<std::pair<crypto::hash, tools::wallet2::pool_payment_details>> pool_payments;
-    m_wallet->get_unconfirmed_payments(pool_payments, m_current_subaddress_account);
-    for (std::list<std::pair<crypto::hash, tools::wallet2::pool_payment_details>>::const_iterator i = pool_payments.begin(); i != pool_payments.end(); ++i) {
-      const tools::wallet2::payment_details &pd = i->second.m_pd;
-      if (pd.m_tx_hash == txid)
-      {
-        std::string payment_id = string_tools::pod_to_hex(i->first);
-        if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-          payment_id = payment_id.substr(0,16);
-        success_msg_writer() << "Unconfirmed incoming transaction found in the txpool";
-        success_msg_writer() << "txid: " << txid;
-        success_msg_writer() << "Timestamp: " << tools::get_human_readable_timestamp(pd.m_timestamp);
-        success_msg_writer() << "Amount: " << print_money(pd.m_amount);
-        success_msg_writer() << "Payment ID: " << payment_id;
-        success_msg_writer() << "Address index: " << pd.m_subaddr_index.minor;
-        success_msg_writer() << "Note: " << m_wallet->get_tx_note(txid);
-        if (i->second.m_double_spend_seen)
-          success_msg_writer() << tr("Double spend seen on the network: this transaction may or may not end up being mined");
-        return true;
-      }
-    }
-  }
-  catch (...)
-  {
-    fail_msg_writer() << "Failed to get pool state";
-  }
-
-  std::list<std::pair<crypto::hash, tools::wallet2::unconfirmed_transfer_details>> upayments;
-  m_wallet->get_unconfirmed_payments_out(upayments, m_current_subaddress_account);
-  for (std::list<std::pair<crypto::hash, tools::wallet2::unconfirmed_transfer_details>>::const_iterator i = upayments.begin(); i != upayments.end(); ++i) {
-    if (i->first == txid)
-    {
-      const tools::wallet2::unconfirmed_transfer_details &pd = i->second;
-      uint64_t amount = pd.m_amount_in;
-      uint64_t fee = amount - pd.m_amount_out;
-      std::string payment_id = string_tools::pod_to_hex(i->second.m_payment_id);
-      if (payment_id.substr(16).find_first_not_of('0') == std::string::npos)
-        payment_id = payment_id.substr(0,16);
-      bool is_failed = pd.m_state == tools::wallet2::unconfirmed_transfer_details::failed;
-
-      success_msg_writer() << (is_failed ? "Failed" : "Pending") << " outgoing transaction found";
-      success_msg_writer() << "txid: " << txid;
-      success_msg_writer() << "Timestamp: " << tools::get_human_readable_timestamp(pd.m_timestamp);
-      success_msg_writer() << "Amount: " << print_money(amount - pd.m_change - fee);
-      success_msg_writer() << "Payment ID: " << payment_id;
-      success_msg_writer() << "Change: " << print_money(pd.m_change);
-      success_msg_writer() << "Fee: " << print_money(fee);
-      success_msg_writer() << "Note: " << m_wallet->get_tx_note(txid);
-      return true;
-    }
-  }
-
-  fail_msg_writer() << tr("Transaction ID not found");
-  return true;
-}
-//----------------------------------------------------------------------------------------------------
-bool simple_wallet::process_command(const std::vector<std::string> &args)
-{
-  return m_cmd_binder.process_command_vec(args);
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::interrupt()
-{
-  if (m_in_manual_refresh.load(std::memory_order_relaxed))
-  {
-    m_wallet->stop();
-  }
-  else
-  {
-    stop();
-  }
-}
-//----------------------------------------------------------------------------------------------------
-void simple_wallet::commit_or_save(std::vector<tools::wallet2::pending_tx>& ptx_vector, bool do_not_relay)
-{
-  size_t i = 0;
-  while (!ptx_vector.empty())
-  {
-    auto & ptx = ptx_vector.back();
-    const crypto::hash txid = get_transaction_hash(ptx.tx);
-    if (do_not_relay)
-    {
-      cryptonote::blobdata blob;
-      tx_to_blob(ptx.tx, blob);
-      const std::string blob_hex = epee::string_tools::buff_to_hex_nodelimer(blob);
-      const std::string filename = "raw_xgtx_tx" + (ptx_vector.size() == 1 ? "" : ("_" + std::to_string(i++)));
-      if (m_wallet->save_to_file(filename, blob_hex, true))
-        success_msg_writer(true) << tr("Transaction successfully saved to ") << filename << tr(", txid ") << txid;
-      else
-        fail_msg_writer() << tr("Failed to save transaction to ") << filename << tr(", txid ") << txid;
-    }
-    else
-    {
-      m_wallet->commit_tx(ptx);
-      success_msg_writer(true) << tr("Transaction successfully submitted, transaction ") << txid << ENDL
-      << tr("You can check its status by using the `show_transfers` command.");
-    }
-    // if no exception, remove element from vector
-    ptx_vector.pop_back();
-  }
-}
-//----------------------------------------------------------------------------------------------------
-int main(int argc, char* argv[])
-{
-  TRY_ENTRY();
-
-#ifdef WIN32
-  // Activate UTF-8 support for Boost filesystem classes on Windows
-  std::locale::global(boost::locale::generator().generate(""));
-  boost::filesystem::path::imbue(std::locale());
-#endif
-  setlocale(LC_CTYPE, "");
-
-  po::options_description desc_params(wallet_args::tr("Wallet options"));
-  tools::wallet2::init_options(desc_params);
-  command_line::add_arg(desc_params, arg_wallet_file);
-  command_line::add_arg(desc_params, arg_wallet_dir);
-  command_line::add_arg(desc_params, arg_generate_new_wallet);
-  command_line::add_arg(desc_params, arg_generate_from_device);
-  command_line::add_arg(desc_params, arg_generate_from_view_key);
-  command_line::add_arg(desc_params, arg_generate_from_spend_key);
-  command_line::add_arg(desc_params, arg_generate_from_keys);
-  command_line::add_arg(desc_params, arg_generate_from_multisig_keys);
-  command_line::add_arg(desc_params, arg_generate_from_json);
-  command_line::add_arg(desc_params, arg_mnemonic_language);
-  command_line::add_arg(desc_params, arg_command);
-
-  command_line::add_arg(desc_params, arg_restore_deterministic_wallet );
-  command_line::add_arg(desc_params, arg_restore_from_seed );
-  command_line::add_arg(desc_params, arg_restore_multisig_wallet );
-  command_line::add_arg(desc_params, arg_non_deterministic );
-  command_line::add_arg(desc_params, arg_electrum_seed );
-  command_line::add_arg(desc_params, arg_restore_height);
-  command_line::add_arg(desc_params, arg_restore_date);
-  command_line::add_arg(desc_params, arg_do_not_relay);
-  command_line::add_arg(desc_params, arg_create_address_file);
-  command_line::add_arg(desc_params, arg_subaddress_lookahead);
-  command_line::add_arg(desc_params, arg_use_english_language_names);
-
-  po::positional_options_description positional_options;
-  positional_options.add(arg_command.name, -1);
-
-  boost::optional<po::variables_map> vm;
-  bool should_terminate = false;
-  std::tie(vm, should_terminate) = wallet_args::main(
-   argc, argv,
-   "xgtx-wallet-cli [--wallet-file=<filename>|--generate-new-wallet=<filename>] [<COMMAND>]",
-    sw::tr("This is the xXGAME-TIMEXx command line wallet. It needs to connect to an xXGAME-TIMEXx\ndaemon to work correctly.\nWARNING: Do not reuse keys from another cryptocurrency or fork. Doing so may harm your privacy."),
-    desc_params,
-    positional_options,
-    [](const std::string &s, bool emphasis){ tools::scoped_message_writer(emphasis ? epee::console_color_white : epee::console_color_default, true) << s; },
-    "xgtx-wallet-cli.log"
-  );
-
-  if (!vm)
-  {
-    return 1;
-  }
-
-  if (should_terminate)
-  {
-    return 0;
-  }
-
-  cryptonote::simple_wallet w;
-  const bool r = w.init(*vm);
-  CHECK_AND_ASSERT_MES(r, 1, sw::tr("Failed to initialize wallet"));
-
-  std::vector<std::string> command = command_line::get_arg(*vm, arg_command);
-  if (!command.empty())
-  {
-    if (!w.process_command(command))
-      fail_msg_writer() << sw::tr("Unknown command: ") << command.front();
-    w.stop();
-    w.deinit();
-  }
-  else
-  {
-    tools::signal_handler::install([&w](int type) {
-      if (tools::password_container::is_prompting.load())
-      {
-        // must be prompting for password so return and let the signal stop prompt
-        return;
-      }
-#ifdef WIN32
-      if (type == CTRL_C_EVENT)
-#else
-      if (type == SIGINT)
-#endif
-      {
-        // if we're pressing ^C when refreshing, just stop refreshing
-        w.interrupt();
-      }
-      else
-      {
-        w.stop();
-      }
-    });
-    w.run();
-
-    w.deinit();
-  }
-  return 0;
-  CATCH_ENTRY_L0("main", 1);
-}
-
-// MMS ---------------------------------------------------------------------------------------------------
-
-// Access to the message store, or more exactly to the list of the messages that can be changed
-// by the idle thread, is guarded by the same mutex-based mechanism as access to the wallet
-// as a whole and thus e.g. uses the "LOCK_IDLE_SCOPE" macro. This is a little over-cautious, but
-// simple and safe. Care has to be taken however where MMS methods call other simplewallet methods
-// that use "LOCK_IDLE_SCOPE" as this cannot be nested!
-
-// Methods for commands like "export_multisig_info" usually read data from file(s) or write data
-// to files. The MMS calls now those methods as well, to produce data for messages and to process data
-// from messages. As it would be quite inconvenient for the MMS to write data for such methods to files
-// first or get data out of result files after the call, those methods detect a call from the MMS and
-// expect data as arguments instead of files and give back data by calling 'process_wallet_created_data'.
-
-bool simple_wallet::user_confirms(const std::string &question)
-{
-   std::string answer = input_line(question, true);
-   return !std::cin.eof() && command_line::is_yes(answer);
-}
-
-bool simple_wallet::user_confirms_auto_config()
-{
-  message_writer(console_color_red, true) << tr("WARNING: Using MMS auto-config mechanisms is not trustless");
-  message_writer() << tr("A malicious auto-config manager could send you info about own wallets instead of other signers' info");
-  message_writer() << tr("If in doubt do not use auto-config or at least compare configs using the \"mms config_checksum\" command");
-  return user_confirms("Accept the risks and continue?");
-}
-
-bool simple_wallet::get_number_from_arg(const std::string &arg, uint32_t &number, const uint32_t lower_bound, const uint32_t upper_bound)
-{
-  bool valid = false;
-  try
-  {
-    number = boost::lexical_cast<uint32_t>(arg);
-    valid = (number >= lower_bound) && (number <= upper_bound);
-  }
-  catch(const boost::bad_lexical_cast &)
-  {
-  }
-  return valid;
-}
-
-bool simple_wallet::choose_mms_processing(const std::vector<mms::processing_data> &data_list, uint32_t &choice)
-{
-  size_t choices = data_list.size();
-  if (choices == 1)
-  {
-    choice = 0;
-    return true;
-  }
-  mms::message_store& ms = m_wallet->get_message_store();
-  message_writer() << tr("Choose processing:");
-  std::string text;
-  for (size_t i = 0; i < choices; ++i)
-  {
-    const mms::processing_data &data = data_list[i];
-    text = std::to_string(i+1) + ": ";
-    switch (data.processing)
-    {
-    case mms::message_processing::sign_tx:
-      text += tr("Sign tx");
-      break;
-    case mms::message_processing::send_tx:
-    {
-      mms::message m;
-      ms.get_message_by_id(data.message_ids[0], m);
-      if (m.type == mms::message_type::fully_signed_tx)
-      {
-        text += tr("Send the tx for submission to ");
-      }
-      else
-      {
-        text += tr("Send the tx for signing to ");
-      }
-      mms::authorized_signer signer = ms.get_signer(data.receiving_signer_index);
-      text += ms.signer_to_string(signer, 50);
-      break;
-    }
-    case mms::message_processing::submit_tx:
-      text += tr("Submit tx");
-      break;
-    default:
-      text += tr("unknown");
-      break;
-    }
-    message_writer() << text;
-  }
-
-  std::string line = input_line(tr("Choice: "));
-  if (std::cin.eof() || line.empty())
-  {
-    return false;
-  }
-  bool choice_ok = get_number_from_arg(line, choice, 1, choices);
-  if (choice_ok)
-  {
-    choice--;
-  }
-  else
-  {
-    fail_msg_writer() << tr("Wrong choice");
-  }
-  return choice_ok;
-}
-
-void simple_wallet::list_mms_messages(const std::vector<mms::message> &messages)
-{
-  message_writer() << boost::format("%4s %-4s %-30s %-21s %7s %3s %-15s %-40s") % tr("Id") % tr("I/O") % tr("Authorized Signer")
-          % tr("Message Type") % tr("Height") % tr("R") % tr("Message State") % tr("Since");
-  mms::message_store& ms = m_wallet->get_message_store();
-  uint64_t now = (uint64_t)time(NULL);
-  for (size_t i = 0; i < messages.size(); ++i)
-  {
-    const mms::message &m = messages[i];
-    const mms::authorized_signer &signer = ms.get_signer(m.signer_index);
-    bool highlight = (m.state == mms::message_state::ready_to_send) || (m.state == mms::message_state::waiting);
-    message_writer(m.direction == mms::message_direction::out ? console_color_green : console_color_magenta, highlight) <<
-            boost::format("%4s %-4s %-30s %-21s %7s %3s %-15s %-40s") %
-            m.id %
-            ms.message_direction_to_string(m.direction) %
-            ms.signer_to_string(signer, 30) %
-            ms.message_type_to_string(m.type) %
-            m.wallet_height %
-            m.round %
-            ms.message_state_to_string(m.state) %
-            (tools::get_human_readable_timestamp(m.modified) + ", " + tools::get_human_readable_timespan(std::chrono::seconds(now - m.modified)) + tr(" ago"));
-  }
-}
-
-void simple_wallet::list_signers(const std::vector<mms::authorized_signer> &signers)
-{
-  message_writer() << boost::format("%2s %-20s %-s") % tr("#") % tr("Label") % tr("Transport Address");
-  message_writer() << boost::format("%2s %-20s %-s") % "" % tr("Auto-Config Token") % tr("XGTX Address");
-  for (size_t i = 0; i < signers.size(); ++i)
-  {
-    const mms::authorized_signer &signer = signers[i];
-    std::string label = signer.label.empty() ? tr("<not set>") : signer.label;
-    std::string monero_address;
-    if (signer.monero_address_known)
-    {
-      monero_address = get_account_address_as_str(m_wallet->nettype(), false, signer.monero_address);
-    }
-    else
-    {
-      monero_address = tr("<not set>");
-    }
-    std::string transport_address = signer.transport_address.empty() ? tr("<not set>") : signer.transport_address;
-    message_writer() << boost::format("%2s %-20s %-s") % (i + 1) % label % transport_address;
-    message_writer() << boost::format("%2s %-20s %-s") % "" % signer.auto_config_token % monero_address;
-    message_writer() << "";
-  }
-}
-
-void simple_wallet::add_signer_config_messages()
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  std::string signer_config;
-  ms.get_signer_config(signer_config);
-
-  const std::vector<mms::authorized_signer> signers = ms.get_all_signers();
-  mms::multisig_wallet_state state = get_multisig_wallet_state();
-  uint32_t num_authorized_signers = ms.get_num_authorized_signers();
-  for (uint32_t i = 1 /* without me */; i < num_authorized_signers; ++i)
-  {
-    ms.add_message(state, i, mms::message_type::signer_config, mms::message_direction::out, signer_config);
-  }
-}
-
-void simple_wallet::show_message(const mms::message &m)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  const mms::authorized_signer &signer = ms.get_signer(m.signer_index);
-  bool display_content;
-  std::string sanitized_text;
-  switch (m.type)
-  {
-  case mms::message_type::key_set:
-  case mms::message_type::additional_key_set:
-  case mms::message_type::note:
-    display_content = true;
-    sanitized_text = mms::message_store::get_sanitized_text(m.content, 1000);
-    break;
-  default:
-    display_content = false;
-  }
-  uint64_t now = (uint64_t)time(NULL);
-  message_writer() << "";
-  message_writer() << tr("Message ") << m.id;
-  message_writer() << tr("In/out: ") << ms.message_direction_to_string(m.direction);
-  message_writer() << tr("Type: ") << ms.message_type_to_string(m.type);
-  message_writer() << tr("State: ") << boost::format(tr("%s since %s, %s ago")) %
-          ms.message_state_to_string(m.state) % tools::get_human_readable_timestamp(m.modified) % tools::get_human_readable_timespan(std::chrono::seconds(now - m.modified));
-  if (m.sent == 0)
-  {
-    message_writer() << tr("Sent: Never");
-  }
-  else
-  {
-    message_writer() << boost::format(tr("Sent: %s, %s ago")) %
-            tools::get_human_readable_timestamp(m.sent) % tools::get_human_readable_timespan(std::chrono::seconds(now - m.sent));
-  }
-  message_writer() << tr("Authorized signer: ") << ms.signer_to_string(signer, 100);
-  message_writer() << tr("Content size: ") << m.content.length() << tr(" bytes");
-  message_writer() << tr("Content: ") << (display_content ? sanitized_text : tr("(binary data)"));
-
-  if (m.type == mms::message_type::note)
-  {
-    // Showing a note and read its text is "processing" it: Set the state accordingly
-    // which will also delete it from Bitmessage as a side effect
-    // (Without this little "twist" it would never change the state, and never get deleted)
-    ms.set_message_processed_or_sent(m.id);
-  }
-}
-
-void simple_wallet::ask_send_all_ready_messages()
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  std::vector<mms::message> ready_messages;
-  const std::vector<mms::message> &messages = ms.get_all_messages();
-  for (size_t i = 0; i < messages.size(); ++i)
-  {
-    const mms::message &m = messages[i];
-    if (m.state == mms::message_state::ready_to_send)
-    {
-      ready_messages.push_back(m);
-    }
-  }
-  if (ready_messages.size() != 0)
-  {
-    list_mms_messages(ready_messages);
-    bool send = ms.get_auto_send();
-    if (!send)
-    {
-      send = user_confirms(tr("Send these messages now?"));
-    }
-    if (send)
-    {
-      mms::multisig_wallet_state state = get_multisig_wallet_state();
-      for (size_t i = 0; i < ready_messages.size(); ++i)
-      {
-        ms.send_message(state, ready_messages[i].id);
-        ms.set_message_processed_or_sent(ready_messages[i].id);
-      }
-      success_msg_writer() << tr("Queued for sending.");
-    }
-  }
-}
-
-bool simple_wallet::get_message_from_arg(const std::string &arg, mms::message &m)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  bool valid_id = false;
-  uint32_t id;
-  try
-  {
-    id = (uint32_t)boost::lexical_cast<uint32_t>(arg);
-    valid_id = ms.get_message_by_id(id, m);
-  }
-  catch (const boost::bad_lexical_cast &)
-  {
-  }
-  if (!valid_id)
-  {
-    fail_msg_writer() << tr("Invalid message id");
-  }
-  return valid_id;
-}
-
-void simple_wallet::mms_init(const std::vector<std::string> &args)
-{
-  if (args.size() != 3)
-  {
-    fail_msg_writer() << tr("usage: mms init <required_signers>/<authorized_signers> <own_label> <own_transport_address>");
-    return;
-  }
-  mms::message_store& ms = m_wallet->get_message_store();
-  if (ms.get_active())
-  {
-    if (!user_confirms(tr("The MMS is already initialized. Re-initialize by deleting all signer info and messages?")))
-    {
-      return;
-    }
-  }
-  uint32_t num_required_signers;
-  uint32_t num_authorized_signers;
-  const std::string &mn = args[0];
-  std::vector<std::string> numbers;
-  boost::split(numbers, mn, boost::is_any_of("/"));
-  bool mn_ok = (numbers.size() == 2)
-               && get_number_from_arg(numbers[1], num_authorized_signers, 2, config::MULTISIG_MAX_SIGNERS)
-               && get_number_from_arg(numbers[0], num_required_signers, 1, num_authorized_signers);
-  if (!mn_ok)
-  {
-    fail_msg_writer() << tr("Error in the number of required signers and/or authorized signers");
-    return;
-  }
-  LOCK_IDLE_SCOPE();
-  ms.init(get_multisig_wallet_state(), args[1], args[2], num_authorized_signers, num_required_signers);
-}
-
-void simple_wallet::mms_info(const std::vector<std::string> &args)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  if (ms.get_active())
-  {
-    message_writer() << boost::format("The MMS is active for %s/%s multisig.")
-            % ms.get_num_required_signers() % ms.get_num_authorized_signers();
-  }
-  else
-  {
-    message_writer() << tr("The MMS is not active.");
-  }
-}
-
-void simple_wallet::mms_signer(const std::vector<std::string> &args)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  const std::vector<mms::authorized_signer> &signers = ms.get_all_signers();
-  if (args.size() == 0)
-  {
-    // Without further parameters list all defined signers
-    list_signers(signers);
-    return;
-  }
-
-  uint32_t index;
-  bool index_valid = get_number_from_arg(args[0], index, 1, ms.get_num_authorized_signers());
-  if (index_valid)
-  {
-    index--;
-  }
-  else
-  {
-    fail_msg_writer() << tr("Invalid signer number ") + args[0];
-    return;
-  }
-  if ((args.size() < 2) || (args.size() > 4))
-  {
-    fail_msg_writer() << tr("mms signer [<number> <label> [<transport_address> [<xgtx_address>]]]");
-    return;
-  }
-
-  boost::optional<string> label = args[1];
-  boost::optional<string> transport_address;
-  if (args.size() >= 3)
-  {
-    transport_address = args[2];
-  }
-  boost::optional<cryptonote::account_public_address> monero_address;
-  LOCK_IDLE_SCOPE();
-  mms::multisig_wallet_state state = get_multisig_wallet_state();
-  if (args.size() == 4)
-  {
-    cryptonote::address_parse_info info;
-    bool ok = cryptonote::get_account_address_from_str_or_url(info, m_wallet->nettype(), args[3], m_wallet->is_dns_enabled(), oa_prompter);
-    if (!ok)
-    {
-      fail_msg_writer() << tr("Invalid XGTX address");
-      return;
-    }
-    monero_address = info.address;
-    const std::vector<mms::message> &messages = ms.get_all_messages();
-    if ((messages.size() > 0) || state.multisig)
-    {
-      fail_msg_writer() << tr("Wallet state does not allow changing XGTX addresses anymore");
-      return;
-    }
-  }
-  ms.set_signer(state, index, label, transport_address, monero_address);
-}
-
-void simple_wallet::mms_list(const std::vector<std::string> &args)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  if (args.size() != 0)
-  {
-    fail_msg_writer() << tr("Usage: mms list");
-    return;
-  }
-  LOCK_IDLE_SCOPE();
-  const std::vector<mms::message> &messages = ms.get_all_messages();
-  list_mms_messages(messages);
-}
-
-void simple_wallet::mms_next(const std::vector<std::string> &args)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  if ((args.size() > 1) || ((args.size() == 1) && (args[0] != "sync")))
-  {
-    fail_msg_writer() << tr("Usage: mms next [sync]");
-    return;
-  }
-  bool avail = false;
-  std::vector<mms::processing_data> data_list;
-  bool force_sync = false;
-  uint32_t choice = 0;
-  {
-    LOCK_IDLE_SCOPE();
-    if ((args.size() == 1) && (args[0] == "sync"))
-    {
-      // Force the MMS to process any waiting sync info although on its own it would just ignore
-      // those messages because no need to process them can be seen
-      force_sync = true;
-    }
-    string wait_reason;
-    {
-      avail = ms.get_processable_messages(get_multisig_wallet_state(), force_sync, data_list, wait_reason);
-    }
-    if (avail)
-    {
-      avail = choose_mms_processing(data_list, choice);
-    }
-    else if (!wait_reason.empty())
-    {
-      message_writer() << tr("No next step: ") << wait_reason;
-    }
-  }
-  if (avail)
-  {
-    mms::processing_data data = data_list[choice];
-    bool command_successful = false;
-    switch(data.processing)
-    {
-    case mms::message_processing::prepare_multisig:
-      message_writer() << tr("prepare_multisig");
-      command_successful = prepare_multisig_main(std::vector<std::string>(), true);
-      break;
-
-    case mms::message_processing::make_multisig:
-    {
-      message_writer() << tr("make_multisig");
-      size_t number_of_key_sets = data.message_ids.size();
-      std::vector<std::string> sig_args(number_of_key_sets + 1);
-      sig_args[0] = std::to_string(ms.get_num_required_signers());
-      for (size_t i = 0; i < number_of_key_sets; ++i)
-      {
-        mms::message m = ms.get_message_by_id(data.message_ids[i]);
-        sig_args[i+1] = m.content;
-      }
-      command_successful = make_multisig_main(sig_args, true);
-      break;
-    }
-
-    case mms::message_processing::exchange_multisig_keys:
-    {
-      message_writer() << tr("exchange_multisig_keys");
-      size_t number_of_key_sets = data.message_ids.size();
-      // Other than "make_multisig" only the key sets as parameters, no num_required_signers
-      std::vector<std::string> sig_args(number_of_key_sets);
-      for (size_t i = 0; i < number_of_key_sets; ++i)
-      {
-        mms::message m = ms.get_message_by_id(data.message_ids[i]);
-        sig_args[i] = m.content;
-      }
-      // todo: update mms to enable 'key exchange force updating'
-      command_successful = exchange_multisig_keys_main(sig_args, false, true);
-      break;
-    }
-
-    case mms::message_processing::create_sync_data:
-    {
-      message_writer() << tr("export_multisig_info");
-      std::vector<std::string> export_args;
-      export_args.push_back("MMS");  // dummy filename
-      command_successful = export_multisig_main(export_args, true);
-      break;
-    }
-
-    case mms::message_processing::process_sync_data:
-    {
-      message_writer() << tr("import_multisig_info");
-      std::vector<std::string> import_args;
-      for (size_t i = 0; i < data.message_ids.size(); ++i)
-      {
-        mms::message m = ms.get_message_by_id(data.message_ids[i]);
-        import_args.push_back(m.content);
-      }
-      command_successful = import_multisig_main(import_args, true);
-      break;
-    }
-
-    case mms::message_processing::sign_tx:
-    {
-      message_writer() << tr("sign_multisig");
-      std::vector<std::string> sign_args;
-      mms::message m = ms.get_message_by_id(data.message_ids[0]);
-      sign_args.push_back(m.content);
-      command_successful = sign_multisig_main(sign_args, true);
-      break;
-    }
-
-    case mms::message_processing::submit_tx:
-    {
-      message_writer() << tr("submit_multisig");
-      std::vector<std::string> submit_args;
-      mms::message m = ms.get_message_by_id(data.message_ids[0]);
-      submit_args.push_back(m.content);
-      command_successful = submit_multisig_main(submit_args, true);
-      break;
-    }
-
-    case mms::message_processing::send_tx:
-    {
-      message_writer() << tr("Send tx");
-      mms::message m = ms.get_message_by_id(data.message_ids[0]);
-      LOCK_IDLE_SCOPE();
-      ms.add_message(get_multisig_wallet_state(), data.receiving_signer_index, m.type, mms::message_direction::out,
-                     m.content);
-      command_successful = true;
-      break;
-    }
-
-    case mms::message_processing::process_signer_config:
-    {
-      message_writer() << tr("Process signer config");
-      LOCK_IDLE_SCOPE();
-      mms::message m = ms.get_message_by_id(data.message_ids[0]);
-      mms::authorized_signer me = ms.get_signer(0);
-      mms::multisig_wallet_state state = get_multisig_wallet_state();
-      if (!me.auto_config_running)
-      {
-        // If no auto-config is running, the config sent may be unsolicited or problematic
-        // so show what arrived and ask for confirmation before taking it in
-        std::vector<mms::authorized_signer> signers;
-        ms.unpack_signer_config(state, m.content, signers);
-        list_signers(signers);
-        if (!user_confirms(tr("Replace current signer config with the one displayed above?")))
-        {
-          break;
-        }
-        if (!user_confirms_auto_config())
-        {
-          message_writer() << tr("You can use the \"mms delete\" command to delete any unwanted message");
-          break;
-        }
-      }
-      ms.process_signer_config(state, m.content);
-      ms.stop_auto_config();
-      list_signers(ms.get_all_signers());
-      command_successful = true;
-      break;
-    }
-
-    case mms::message_processing::process_auto_config_data:
-    {
-      message_writer() << tr("Process auto config data");
-      LOCK_IDLE_SCOPE();
-      for (size_t i = 0; i < data.message_ids.size(); ++i)
-      {
-        ms.process_auto_config_data_message(data.message_ids[i]);
-      }
-      ms.stop_auto_config();
-      list_signers(ms.get_all_signers());
-      add_signer_config_messages();
-      command_successful = true;
-      break;
-    }
-
-    default:
-      message_writer() << tr("Nothing ready to process");
-      break;
-    }
-
-    if (command_successful)
-    {
-      {
-        LOCK_IDLE_SCOPE();
-        ms.set_messages_processed(data);
-        ask_send_all_ready_messages();
-      }
-    }
-  }
-}
-
-void simple_wallet::mms_sync(const std::vector<std::string> &args)
-{
-  if (args.size() != 0)
-  {
-    fail_msg_writer() << tr("Usage: mms sync");
-    return;
-  }
-  // Force the start of a new sync round, for exceptional cases where something went wrong
-  // Can e.g. solve the problem "This signature was made with stale data" after trying to
-  // create 2 transactions in a row somehow
-  // Code is identical to the code for 'message_processing::create_sync_data'
-  message_writer() << tr("export_multisig_info");
-  std::vector<std::string> export_args;
-  export_args.push_back("MMS");  // dummy filename
-  export_multisig_main(export_args, true);
-  ask_send_all_ready_messages();
-}
-
-void simple_wallet::mms_transfer(const std::vector<std::string> &args)
-{
-  // It's too complicated to check any arguments here, just let 'transfer_main' do the whole job
-  transfer_main(args, true);
-}
-
-void simple_wallet::mms_delete(const std::vector<std::string> &args)
-{
-  if (args.size() != 1)
-  {
-    fail_msg_writer() << tr("Usage: mms delete (<message_id> | all)");
-    return;
-  }
-  LOCK_IDLE_SCOPE();
-  mms::message_store& ms = m_wallet->get_message_store();
-  if (args[0] == "all")
-  {
-    if (user_confirms(tr("Delete all messages?")))
-    {
-      ms.delete_all_messages();
-    }
-  }
-  else
-  {
-    mms::message m;
-    bool valid_id = get_message_from_arg(args[0], m);
-    if (valid_id)
-    {
-      // If only a single message and not all delete even if unsent / unprocessed
-      ms.delete_message(m.id);
-    }
-  }
-}
-
-void simple_wallet::mms_send(const std::vector<std::string> &args)
-{
-  if (args.size() == 0)
-  {
-    ask_send_all_ready_messages();
-    return;
-  }
-  else if (args.size() != 1)
-  {
-    fail_msg_writer() << tr("Usage: mms send [<message_id>]");
-    return;
-  }
-  LOCK_IDLE_SCOPE();
-  mms::message_store& ms = m_wallet->get_message_store();
-  mms::message m;
-  bool valid_id = get_message_from_arg(args[0], m);
-  if (valid_id)
-  {
-    ms.send_message(get_multisig_wallet_state(), m.id);
-  }
-}
-
-void simple_wallet::mms_receive(const std::vector<std::string> &args)
-{
-  if (args.size() != 0)
-  {
-    fail_msg_writer() << tr("Usage: mms receive");
-    return;
-  }
-  std::vector<mms::message> new_messages;
-  LOCK_IDLE_SCOPE();
-  mms::message_store& ms = m_wallet->get_message_store();
-  bool avail = ms.check_for_messages(get_multisig_wallet_state(), new_messages);
-  if (avail)
-  {
-    list_mms_messages(new_messages);
-  }
-}
-
-void simple_wallet::mms_export(const std::vector<std::string> &args)
-{
-  if (args.size() != 1)
-  {
-    fail_msg_writer() << tr("Usage: mms export <message_id>");
-    return;
-  }
-  LOCK_IDLE_SCOPE();
-  mms::message m;
-  bool valid_id = get_message_from_arg(args[0], m);
-  if (valid_id)
-  {
-    const std::string filename = "mms_message_content";
-    if (m_wallet->save_to_file(filename, m.content))
-    {
-      success_msg_writer() << tr("Message content saved to: ") << filename;
-    }
-    else
-    {
-      fail_msg_writer() << tr("Failed to save message content");
-    }
-  }
-}
-
-void simple_wallet::mms_note(const std::vector<std::string> &args)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  if (args.size() == 0)
-  {
-    LOCK_IDLE_SCOPE();
-    const std::vector<mms::message> &messages = ms.get_all_messages();
-    for (size_t i = 0; i < messages.size(); ++i)
-    {
-      const mms::message &m = messages[i];
-      if ((m.type == mms::message_type::note) && (m.state == mms::message_state::waiting))
-      {
-        show_message(m);
-      }
-    }
-    return;
-  }
-  if (args.size() < 2)
-  {
-    fail_msg_writer() << tr("Usage: mms note [<label> <text>]");
-    return;
-  }
-  uint32_t signer_index;
-  bool found = ms.get_signer_index_by_label(args[0], signer_index);
-  if (!found)
-  {
-    fail_msg_writer() << tr("No signer found with label ") << args[0];
-    return;
-  }
-  std::string note = "";
-  for (size_t n = 1; n < args.size(); ++n)
-  {
-    if (n > 1)
-    {
-      note += " ";
-    }
-    note += args[n];
-  }
-  LOCK_IDLE_SCOPE();
-  ms.add_message(get_multisig_wallet_state(), signer_index, mms::message_type::note,
-                 mms::message_direction::out, note);
-  ask_send_all_ready_messages();
-}
-
-void simple_wallet::mms_show(const std::vector<std::string> &args)
-{
-  if (args.size() != 1)
-  {
-    fail_msg_writer() << tr("Usage: mms show <message_id>");
-    return;
-  }
-  LOCK_IDLE_SCOPE();
-  mms::message m;
-  bool valid_id = get_message_from_arg(args[0], m);
-  if (valid_id)
-  {
-    show_message(m);
-  }
-}
-
-void simple_wallet::mms_set(const std::vector<std::string> &args)
-{
-  bool set = args.size() == 2;
-  bool query = args.size() == 1;
-  if (!set && !query)
-  {
-    fail_msg_writer() << tr("Usage: mms set <option_name> [<option_value>]");
-    return;
-  }
-  mms::message_store& ms = m_wallet->get_message_store();
-  LOCK_IDLE_SCOPE();
-  if (args[0] == "auto-send")
-  {
-    if (set)
-    {
-      bool result;
-      bool ok = parse_bool(args[1], result);
-      if (ok)
-      {
-        ms.set_auto_send(result);
-      }
-      else
-      {
-        fail_msg_writer() << tr("Wrong option value");
-      }
-    }
-    else
-    {
-      message_writer() << (ms.get_auto_send() ? tr("Auto-send is on") : tr("Auto-send is off"));
-    }
-  }
-  else
-  {
-    fail_msg_writer() << tr("Unknown option");
-  }
-}
-
-void simple_wallet::mms_help(const std::vector<std::string> &args)
-{
-  if (args.size() > 1)
-  {
-    fail_msg_writer() << tr("Usage: help mms [<subcommand>]");
-    return;
-  }
-  std::vector<std::string> help_args;
-  help_args.push_back("mms");
-  if (args.size() == 1)
-  {
-    help_args.push_back(args[0]);
-  }
-  help(help_args);
-}
-
-void simple_wallet::mms_send_signer_config(const std::vector<std::string> &args)
-{
-  if (args.size() != 0)
-  {
-    fail_msg_writer() << tr("Usage: mms send_signer_config");
-    return;
-  }
-  mms::message_store& ms = m_wallet->get_message_store();
-  if (!ms.signer_config_complete())
-  {
-    fail_msg_writer() << tr("Signer config not yet complete");
-    return;
-  }
-  LOCK_IDLE_SCOPE();
-  add_signer_config_messages();
-  ask_send_all_ready_messages();
-}
-
-void simple_wallet::mms_start_auto_config(const std::vector<std::string> &args)
-{
-  mms::message_store& ms = m_wallet->get_message_store();
-  uint32_t other_signers = ms.get_num_authorized_signers() - 1;
-  size_t args_size = args.size();
-  if ((args_size != 0) && (args_size != other_signers))
-  {
-    fail_msg_writer() << tr("Usage: mms start_auto_config [<label> <label> ...]");
-    return;
-  }
-  if ((args_size == 0) && !ms.signer_labels_complete())
-  {
-    fail_msg_writer() << tr("There are signers without a label set. Complete labels before auto-config or specify them as parameters here.");
-    return;
-  }
-  mms::authorized_signer me = ms.get_signer(0);
-  if (me.auto_config_running)
-  {
-    if (!user_confirms(tr("Auto-config is already running. Cancel and restart?")))
-    {
-      return;
-    }
-  }
-  LOCK_IDLE_SCOPE();
-  mms::multisig_wallet_state state = get_multisig_wallet_state();
-  if (args_size != 0)
-  {
-    // Set (or overwrite) all the labels except "me" from the arguments
-    for (uint32_t i = 1; i < (other_signers + 1); ++i)
-    {
-      ms.set_signer(state, i, args[i - 1], boost::none, boost::none);
-    }
-  }
-  ms.start_auto_config(state);
-  // List the signers to show the generated auto-config tokens
-  list_signers(ms.get_all_signers());
-}
-
-void simple_wallet::mms_config_checksum(const std::vector<std::string> &args)
-{
-  if (args.size() != 0)
-  {
-    fail_msg_writer() << tr("Usage: mms config_checksum");
-    return;
-  }
-  mms::message_store& ms = m_wallet->get_message_store();
-  LOCK_IDLE_SCOPE();
-  message_writer() << ms.get_config_checksum();
-}
-
-void simple_wallet::mms_stop_auto_config(const std::vector<std::string> &args)
-{
-  if (args.size() != 0)
-  {
-    fail_msg_writer() << tr("Usage: mms stop_auto_config");
-    return;
-  }
-  if (!user_confirms(tr("Delete any auto-config tokens and stop auto-config?")))
-  {
-    return;
-  }
-  mms::message_store& ms = m_wallet->get_message_store();
-  LOCK_IDLE_SCOPE();
-  ms.stop_auto_config();
-}
-
-void simple_wallet::mms_auto_config(const std::vector<std::string> &args)
-{
-  if (args.size() != 1)
-  {
-    fail_msg_writer() << tr("Usage: mms auto_config <auto_config_token>");
-    return;
-  }
-  mms::message_store& ms = m_wallet->get_message_store();
-  std::string adjusted_token;
-  if (!ms.check_auto_config_token(args[0], adjusted_token))
-  {
-    fail_msg_writer() << tr("Invalid auto-config token");
-    return;
-  }
-  if (!user_confirms_auto_config())
-  {
-    return;
-  }
-  mms::authorized_signer me = ms.get_signer(0);
-  if (me.auto_config_running)
-  {
-    if (!user_confirms(tr("Auto-config already running. Cancel and restart?")))
-    {
-      return;
-    }
-  }
-  LOCK_IDLE_SCOPE();
-  ms.add_auto_config_data_message(get_multisig_wallet_state(), adjusted_token);
-  ask_send_all_ready_messages();
-}
-
-bool simple_wallet::mms(const std::vector<std::string> &args)
-{
-  CHECK_MULTISIG_ENABLED();
-  try
-  {
-    m_wallet->get_multisig_wallet_state();
-  }
-  catch(const std::exception &e)
-  {
-    fail_msg_writer() << tr("MMS not available in this wallet");
-    return true;
-  }
-
-  try
-  {
-    mms::message_store& ms = m_wallet->get_message_store();
-    if (args.size() == 0)
-    {
-      mms_info(args);
-      return true;
-    }
-
-    const std::string &sub_command = args[0];
-    std::vector<std::string> mms_args = args;
-    mms_args.erase(mms_args.begin());
-
-    if (sub_command == "init")
-    {
-      mms_init(mms_args);
-      return true;
-    }
-    if (!ms.get_active())
-    {
-      fail_msg_writer() << tr("The MMS is not active. Activate using the \"mms init\" command");
-      return true;
-    }
-    else if (sub_command == "info")
-    {
-      mms_info(mms_args);
-    }
-    else if (sub_command == "signer")
-    {
-      mms_signer(mms_args);
-    }
-    else if (sub_command == "list")
-    {
-      mms_list(mms_args);
-    }
-    else if (sub_command == "next")
-    {
-      mms_next(mms_args);
-    }
-    else if (sub_command == "sync")
-    {
-      mms_sync(mms_args);
-    }
-    else if (sub_command == "transfer")
-    {
-      mms_transfer(mms_args);
-    }
-    else if (sub_command == "delete")
-    {
-      mms_delete(mms_args);
-    }
-    else if (sub_command == "send")
-    {
-      mms_send(mms_args);
-    }
-    else if (sub_command == "receive")
-    {
-      mms_receive(mms_args);
-    }
-    else if (sub_command == "export")
-    {
-      mms_export(mms_args);
-    }
-    else if (sub_command == "note")
-    {
-      mms_note(mms_args);
-    }
-    else if (sub_command == "show")
-    {
-      mms_show(mms_args);
-    }
-    else if (sub_command == "set")
-    {
-      mms_set(mms_args);
-    }
-    else if (sub_command == "help")
-    {
-      mms_help(mms_args);
-    }
-    else if (sub_command == "send_signer_config")
-    {
-      mms_send_signer_config(mms_args);
-    }
-    else if (sub_command == "start_auto_config")
-    {
-      mms_start_auto_config(mms_args);
-    }
-    else if (sub_command == "config_checksum")
-    {
-      mms_config_checksum(mms_args);
-    }
-    else if (sub_command == "stop_auto_config")
-    {
-      mms_stop_auto_config(mms_args);
-    }
-    else if (sub_command == "auto_config")
-    {
-      mms_auto_config(mms_args);
-    }
-    else
-    {
-      fail_msg_writer() << tr("Invalid MMS subcommand");
-    }
-  }
-  catch (const tools::error::no_connection_to_daemon &e)
-  {
-    fail_msg_writer() << tr("Error in MMS command: ") << e.what() << " " << e.request();
-  }
-  catch (const std::exception &e)
-  {
-    fail_msg_writer() << tr("Error in MMS command: ") << e.what();
-    PRINT_USAGE(USAGE_MMS);
-    return true;
-  }
-  return true;
-}
-// End MMS ------------------------------------------------------------------------------------------------
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éí×¹ï”èµ©hºÚn¶X§zÍKËÈÛÜ\šYÚ
+ÊHŒMLŒH[Û™\›È›Ú™XÝ‹ËÈ‹ËÈ[šYÚÈ™\Ù\™Y‚‹ËÈ‹ËÈ™Y\ÝšX][Ûˆ[™\ÙH[ˆÛÝ\˜ÙH[™š[˜\žH›Ü›\ËÚ]ÜˆÚ]Ý][ÙYšXØ][Û‹\™B‹ËÈ\›Z]Y›ÝšYY]H›ÛÝÚ[™ÈÛÛ™][ÛœÈ\™HY]‚‹ËÈ‹ËÈKˆ™Y\ÝšX][ÛœÈÙˆÛÝ\˜ÙHÛÙH]\Ý™]Z[ˆHX›Ý™HÛÜ\šYÚ›ÝXÙK\È\ÝÙ‚‹ËÈÛÛ™][ÛœÈ[™H›ÛÝÚ[™È\ØÛZ[Y\‹‚‹ËÈ‹ËÈ‹ˆ™Y\ÝšX][ÛœÈ[ˆš[˜\žH›Ü›H]\Ý™\›ÙXÙHHX›Ý™HÛÜ\šYÚ›ÝXÙK\È\Ý‹ËÈÙˆÛÛ™][ÛœÈ[™H›ÛÝÚ[™È\ØÛZ[Y\ˆ[ˆHØÝ[Y[][Ûˆ[™ÛÜˆÝ\‚‹ËÈX]\šX[È›ÝšYYÚ]H\ÝšX][Û‹‚‹ËÈ‹ËÈËˆ™Z]\ˆH˜[YHÙˆHÛÜ\šYÚÛ\ˆ›ÜˆH˜[Y\ÈÙˆ]ÈÛÛšX]ÜœÈX^H™B‹ËÈ\ÙYÈ[™ÜœÙHÜˆ›Û[ÝH›ÙXÝÈ\š]™Yœ›ÛH\ÈÛÙØ\™HÚ]Ý]ÜXÚYšXÂ‹ËÈš[ÜˆÜš][ˆ\›Z\ÜÚ[Û‹‚‹ËÈ‹ËÈTÈÓÑ•ÐT‘HTÈ“Õ’QQ–HHÓÔT’QÒÓT”ÈS‘ÓÓ•’P•UÔ”ÈTÈTÈˆS‘S–B‹ËÈV‘TÔÈÔˆSTQQÐT”S•QTËSÓQS‘Ë•U“ÕSRUQËHSTQQÐT”S•QTÈÑ‚‹ËÈQTÒS•P’SUHS‘’U‘TÔÈ“ÔˆHT•PÕSTˆT”ÔÑHT‘HTÐÓRSQQˆSˆ“ÈU‘S•ÒS‹ËÈHÓÔT’QÒÓTˆÔˆÓÓ•’P•UÔ”È‘HPP“H“ÔˆS–HT‘PÕS‘T‘PÕSÒQS•S‹ËÈÔPÒPSVSTT–KÔˆÓÓ”ÑTUQS•PSSPQÑTÈ
+SÓQS‘Ë•U“ÕSRUQË‹ËÈ“ÐÕT‘SQS•ÑˆÕP”ÕUUHÓÓÑÈÔˆÑT•’PÑTÎÈÔÔÈÑˆTÑKUKÔˆ“Ñ’UÎÈÔˆ•TÒS‘TÔÂ‹ËÈS•T”•TSÓŠHÕÑU‘TˆÐUTÑQS‘ÓˆS–HSÔ–HÑˆPP’SUKÒUTˆSˆÓÓ•PÕ‹ËÈÕ’PÕPP’SUKÔˆÔ•
+SÓQS‘È‘QÓQÑSÑHÔˆÕT•ÒTÑJHT’TÒS‘ÈSˆS–HÐVHÕUÑ‚‹ËÈHTÑHÑˆTÈÓÑ•ÐT‘KU‘SˆQˆQ’TÑQÑˆHÔÔÒP’SUHÑˆÕPÒSPQÑK‚‹ËÈ‹ËÈ\ÈÙˆ\Èš[H\™HÜšYÚ[˜[HÛÜ\šYÚ
+ÊHŒL‹LŒLÈHÜž\Û›ÝH]™[Ü\œÂ‚‹ÊˆBˆ
+ˆš[HÚ[\]Ø[]˜Üˆ
+ˆˆ
+ˆœšYYˆÛÝ\˜ÙHš[H]Yš[™\ÈÚ[\WÝØ[]Û\ÜË‚ˆ
+‹Â‚‹ËÈ\ÙH›ÛÜÝš[™XÙZÛ\œÈ›Üˆ›ÝÂˆÙYš[™H“ÓÔÕÐ’S‘ÑÓÐSÔPÑRÓT”ÈBˆÚ[˜ÛYH›ÛÜÝØš[™š‚‚ˆÚ[˜ÛYHØØ[Kš‚ˆÚ[˜ÛYH[ÜÝ™X[O‚ˆÚ[˜ÛYHÜÝ™X[O‚ˆÚ[˜ÛYHœÝ™X[O‚ˆÚ[˜ÛYHÝš[™×ÝšY]Ï‚ˆÚ[˜ÛYH›ÛÜÝÛ^XØ[ØØ\Ýš‚ˆÚ[˜ÛYH›ÛÜÝÜ›ÙÜ˜[WÛÜ[ÛœËš‚ˆÚ[˜ÛYH›ÛÜÝØ[ÛÜš]KÜÝš[™Ëš‚ˆÚ[˜ÛYH›ÛÜÝÙ›Ü›X]š‚ˆÚ[˜ÛYH›ÛÜÝÜ™YÙ^š‚ˆÚ[˜ÛYH›ÛÜÝÜ˜[™ÙKØY\Ü‹Ý˜[œÙ›Ü›YYš‚ˆÚ[˜ÛYH›ÛÜÝÙš[\Þ\Ý[Kš‚ˆÚ[˜ÛYHš[˜ÛYWØ˜\ÙWÝ][Ëš‚ˆÚ[˜ÛYH˜ÛÛœÛÛWÚ[™\‹š‚ˆÚ[˜ÛYH˜ÛÛ[[Û‹ØÛÛ[X[™Û[™Kš‚ˆÚ[˜ÛYH˜ÛÛ[[Û‹Ý][š‚ˆÚ[˜ÛYH˜ÛÛ[[Û‹ÜØÛÜYÛY\ÜØYÙWÝÜš]\‹š‚ˆÚ[˜ÛYHœÚ[\]Ø[]š‚ˆÚ[˜ÛYH˜Üž\Û›ÝWØ˜\ÚXËØÜž\Û›ÝWÙ›Ü›X]Ý][Ëš‚ˆÚ[˜ÛYHœÝÜ˜YÙ\ËÚØXœÝ˜XÝÚ[›ÚÙKš‚ˆÚ[˜ÛYHœœËØÛÜ™WÜœ×ÜÙ\™\—ØÛÛ[X[™×ÙYœËš‚ˆÚ[˜ÛYH›[™[[ÛšXÜËÙ[XÝ[K]ÛÜ™Ëš‚ˆÚ[˜ÛYH›][\ÚYËÛ][\ÚYËš‚ˆÚ[˜ÛYHØ[]ÝØ[]Ø\™ÜËš‚ˆÚ[˜ÛYHØ[]Ù™YWÜš[Üš]Kš‚ˆÚ[˜ÛYH™\œÚ[Û‹š‚ˆÚ[˜ÛYHÝ^Ù\‚ˆÚ[˜ÛYHØ[]ÛY\ÜØYÙWÜÝÜ™Kš‚ˆÚ[˜ÛYH”\ÛÙKš‚‚ˆÚY™YˆÒSŒÌ‚ˆÚ[˜ÛYH›ÛÜÝÛØØ[Kš‚ˆÚ[˜ÛYH˜Ûš‚ˆÙ[™Y‚‚ˆÚY™YˆU‘WÔ‘PQS‘BˆÚ[˜ÛYHœ™XY[™WØY™™\‹š‚ˆÙ[™Y‚‚\Ú[™È˜[Y\ÜXÙHÝÂ\Ú[™È˜[Y\ÜXÙH\YNÂ\Ú[™È˜[Y\ÜXÙHÜž\Û›ÝNÂ\Ú[™È›ÛÜÝŽ›^XØ[ØØ\ÝÂ›˜[Y\ÜXÙHÈH›ÛÜÝŽœ›ÙÜ˜[WÛÜ[ÛœÎÂ\YYˆÜž\Û›ÝNŽœÚ[\WÝØ[]ÝÎÂ\Ú[™ÈÛÛÎŽ™™YWÜš[Üš]NÂ‚ˆÝ[™YˆSÓ‘T“×ÑQUSÓÑ×ÐÐUQÓÔ–BˆÙYš[™HSÓ‘T“×ÑQUSÓÑ×ÐÐUQÓÔ–HØ[]œÚ[\]Ø[]‚‚ˆÙYš[™HVS‘QÓÑÔ×Ñ’SHØ[]Ù]Z[Ë›ÙÈ‚‚ˆÙYš[™HÓÐQÑWÕÐT“—Õ‘TÒÓ
+Ì
+ˆÈQ‘’PÕSWÕT‘ÑUÕŒŠHËÈÌ^\Â‚ˆÙYš[™HÐÒ×ÒQWÔÐÓÔJ
+Hˆ›ÛÛ]]×Ü™Yœ™\ÚÙ[˜X›YHWØ]]×Ü™Yœ™\ÚÙ[˜X›Y›ØY
+ÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÈˆWØ]]×Ü™Yœ™\ÚÙ[˜X›YœÝÜ™J˜[ÙKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÈˆÊˆÝÜ[žH˜XÚÙÜ›Ý[™™Yœ™\Ú[™Ý\ˆ›ØÙ\ÜÙ\Ë[™ZÙHÝ™\ˆ
+‹ÈˆWÝØ[]OœÝÜ
+
+NÈˆ›ÛÜÝŽ[š\]YWÛØÚÏ›ÛÜÝŽ›]]^ˆØÚÊWÚYWÛ]]^
+NÈˆWÚYWØÛÛ™››ÝYžWØ[
+
+NÈˆÛÛœÝ\YNŽœØÛÜWÙÝX\™ØÛÜWÙ^]Ú[™\ŠÉ—J
+^ÈˆÊˆWÚYWÛ]]^\ÈÝ[ØÚÙY\™H
+‹ÈˆWØ]]×Ü™Yœ™\ÚÙ[˜X›YœÝÜ™J]]×Ü™Yœ™\ÚÙ[˜X›YÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÈˆWÚYWØÛÛ™››ÝYžWÛÛ™J
+NÈˆJB‚ˆÙYš[™HÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+ÛÙJHˆÐÒ×ÒQWÔÐÓÔJ
+NÈˆ›ÛÜÝŽ›Ü[Û˜[ÛÛÎŽœ\ÜÝÛÜ™ØÛÛZ[™\ˆÙØÛÛZ[™\ˆH›ÛÜÝŽ››Û™NÈˆYˆ
+WÝØ[]O˜\Ú×Ü\ÜÝÛÜ™
+
+H	‰ˆJÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+JJHÈÛÙNÈHˆÛÛÎŽØ[]ÚÙ^\×Ý[›ØÚÙ\ˆ[›ØÚÙ\Š
+›WÝØ[]ÙØÛÛZ[™\ˆÈ	œÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+Hˆ[ŠNÂ‚ˆÙYš[™HÐÓÔQÕÐSUÕS“ÐÒÊ
+HÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+™]\›ˆYNÊB‚ˆÙYš[™H’S•ÕTÐQÑJ\ØYÙWÚ[
+H˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š\ØYÙNˆ	\ÈŠJH	H\ØYÙWÚ[Â‚ˆÙYš[™HÓ‘×ÔVSQS•ÒQÔÕTÔ•ÐÒPÒÊ
+HˆÈÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜŽˆÛ™È^[Y[QÈ\™HØœÛÛ]KˆŠNÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“Û™È^[Y[QÈÙ\™H›Ý[˜Üž\YÛˆH›ØÚØÚZ[ˆ[™ÛÝ[\›H[Ý\ˆš]˜XÞKˆŠNÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’YˆH\H[ÝIÜ™HÙ[™[™ÈÈÝ[™\]Z\™\ÈHÛ™È^[Y[QX\ÙH›ÝYžH[KˆŠNÈˆ™]\›ˆYNÈˆHÚ[J
+B‚ˆÙYš[™H‘Q”‘TÒÔT’SÑLËÈÙXÛÛ™Â‚ˆÙYš[™HPVÓS‘U×ÐQ‘TÔÑTÈMLÍ‚‚ˆÙYš[™HÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+HˆÈˆÈˆYˆ
+[WÝØ[]Oš\×Û][\ÚY×Ù[˜X›Y
+
+JHˆÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈ\È\ØX›YˆŠNÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈ\È[ˆ^\š[Y[[™X]\™H[™X^H]™HYÜËˆ[™ÜÈ]ÛÝ[ÛÈÜ›Û™È[˜ÛYNˆ[™ÈÙ[ÈH][\ÚYÈØ[]Ø[‰Ý™HÜ[][Ø[ˆÛ›H™HÜ[Ú]H\XÚ\][ÛˆÙˆHX[XÚ[Ý\ÈÜ›Ý\Y[X™\‹ÜˆØ[ˆ™HÝÛ[ˆžHHX[XÚ[Ý\ÈÜ›Ý\Y[X™\‹ˆŠNÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ–[ÝHØ[ˆ[˜X›H]Ú]ˆŠNÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠˆÙ][˜X›K[][\ÚYËY^\š[Y[[HŠNÈˆ™]\›ˆ˜[ÙNÈˆHˆHÚ[J
+B‚ˆÙYš[™HÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê\ÙÊHˆÈˆÈˆYˆ
+WÝØ[]Oš\×Ø˜XÚÙÜ›Ý[™ÝØ[]
+
+HWÝØ[]Oš\×Ø˜XÚÙÜ›Ý[™ÜÞ[˜Ú[™Ê
+JHˆÈˆÝŽœÝš[™È\HHWÝØ[]Oš\×Ø˜XÚÙÜ›Ý[™ÝØ[]
+
+HÈ˜˜XÚÙÜ›Ý[™Ø[]ˆˆ˜˜XÚÙÜ›Ý[™Þ[˜Ú[™ÈØ[]ŽÈˆ˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š‰\È	\ÈŠJH	H\H	H\ÙÎÈˆ™]\›ˆ˜[ÙNÈˆHˆHÚ[H
+
+B‚›˜[Y\ÜXÙBžÂˆÛÛœÝ^ˆÝŽ˜\œ˜^OÝŽœÝš[™×ÝšY]ËOˆ[ÝÙYÜš[Üš]WÜÝš[™ÜÈHÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ™™YWÜš[Üš]WÜÝš[™ÜÎÂˆÛÛœÝ]]È\™×ÝØ[]Ùš[HHØ[]Ø\™ÜÎŽ˜\™×ÝØ[]Ùš[J
+NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÝØ[]Ù\ˆHÈØ[]Y\ˆ‹ÝÎŽŠ‘\™XÝÜžHÈÛÚÈ›Üˆ[™Ø]™HØ[]š[\ËˆH]]\Ý™HXœÛÛ]H[™Ú[Ù]YÛ›Ü™YYˆHØ[]š[H\È[ÛÈÜXÚYšYYžH]ÈXœÛÛ]H]ˆŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÙÙ[™\˜]WÛ™]×ÝØ[]HÈ™Ù[™\˜]K[™]Ë]Ø[]‹ÝÎŽŠ‘Ù[™\˜]H™]ÈØ[][™Ø]™H]È\™ÏˆŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÙÙ[™\˜]WÙœ›ÛWÙ]šXÙHHÈ™Ù[™\˜]KYœ›ÛKY]šXÙH‹ÝÎŽŠ‘Ù[™\˜]H™]ÈØ[]œ›ÛH]šXÙH[™Ø]™H]È\™ÏˆŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÙÙ[™\˜]WÙœ›ÛWÝšY]×ÚÙ^HHÈ™Ù[™\˜]KYœ›ÛK]šY]ËZÙ^H‹ÝÎŽŠ‘Ù[™\˜]H[˜ÛÛZ[™Ë[Û›HØ[]œ›ÛHšY]ÈÙ^HŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÙÙ[™\˜]WÙœ›ÛWÜÜ[™ÚÙ^HHÈ™Ù[™\˜]KYœ›ÛK\Ü[™ZÙ^H‹ÝÎŽŠ‘Ù[™\˜]H]\›Z[š\ÝXÈØ[]œ›ÛHÜ[™Ù^HŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÙÙ[™\˜]WÙœ›ÛWÚÙ^\ÈHÈ™Ù[™\˜]KYœ›ÛKZÙ^\È‹ÝÎŽŠ‘Ù[™\˜]HØ[]œ›ÛHš]˜]HÙ^\ÈŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÙÙ[™\˜]WÙœ›ÛWÛ][\ÚY×ÚÙ^\ÈHÈ™Ù[™\˜]KYœ›ÛK[][\ÚYËZÙ^\È‹ÝÎŽŠ‘Ù[™\˜]HHX\Ý\ˆØ[]œ›ÛH][\ÚYÈØ[]Ù^\ÈŠKˆŸNÂˆÛÛœÝ]]È\™×ÙÙ[™\˜]WÙœ›ÛWÚœÛÛˆHØ[]Ø\™ÜÎŽ˜\™×ÙÙ[™\˜]WÙœ›ÛWÚœÛÛŠ
+NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×Û[™[[ÛšX×Û[™ÝXYÙHHÈ›[™[[ÛšXË[[™ÝXYÙH‹ÝÎŽŠ“[™ÝXYÙH›Üˆ[™[[ÛšXÈŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×Ù[XÝ[WÜÙYYHÈ™[XÝ[K\ÙYY‹ÝÎŽŠ”ÜXÚYžH[XÝ[HÙYY›ÜˆØ[]™XÛÝ™\žKØÜ™X][ÛˆŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\Ü›ÛÛˆ\™×Ü™\ÝÜ™WÙ]\›Z[š\ÝX×ÝØ[]HÈœ™\ÝÜ™KY]\›Z[š\ÝXË]Ø[]‹ÝÎŽŠ”™XÛÝ™\ˆØ[]\Ú[™È[XÝ[K\Ý[H[™[[ÛšXÈÙYYŠK˜[Ù_NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\Ü›ÛÛˆ\™×Ü™\ÝÜ™WÙœ›ÛWÜÙYYHÈœ™\ÝÜ™KYœ›ÛK\ÙYY‹ÝÎŽŠ˜[X\È›ÜˆK\™\ÝÜ™KY]\›Z[š\ÝXË]Ø[]ŠK˜[Ù_NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\Ü›ÛÛˆ\™×Ü™\ÝÜ™WÛ][\ÚY×ÝØ[]HÈœ™\ÝÜ™K[][\ÚYË]Ø[]‹ÝÎŽŠ”™XÛÝ™\ˆ][\ÚYÈØ[]\Ú[™È[XÝ[K\Ý[H[™[[ÛšXÈÙYYŠK˜[Ù_NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\Ü›ÛÛˆ\™×Û›Û—Ù]\›Z[š\ÝXÈHÈ››Û‹Y]\›Z[š\ÝXÈ‹ÝÎŽŠ‘Ù[™\˜]H›Û‹Y]\›Z[š\ÝXÈšY]È[™Ü[™Ù^\ÈŠK˜[Ù_NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜZ[Ýˆ\™×Ü™\ÝÜ™WÚZYÚHÈœ™\ÝÜ™KZZYÚ‹ÝÎŽŠ”™\ÝÜ™Hœ›ÛHÜXÚYšXÈ›ØÚØÚZ[ˆZYÚŠKNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×Ü™\ÝÜ™WÙ]HHÈœ™\ÝÜ™KY]H‹ÝÎŽŠ”™\ÝÜ™Hœ›ÛH\Ý[X]Y›ØÚØÚZ[ˆZYÚÛˆÜXÚYšYY]HŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\Ü›ÛÛˆ\™×Ù×Û›ÝÜ™[^HHÈ™Ë[›Ý\™[^H‹ÝÎŽŠ•H™]ÛHÜ™X]Y˜[œØXÝ[ÛˆÚ[›Ý™H™[^YYÈHÐSQKUSQV™]ÛÜšÈŠK˜[Ù_NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\Ü›ÛÛˆ\™×ØÜ™X]WØY™\Ü×Ùš[HHÈ˜Ü™X]KXY™\ÜËYš[H‹ÝÎŽŠÜ™X]H[ˆY™\ÜÈš[H›Üˆ™]ÈØ[]ÈŠK˜[Ù_NÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽœÝš[™Ïˆ\™×ÜÝX˜Y™\Ü×ÛÛÚØZXYHÈœÝX˜Y™\ÜË[ÛÚØZXY‹ÛÛÎŽØ[]ŽŽŠ”Ù]ÝX˜Y™\ÜÈÛÚØZXYÚ^™\ÈÈXZ›ÜŽZ[›ÜˆŠKˆŸNÂˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\Ü›ÛÛˆ\™×Ý\ÙWÙ[™Û\ÚÛ[™ÝXYÙWÛ˜[Y\ÈHÈ\ÙKY[™Û\Ú[[™ÝXYÙK[˜[Y\È‹ÝÎŽŠ‘\Ü^H[™Û\Ú[™ÝXYÙH˜[Y\ÈŠK˜[Ù_NÂ‚ˆÛÛœÝÛÛ[X[™Û[™NŽ˜\™×Ù\ØÜš\ÜÝŽ™XÝÜÝŽœÝš[™Ïˆˆ\™×ØÛÛ[X[™HÈ˜ÛÛ[X[™‹ˆŸNÂ‚ˆÛÛœÝÚ\ŠˆTÐQÑWÔÕT•ÓRS’S‘ÊœÝ\ÛZ[š[™ÈÏ[X™\—ÛÙ—Ý™XYÏ—HØ™×ÛZ[š[™×HÚYÛ›Ü™WØ˜]\žWHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÑUÑQSSÓŠœÙ]ÙY[[ÛˆÜÝ–ÎÜ—HÝ\ÝY[\ÝY\ËZ\Ë\›Ø˜X›KXK\ÜK[›ÙWHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÒÕ×ÐSSÑJ˜˜[[˜ÙHÙ]Z[HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒSÓÓRS‘×ÕS”Ñ‘T”Êš[˜ÛÛZ[™×Ý˜[œÙ™\œÈØ]˜Z[X›_[˜]˜Z[X›WHÝ™\˜›ÜÙWHÝ\Ù\×HÚ[™^OŒO–ËŒ–Ë‹‹—WWHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔVSQS•Êœ^[Y[ÈQÌOˆÏQÌˆ‹‹ˆQÓ—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔVSQS•ÒQ
+œ^[Y[ÚYŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÕS”Ñ‘TŠ˜[œÙ™\ˆÚ[™^OŒO–ËŒ‹‹‹—WHÏš[Üš]O—HÏš[™×ÜÚ^™O—H
+T’OˆY™\ÜÏˆ[[Ý[ŠHÜÝX˜XÝ™YYœ›ÛOO–ËO‹[‹‹—WHÏ^[Y[ÚY—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÕÑQTÐS
+œÝÙY\Ø[Ú[™^OŒO–ËŒ‹‹‹—H[™^X[HÏš[Üš]O—HÏš[™×ÜÚ^™O—HÛÝ]]ÏO—HY™\ÜÏˆÏ^[Y[ÚY
+ØœÛÛ]JO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÕÑQTÐPÐÓÕS•
+œÝÙY\ØXØÛÝ[XØÛÝ[ˆÚ[™^OŒO–ËŒ‹‹‹—H[™^X[HÏš[Üš]O—HÏš[™×ÜÚ^™O—HÛÝ]]ÏO—HY™\ÜÏˆÏ^[Y[ÚY
+ØœÛÛ]JO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÕÑQTÐ‘SÕÊœÝÙY\Ø™[ÝÈ[[Ý[Ý™\ÚÛˆÚ[™^OŒO–ËŒ‹‹‹—WHÏš[Üš]O—HÏš[™×ÜÚ^™O—HY™\ÜÏˆÏ^[Y[ÚY
+ØœÛÛ]JO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÕÑQTÔÒS‘ÓJœÝÙY\ÜÚ[™ÛHÏš[Üš]O—HÏš[™×ÜÚ^™O—HÛÝ]]ÏO—HÙ^WÚ[XYÙOˆY™\ÜÏˆÏ^[Y[ÚY
+ØœÛÛ]JO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÒQÓ—ÕS”Ñ‘TŠœÚYÛ—Ý˜[œÙ™\ˆÙ^ÜÜ˜]×HÏš[[˜[YO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÑUÓÑÊœÙ]ÛÙÈ]™[ŸÊËKOØ]YÛÜšY\ÏˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐPÐÓÕS•
+˜XØÛÝ[ˆ‚ˆˆXØÛÝ[™]ÈX™[^Ú]Ú]HÜXÙ\È[ÝÙY—ˆ‚ˆˆXØÛÝ[ÝÚ]Ú[™^ˆˆ‚ˆˆXØÛÝ[X™[[™^ˆX™[^Ú]Ú]HÜXÙ\È[ÝÙY—ˆ‚ˆˆXØÛÝ[YÈY×Û˜[YOˆXØÛÝ[Ú[™^ÌOˆÏXØÛÝ[Ú[™^Ìˆ‹‹—Wˆ‚ˆˆXØÛÝ[[YÈXØÛÝ[Ú[™^ÌOˆÏXØÛÝ[Ú[™^Ìˆ‹‹—Wˆ‚ˆˆXØÛÝ[Y×Ù\ØÜš\[ÛˆY×Û˜[YOˆ\ØÜš\[ÛˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐQ‘TÔÊ˜Y™\ÜÈÈ™]ÈX™[^Ú]Ú]HÜXÙ\È[ÝÙYˆ[™]È[[Ý[Ùˆ™]ÈY™\ÜÙ\Ïˆ[[™^ÛZ[ˆÏ[™^ÛX^—HX™[[™^ˆX™[^Ú]Ú]HÜXÙ\È[ÝÙYˆ]šXÙHÏ[™^—HÛ™K[Ù™ˆXØÛÝ[ˆÝX˜Y™\ÜÏ—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒS•QÔUQÐQ‘TÔÊš[YÜ˜]YØY™\ÜÈÙ]šXÙWHÏ^[Y[ÚYˆY™\ÜÏ—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐQ‘TÔ×Ð“ÓÒÊ˜Y™\Ü×Ø›ÛÚÈÊY
+Y™\ÜÏŸ[YÜ˜]YY™\ÜÏŠHÏ\ØÜš\[ÛˆÜÜÚX›HÚ]Ú]\ÜXÙ\Ï—J_
+[]H[™^ŠWHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÑUÕT’PP“JœÙ]Ü[ÛˆÏ˜[YO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑÑUÕÒÑVJ™Ù]ÝÚÙ^HYˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÑUÕÒÑVJœÙ]ÝÚÙ^HYˆÚÙ^OˆÏÝX˜Y™\ÜÏ—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐÒPÒ×ÕÒÑVJ˜ÚXÚ×ÝÚÙ^HYˆÙ^OˆY™\ÜÏˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑÑUÕÔ“ÓÑŠ™Ù]ÝÜ›ÛÙˆYˆY™\ÜÏˆÏY\ÜØYÙO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐÒPÒ×ÕÔ“ÓÑŠ˜ÚXÚ×ÝÜ›ÛÙˆYˆY™\ÜÏˆÚYÛ˜]\™WÙš[OˆÏY\ÜØYÙO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑÑUÔÔS‘Ô“ÓÑŠ™Ù]ÜÜ[™Ü›ÛÙˆYˆÏY\ÜØYÙO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐÒPÒ×ÔÔS‘Ô“ÓÑŠ˜ÚXÚ×ÜÜ[™Ü›ÛÙˆYˆÚYÛ˜]\™WÙš[OˆÏY\ÜØYÙO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑÑUÔ‘TÑT•‘WÔ“ÓÑŠ™Ù]Ü™\Ù\™WÜ›ÛÙˆ
+[[[Ý[ŠHÏY\ÜØYÙO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐÒPÒ×Ô‘TÑT•‘WÔ“ÓÑŠ˜ÚXÚ×Ü™\Ù\™WÜ›ÛÙˆY™\ÜÏˆÚYÛ˜]\™WÙš[OˆÏY\ÜØYÙO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÒÕ×ÕS”Ñ‘T”ÊœÚÝ×Ý˜[œÙ™\œÈÚ[ŸÝ][[™[™ß˜Z[YÛÛÛÚ[˜˜\ÙWHÚ[™^OŒO–ËŒ‹‹‹—WHÏZ[—ÚZYÚˆÏX^ÚZYÚ—WHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÕS”ÔS•ÓÕUUÊ[œÜ[ÛÝ]]ÈÚ[™^OŒO–ËŒ‹‹‹—WHÏZ[—Ø[[Ý[ˆÏX^Ø[[Ý[—WHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔ‘TÐÐS—ÐÊœ™\ØØ[—Ø˜ÈÚ\™ÛÙÙY\ÚÚWHÜÝ\ÚZYÚLHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÑUÕÓ“ÕJœÙ]ÝÛ›ÝHYˆÙœ™YH^›ÝWHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑÑUÕÓ“ÕJ™Ù]ÝÛ›ÝHYˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑÑUÑTÐÔ’TSÓŠ™Ù]Ù\ØÜš\[ÛˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÑUÑTÐÔ’TSÓŠœÙ]Ù\ØÜš\[ÛˆÙœ™YH^›ÝWHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÒQÓŠœÚYÛˆÏXØÛÝ[Ú[™^‹Y™\Ü×Ú[™^—HËK\Ü[™K]šY]×Hš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÕ‘T’Q–J™\šYžHš[[˜[YOˆY™\ÜÏˆÚYÛ˜]\™OˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑVÔ•ÒÑVWÒSPQÑTÊ™^ÜÚÙ^WÚ[XYÙ\ÈØ[Hš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒSTÔ•ÒÑVWÒSPQÑTÊš[\ÜÚÙ^WÚ[XYÙ\Èš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒ×ÒÑVWÒSPQÑT×ÔÖSÊš×ÚÙ^WÚ[XYÙ\×ÜÞ[˜ÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒ×Ô‘PÓÓ“‘PÕ
+š×Ü™XÛÛ›™XÝŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑVÔ•ÓÕUUÊ™^ÜÛÝ]]ÈØ[Hš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒSTÔ•ÓÕUUÊš[\ÜÛÝ]]Èš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÒÕ×ÕS”Ñ‘TŠœÚÝ×Ý˜[œÙ™\ˆYˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓPRÑWÓUSTÒQÊ›XZÙWÛ][\ÚYÈ™\ÚÛˆÝš[™ÌOˆÏÝš[™Ï‹‹‹—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑVÒS‘ÑWÓUSTÒQ×ÒÑVTÊ™^Ú[™ÙWÛ][\ÚY×ÚÙ^\ÈÙ›Ü˜ÙK]\]K]\ÙK]Ú]XØ]][Û—HÝš[™ÏˆÏÝš[™Ï‹‹‹—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑVÔ•ÓUSTÒQ×ÒS‘“Ê™^ÜÛ][\ÚY×Ú[™›Èš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒSTÔ•ÓUSTÒQ×ÒS‘“Êš[\ÜÛ][\ÚY×Ú[™›Èš[[˜[YOˆÏš[[˜[YO‹‹‹—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÒQÓ—ÓUSTÒQÊœÚYÛ—Û][\ÚYÈš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÕP“RUÓUSTÒQÊœÝX›Z]Û][\ÚYÈš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑVÔ•ÔU×ÓUSTÒQ×Õ
+™^ÜÜ˜]×Û][\ÚY×Ýš[[˜[YOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓSTÊ›[\ÈÏÝX˜ÛÛ[X[™ˆÏÝX˜ÛÛ[X[™Ü\˜[Y]\œÏ—WHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÒS’U
+›[\È[š]™\]Z\™YÜÚYÛ™\œÏ‹Ï]]Üš^™YÜÚYÛ™\œÏˆÝÛ—ÛX™[ˆÝÛ—Ý˜[œÜÜØY™\ÜÏˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÒS‘“Ê›[\È[™›ÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÒQÓ‘TŠ›[\ÈÚYÛ™\ˆÏ[X™\ˆX™[ˆÏ˜[œÜÜØY™\ÜÏˆÏÝØY™\ÜÏ—WWHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÓTÕ
+›[\È\ÝŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×Ó‘V
+›[\È™^ÜÞ[˜×HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÖSÊ›[\ÈÞ[˜ÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÕS”Ñ‘TŠ›[\È˜[œÙ™\ˆ˜[œÙ™\—ØÛÛ[X[™Ø\™Ý[Y[ÏˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÑSUJ›[\È[]H
+Y\ÜØYÙWÚYˆ[
+HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÑS‘
+›[\ÈÙ[™ÏY\ÜØYÙWÚY—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×Ô‘PÑRU‘J›[\È™XÙZ]™HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÑVÔ•
+›[\È^ÜY\ÜØYÙWÚYˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×Ó“ÕJ›[\È›ÝHÏX™[ˆ^—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÒÕÊ›[\ÈÚÝÈY\ÜØYÙWÚYˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÑU
+›[\ÈÙ]Ü[Û—Û˜[YOˆÏÜ[Û—Ý˜[YO—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÑS‘ÔÒQÓ‘T—ÐÓÓ‘’QÊ›[\ÈÙ[™ÜÚYÛ™\—ØÛÛ™šYÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÕT•ÐUU×ÐÓÓ‘’QÊ›[\ÈÝ\Ø]]×ØÛÛ™šYÈÏX™[ˆX™[ˆ‹‹—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÐÓÓ‘’Q×ÐÒPÒÔÕSJ›[\ÈÛÛ™šY×ØÚXÚÜÝ[HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÔÕÔÐUU×ÐÓÓ‘’QÊ›[\ÈÝÜØ]]×ØÛÛ™šYÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓST×ÐUU×ÐÓÓ‘’QÊ›[\È]]×ØÛÛ™šYÈ]]×ØÛÛ™šY×ÝÚÙ[ˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔ’S•Ô’S‘Êœš[Üš[™ÈÙ^WÚ[XYÙOˆYˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÑUÔ’S‘ÊœÙ]Üš[™Èš[[˜[YOˆ
+Ù^WÚ[XYÙOˆXœÛÛ]_™[]]™H[™^ˆÏ[™^‹‹‹—H
+HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÕS”ÑUÔ’S‘Ê[œÙ]Üš[™ÈYˆ
+Ù^WÚ[XYÙOˆÏÙ^WÚ[XYÙO‹‹‹—H
+HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÐU‘WÒÓ“ÕÓ—Ô’S‘ÔÊœØ]™WÚÛ›ÝÛ—Üš[™ÜÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑ”‘QV‘J™œ™Y^™HÙ^WÚ[XYÙOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÕUÊ]ÈÙ^WÚ[XYÙOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÑ”“Ö‘SŠ™œ›Þ™[ˆÙ^WÚ[XYÙOˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓÐÒÊ›ØÚÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÓ‘UÔÕUÊ›™]ÜÝ]ÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔP“P×Ó“ÑTÊœX›X×Û›Ù\ÈŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÕÑSÓÓQJÙ[ÛÛYHŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÒÕ×ÔT—ÐÓÑJœÚÝ×Ü\—ØÛÙHÏÝX˜Y™\Ü×Ú[™^—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÕ‘T”ÒSÓŠ™\œÚ[ÛˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐÓPTŠ˜ÛX\ˆŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÒS
+š[ÏÛÛ[X[™ˆ[HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÐT“ÔÔÊ˜\›ÜÜÈÙ^]ÛÜ™ˆÏÙ^]ÛÜ™ˆ‹‹—HŠNÂˆÛÛœÝÚ\ŠˆTÐQÑWÔÐÐS—Õ
+œØØ[—ÝYˆÏYˆ‹‹—HŠNÂ‚ˆÝŽœÝš[™È[œ]Û[™JÛÛœÝÝŽœÝš[™Éˆ›Û\›ÛÛY\Û›ÈH˜[ÙJBˆÂˆUTÑWÔ‘PQS‘J
+NÂˆÝŽ˜ÛÝ]›Û\ÂˆYˆ
+Y\Û›ÊBˆÝŽ˜ÛÝ]ˆÞKÓ—HŽÂˆÝŽ˜ÛÝ]ŽˆˆÝŽ™›\ÚÂ‚ˆÝŽœÝš[™ÈYŽÂˆÚY™YˆÕÒSŒÌ‚ˆYˆHÛÛÎŽš[œ]Û[™WÝÚ[Š
+NÂˆÙ[ÙBˆÝŽ™Ù][™JÝŽ˜Ú[‹YŠNÂˆÙ[™Y‚‚ˆ™]\›ˆ\YNŽœÝš[™×ÝÛÛÎŽš[JYŠNÂˆB‚ˆ\YNŽÚ\XX›WÜÝš[™È[œ]ÜÙXÝ\™WÛ[™JÛÛœÝÚ\ˆ
+œ›Û\
+BˆÂˆUTÑWÔ‘PQS‘J
+NÂˆ]]ÈÙØÛÛZ[™\ˆHÛÛÎŽœ\ÜÝÛÜ™ØÛÛZ[™\ŽŽœ›Û\
+˜[ÙK›Û\˜[ÙJNÂˆYˆ
+\ÙØÛÛZ[™\ŠBˆÂˆQT”“ÔŠ‘˜Z[YÈ™XYÙXÝ\™H[™HŠNÂˆ™]\›ˆˆŽÂˆB‚ˆ\YNŽÚ\XX›WÜÝš[™ÈYˆHÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+NÂ‚ˆY‹š[J
+NÂˆ™]\›ˆYŽÂˆB‚ˆ›ÛÜÝŽ›Ü[Û˜[ÛÛÎŽœ\ÜÝÛÜ™ØÛÛZ[™\ˆ\ÜÝÛÜ™Ü›Û\\ŠÛÛœÝÚ\ˆ
+œ›Û\›ÛÛ™\šYžJBˆÂˆUTÑWÔ‘PQS‘J
+NÂˆ]]ÈÙØÛÛZ[™\ˆHÛÛÎŽœ\ÜÝÛÜ™ØÛÛZ[™\ŽŽœ›Û\
+™\šYžK›Û\
+NÂˆYˆ
+\ÙØÛÛZ[™\ŠBˆÂˆÛÛÎŽ™˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ™˜Z[YÈ™XY\ÜÝÛÜ™ŠNÂˆBˆ™]\›ˆÙØÛÛZ[™\ŽÂˆB‚ˆ›ÛÜÝŽ›Ü[Û˜[ÛÛÎŽœ\ÜÝÛÜ™ØÛÛZ[™\ˆY˜][Ü\ÜÝÛÜ™Ü›Û\\Š›ÛÛ™\šYžJBˆÂˆ™]\›ˆ\ÜÝÛÜ™Ü›Û\\Š™\šYžHÈÝÎŽŠ‘[\ˆH™]È\ÜÝÛÜ™›ÜˆHØ[]ŠHˆÝÎŽŠ•Ø[]\ÜÝÛÜ™ŠK™\šYžJNÂˆB‚ˆ›ÛÜÝŽ›Ü[Û˜[ÛÛÎŽœ\ÜÝÛÜ™ØÛÛZ[™\ˆ˜XÚÙÜ›Ý[™ÜÞ[˜×ØØXÚWÜ\ÜÝÛÜ™Ü›Û\\Š›ÛÛ™\šYžJBˆÂˆ™]\›ˆ\ÜÝÛÜ™Ü›Û\\Š™\šYžHÈÝÎŽŠ‘[\ˆHÝ\ÝÛH\ÜÝÛÜ™›ÜˆH˜XÚÙÜ›Ý[™Þ[˜ÈØXÚHŠHˆÝÎŽŠ˜XÚÙÜ›Ý[™Þ[˜ÈØXÚH\ÜÝÛÜ™ŠK™\šYžJNÂˆB‚ˆ[›[™HÝŽœÝš[™È[\œ™]Üœ×Ü™\ÜÛœÙJ›ÛÛÚËÛÛœÝÝŽœÝš[™ÉˆÝ]\ÊBˆÂˆÝŽœÝš[™È\œŽÂˆYˆ
+ÚÊBˆÂˆYˆ
+Ý]\ÈOHÓÔ‘WÔ”×ÔÕUT×Ð•TÖJBˆÂˆ\œˆHÝÎŽŠ™Y[[Ûˆ\È\ÞKˆX\ÙHžHYØZ[ˆ]\‹ˆŠNÂˆBˆ[ÙHYˆ
+Ý]\ÈOHÓÔ‘WÔ”×ÔÕUT×ÓÒÊBˆÂˆ\œˆHÝ]\ÎÂˆBˆBˆ[ÙBˆÂˆ\œˆHÝÎŽŠœÜÜÚX›HÜÝÛÛ›™XÝ[ÛˆÈY[[ÛˆŠNÂˆBˆ™]\›ˆ\œŽÂˆB‚ˆÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\ˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š›ÛÛÛÛÜˆH˜[ÙJBˆÂˆ™]\›ˆÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\ŠÛÛÜˆÈÛÛœÛÛWØÛÛÜ—ÙÜ™Y[ˆˆÛÛœÛÛWØÛÛÜ—ÙY˜][˜[ÙKÝŽœÝš[™Ê
+K[Ž“]™[Ž’[™›ÊNÂˆB‚ˆÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\ˆY\ÜØYÙWÝÜš]\Š\YNŽ˜ÛÛœÛÛWØÛÛÜœÈÛÛÜˆH\YNŽ˜ÛÛœÛÛWØÛÛÜ—ÙY˜][›ÛÛœšYÚH˜[ÙJBˆÂˆ™]\›ˆÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\ŠÛÛÜ‹œšYÚ
+NÂˆB‚ˆÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\ˆ˜Z[Û\Ù×ÝÜš]\Š
+BˆÂˆ™]\›ˆÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—Ü™YYKÝÎŽŠ‘\œ›ÜŽˆŠK[Ž“]™[Ž‘\œ›ÜŠNÂˆB‚ˆ›ÛÛ\œÙWØ›ÛÛ
+ÛÛœÝÝŽœÝš[™ÉˆË›ÛÛ	ˆ™\Ý[
+BˆÂˆYˆ
+ÈOHŒHˆÛÛ[X[™Û[™NŽš\×ÞY\ÊÊJBˆÂˆ™\Ý[HYNÂˆ™]\›ˆYNÂˆBˆYˆ
+ÈOHŒˆÛÛ[X[™Û[™NŽš\×Û›ÊÊJBˆÂˆ™\Ý[H˜[ÙNÂˆ™]\›ˆYNÂˆB‚ˆ›ÛÜÝŽ˜[ÛÜš]NŽš\×ÚY\]X[YÛ›Ü™WØØ\Ù^ßNÂˆYˆ
+›ÛÜÝŽ˜[ÛÜš]NŽ™\]X[ÊYH‹ËYÛ›Ü™WØØ\ÙJH›ÛÜÝŽ˜[ÛÜš]NŽ™\]X[ÊÚ[\WÝØ[]ŽŠYHŠKËYÛ›Ü™WØØ\ÙJJBˆÂˆ™\Ý[HYNÂˆ™]\›ˆYNÂˆBˆYˆ
+›ÛÜÝŽ˜[ÛÜš]NŽ™\]X[Ê™˜[ÙH‹ËYÛ›Ü™WØØ\ÙJH›ÛÜÝŽ˜[ÛÜš]NŽ™\]X[ÊÚ[\WÝØ[]ŽŠ™˜[ÙHŠKËYÛ›Ü™WØØ\ÙJJBˆÂˆ™\Ý[H˜[ÙNÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆ˜[ÙNÂˆB‚ˆ[\]H\[˜[YH‚ˆ›ÛÛ\œÙWØ›ÛÛØ[™Ý\ÙJÛÛœÝÝŽœÝš[™ÉˆËˆ[˜ÊBˆÂˆ›ÛÛŽÂˆYˆ
+\œÙWØ›ÛÛ
+ËŠJBˆÂˆ[˜ÊŠNÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠš[˜[Y\™Ý[Y[ˆ]\Ý™HZ]\ˆÌKYKÙ˜[ÙKKÛ‹Y\ËÛ›ÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆB‚ˆÛÛœÝÝXÝˆÂˆÛÛœÝÚ\ˆ
+›˜[YNÂˆÛÛÎŽØ[]ŽŽ”™Yœ™\Ú\H™Yœ™\ÚÝ\NÂˆH™Yœ™\ÚÝ\WÛ˜[Y\Ö×HBˆÂˆÈ™[‹ÛÛÎŽØ[]ŽŽ”™Yœ™\Ú[KˆÈ›Ü[Z^™KXÛÚ[˜˜\ÙH‹ÛÛÎŽØ[]ŽŽ”™Yœ™\ÚÜ[Z^™PÛÚ[˜˜\ÙHKˆÈ›Ü[Z^™YXÛÚ[˜˜\ÙH‹ÛÛÎŽØ[]ŽŽ”™Yœ™\ÚÜ[Z^™PÛÚ[˜˜\ÙHKˆÈ››ËXÛÚ[˜˜\ÙH‹ÛÛÎŽØ[]ŽŽ”™Yœ™\Ú›ÐÛÚ[˜˜\ÙHKˆÈ™Y˜][‹ÛÛÎŽØ[]ŽŽ”™Yœ™\ÚY˜][KˆNÂ‚ˆ›ÛÛ\œÙWÜ™Yœ™\ÚÝ\JÛÛœÝÝŽœÝš[™È	œËÛÛÎŽØ[]ŽŽ”™Yœ™\Ú\H	œ™Yœ™\ÚÝ\JBˆÂˆ›Üˆ
+Ú^™WÝˆHÈˆÚ^™[ÙŠ™Yœ™\ÚÝ\WÛ˜[Y\ÊHÈÚ^™[ÙŠ™Yœ™\ÚÝ\WÛ˜[Y\ÖÌJNÈ
+ÊÛŠBˆÂˆYˆ
+ÈOH™Yœ™\ÚÝ\WÛ˜[Y\ÖÛ—K›˜[YJBˆÂˆ™Yœ™\ÚÝ\HH™Yœ™\ÚÝ\WÛ˜[Y\ÖÛ—Kœ™Yœ™\ÚÝ\NÂˆ™]\›ˆYNÂˆBˆBˆ˜Z[Û\Ù×ÝÜš]\Š
+HÜž\Û›ÝNŽœÚ[\WÝØ[]ŽŠ™˜Z[YÈ\œÙH™Yœ™\Ú\HŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÝŽœÝš[™ÈÙ]Ü™Yœ™\ÚÝ\WÛ˜[YJÛÛÎŽØ[]ŽŽ”™Yœ™\Ú\H\JBˆÂˆ›Üˆ
+Ú^™WÝˆHÈˆÚ^™[ÙŠ™Yœ™\ÚÝ\WÛ˜[Y\ÊHÈÚ^™[ÙŠ™Yœ™\ÚÝ\WÛ˜[Y\ÖÌJNÈ
+ÊÛŠBˆÂˆYˆ
+\HOH™Yœ™\ÚÝ\WÛ˜[Y\ÖÛ—Kœ™Yœ™\ÚÝ\JBˆ™]\›ˆ™Yœ™\ÚÝ\WÛ˜[Y\ÖÛ—K›˜[YNÂˆBˆ™]\›ˆš[˜[YŽÂˆB‚ˆÛÛœÝÝXÝˆÂˆÛÛœÝÚ\ˆ
+›˜[YNÂˆÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜Õ\H˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\NÂˆH˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\Ö×HBˆÂˆÈ›Ù™ˆ‹ÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜ÓÙ™ˆKˆÈœ™]\ÙK]Ø[]\\ÜÝÛÜ™‹ÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜Ô™]\ÙT\ÜÝÛÜ™KˆÈ˜Ý\ÝÛKX˜XÚÙÜ›Ý[™\\ÜÝÛÜ™‹ÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜ÐÝ\ÝÛT\ÜÝÛÜ™KˆNÂ‚ˆ›ÛÛ\œÙWØ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\JÛÛœÝÝŽœÝš[™È	œËÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜Õ\H	˜˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\JBˆÂˆ›Üˆ
+Ú^™WÝˆHÈˆÚ^™[ÙŠ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÊHÈÚ^™[ÙŠ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÖÌJNÈ
+ÊÛŠBˆÂˆYˆ
+ÈOH˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÖÛ—K›˜[YJBˆÂˆ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\HH˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÖÛ—K˜˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\NÂˆ™]\›ˆYNÂˆBˆBˆ˜Z[Û\Ù×ÝÜš]\Š
+HÜž\Û›ÝNŽœÚ[\WÝØ[]ŽŠ™˜Z[YÈ\œÙH˜XÚÙÜ›Ý[™Þ[˜È\HŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÝŽœÝš[™ÈÙ]Ø˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[YJÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜Õ\H\JBˆÂˆ›Üˆ
+Ú^™WÝˆHÈˆÚ^™[ÙŠ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÊHÈÚ^™[ÙŠ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÖÌJNÈ
+ÊÛŠBˆÂˆYˆ
+\HOH˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÖÛ—K˜˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\JBˆ™]\›ˆ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[Y\ÖÛ—K›˜[YNÂˆBˆ™]\›ˆš[˜[YŽÂˆB‚ˆÝŽœÝš[™ÈÙ]Ý™\œÚ[Û—ÜÝš[™ÊZ[Ì—Ý™\œÚ[ÛŠBˆÂˆ™]\›ˆ›ÛÜÝŽ›^XØ[ØØ\ÝÝŽœÝš[™ÏŠ™\œÚ[ÛˆˆMŠH
+È‹ˆˆ
+È›ÛÜÝŽ›^XØ[ØØ\ÝÝŽœÝš[™ÏŠ™\œÚ[Ûˆ	ˆ™™™ŠNÂˆB‚ˆÝŽœÝš[™ÈØWÜ›Û\\ŠÛÛœÝÝŽœÝš[™È	\›ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜Y™\ÜÙ\Ë›ÛÛœÜÙX×Ý˜[Y
+BˆÂˆYˆ
+Y™\ÜÙ\Ë™[\J
+JBˆ™]\›ˆßNÂˆËÈ›Û\\Ù\ˆ›ÜˆÛÛ™š\›X][Û‹‚ˆËÈ[™›Ü›H\Ù\ˆÙˆ”ÔÑPÈ˜[Y][ÛˆÝ]\È\ÈÙ[‚ˆÝŽœÝš[™ÈœÜÙX×ÜÝŽÂˆYˆ
+œÜÙX×Ý˜[Y
+BˆÂˆœÜÙX×ÜÝˆHÝÎŽŠ‘”ÔÑPÈ˜[Y][Ûˆ\ÜÙYŠNÂˆBˆ[ÙBˆÂˆœÜÙX×ÜÝˆHÝÎŽŠ•ÐT“’S‘Îˆ”ÔÑPÈ˜[Y][ÛˆØ\È[œÝXØÙ\ÜÙ[\ÈY™\ÜÈX^H›Ý™HÛÜœ™XÝHŠNÂˆBˆÝŽœÝš[™ÜÝ™X[H›Û\Âˆ›Û\ÝÎŽŠ‘›ÜˆT“ˆŠH\›ˆ‹ˆœÜÙX×ÜÝˆÝŽ™[™ˆÝÎŽŠˆÕY™\ÜÈHŠHY™\ÜÙ\ÖÌBˆÝŽ™[™ˆÝÎŽŠ’\È\ÈÒÏÈŠBˆÂˆËÈ›Û\H\Ù\ˆ›ÜˆÛÛ™š\›X][ÛˆÚ]™[ˆHœÈ]Y\žH[™œÜÙXÈÝ]\ÂˆÝŽœÝš[™ÈÛÛ™š\›WÙœ×ÛÚÈH[œ]Û[™J›Û\œÝŠ
+KYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆÂˆ™]\›ˆßNÂˆBˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊÛÛ™š\›WÙœ×ÛÚÊJBˆÂˆÝŽ˜ÛÝ]ÝÎŽŠž[ÝH]™HØ[˜Ù[YH˜[œÙ™\ˆ™\]Y\ÝŠHÝŽ™[™Âˆ™]\›ˆßNÂˆBˆ™]\›ˆY™\ÜÙ\ÖÌNÂˆB‚ˆ›ÛÛ\œÙWÜÝX˜Y™\Ü×Ú[™XÙ\ÊÛÛœÝÝŽœÝš[™Éˆ\™ËÝŽœÙ]Z[Ì—Ý‰ˆÝX˜Y—Ú[™XÙ\ÊBˆÂˆÝX˜Y—Ú[™XÙ\Ë˜ÛX\Š
+NÂ‚ˆYˆ
+\™ËœÝXœÝŠŠHOHš[™^HŠBˆ™]\›ˆ˜[ÙNÂˆÝŽœÝš[™ÈÝX˜Y—Ú[™XÙ\×ÜÝ—Ý[œÜ]H\™ËœÝXœÝŠ‹\™ËœÚ^™J
+HHŠNÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆÝX˜Y—Ú[™XÙ\×ÜÝŽÂˆ›ÛÜÝŽœÜ]
+ÝX˜Y—Ú[™XÙ\×ÜÝ‹ÝX˜Y—Ú[™XÙ\×ÜÝ—Ý[œÜ]›ÛÜÝŽš\×Ø[žWÛÙŠ‹ŠJNÂ‚ˆ›Üˆ
+ÛÛœÝ]]ÉˆÝX˜Y—Ú[™^ÜÝˆˆÝX˜Y—Ú[™XÙ\×ÜÝŠBˆÂˆZ[Ì—ÝÝX˜Y—Ú[™^ÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊÝX˜Y—Ú[™^ÝX˜Y—Ú[™^ÜÝŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ™˜Z[YÈ\œÙH[™^ˆŠHÝX˜Y—Ú[™^ÜÝŽÂˆÝX˜Y—Ú[™XÙ\Ë˜ÛX\Š
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆÝX˜Y—Ú[™XÙ\Ëš[œÙ\
+ÝX˜Y—Ú[™^
+NÂˆBˆ™]\›ˆYNÂˆB‚ˆ›ÛÜÝŽ›Ü[Û˜[ÝŽœZ\Z[Ì—ÝZ[Ì—Ýˆ\œÙWÜÝX˜Y™\Ü×ÛÛÚØZXY
+ÛÛœÝÝŽœÝš[™ÉˆÝŠBˆÂˆ]]ÈˆHÛÛÎŽœ\œÙWÜÝX˜Y™\Ü×ÛÛÚØZXY
+ÝŠNÂˆYˆ
+\ŠBˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠš[˜[Y›Ü›X]›ÜˆÝX˜Y™\ÜÈÛÚØZXYÈ]\Ý™HXZ›ÜŽZ[›ÜˆŠNÂˆ™]\›ˆŽÂˆB‚ˆÝ]XÈÛÛœÝ^ˆÝŽœÝš[™×ÝšY]ÈÑ‘‘ÐT‘×ÓSQ^ÈœÝX˜XÝ™YYœ›ÛOHŸNÂ‚ˆ›ÛÛ\œÙWÜÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]Âˆ
+ˆÛÛœÝÝŽœÝš[™Éˆ\™ËˆÛÛÎŽØ[]ŽŽ[š\]YWÚ[™^ØÛÛZ[™\‰ˆÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]Ëˆ›ÛÛ	ˆÝX˜XÝÙ™YWÙœ›ÛWØ[ˆ›ÛÛ	ˆX]Ú\Âˆ
+BˆÂˆX]Ú\ÈH˜[ÙNÂˆYˆ
+X›ÛÜÝŽœÝš[™×Ü™YžØ\™ßKœÝ\×ÝÚ]
+Ñ‘‘ÐT‘×ÓSQK™]J
+JJHËÈYˆ\™ÈÙ\Û‰ÝX]Úˆ™]\›ˆYNÂˆX]Ú\ÈHYNÂ‚ˆÛÛœÝÚ\Šˆ\™×Ù[™H\™Ë˜×ÜÝŠ
+H
+È\™ËœÚ^™J
+NÂˆ›Üˆ
+ÛÛœÝÚ\ŠˆH\™Ë˜×ÜÝŠ
+H
+ÈÑ‘‘ÐT‘×ÓSQKœÚ^™J
+NÈ\™×Ù[™ÊBˆÂˆÛÛœÝÚ\Šˆ™]×ÜH[ŽÂˆÛÛœÝ[œÚYÛ™YÛ™È\ÝÚ[™^HÝÝ[
+ÛÛœÝØØ\ÝÚ\ŠŠŠ	›™]×Ü
+KL
+NÂˆYˆ
+\ÝÚ[™^OH	‰ˆ™]×ÜOH
+HËÈ[Y\šXØ[ÛÛ™\œÚ[Ûˆ˜Z[YˆÂˆYˆ
+OHÝ›˜Û\
+˜[‹ÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ\œÙHÝX˜XÝ™YYœ›ÛH\ÝŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÝX˜XÝÙ™YWÙœ›ÛWØ[HYNÂˆœ™XZÎÂˆBˆ[ÙHYˆ
+\ÝÚ[™^ˆÝŽ›[Y\šX×Û[Z]ÏZ[Ì—ÝŽŽ›X^
+
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\Ý[˜][Ûˆ[™^\ÈÛÈ\™ÙHŠHŽˆˆ\ÝÚ[™^Âˆ™]\›ˆ˜[ÙNÂˆBˆ[ÙBˆÂˆÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]Ëš[œÙ\
+\ÝÚ[™^
+NÂˆH™]×Ü
+ÈNÈËÈÚÚ\HÛÛ[XBˆBˆB‚ˆ™]\›ˆYNÂˆBˆÝ]XÈÝŽœÝš[™È™\ÛÛ™WÝØ[]Ü]
+ÛÛœÝÝŽœÝš[™È	™š[[˜[YKÛÛœÝÝŽœÝš[™È	Ø[]Ù\ŠBˆÂˆ›ÛÜÝŽ™š[\Þ\Ý[NŽœ]]
+š[[˜[YJNÂˆYˆ
+]š\×ØXœÛÛ]J
+HØ[]Ù\‹™[\J
+JH™]\›ˆš[[˜[YNÂˆYˆ
+X›ÛÜÝŽ™š[\Þ\Ý[NŽœ]
+Ø[]Ù\ŠKš\×ØXœÛÛ]J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H‹K]Ø[]Y\ˆˆŠ˜\™Ý[Y[\È›Ý[ˆXœÛÛ]H]YÛ›Üš[™È]ˆŠNÂˆ™]\›ˆš[[˜[YNÂˆBˆ™]\›ˆ
+›ÛÜÝŽ™š[\Þ\Ý[NŽœ]
+Ø[]Ù\ŠHÈ]
+KœÝš[™Ê
+NÂˆBŸHËÈ[›Ûž[[Ý\È˜[Y\ÜXÙB‚›ÚYÚ[\WÝØ[]Žš[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÛÛœÝÝŽ™^Ù\[Û—Üˆ	™K›ÛÛ\ÝYÙY[[ÛŠBžÂˆ›ÛÛØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH]\ÝYÙY[[ÛŽÂˆžBˆÂˆÝŽœ™]›Ý×Ù^Ù\[ÛŠJNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ™\™XØ]YÜœ×ØXØÙ\ÜÉŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘Y[[Ûˆ™\]Z\™\È\™XØ]Y”È^[Y[ÚXÚ\È›ÝÝ\ÜYžH\ÈØ[]ˆŠNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ››×ØÛÛ›™XÝ[Û—Ý×ÙY[[Û‰ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ››ÈÛÛ›™XÝ[ÛˆÈY[[Û‹ˆX\ÙHXZÙHÝ\™HY[[Ûˆ\È[›š[™ËˆŠNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ™Y[[Û—Ø\ÞIŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™Y[[Ûˆ\È\ÞKˆX\ÙHžHYØZ[ˆ]\‹ˆŠNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽØ[]Üœ×Ù\œ›Ü‰ˆJBˆÂˆÑ×ÑT”“ÔŠ””È\œ›ÜŽˆˆK×ÜÝš[™Ê
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ””È\œ›ÜŽˆŠHKÚ]
+
+NÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ™Ù]ÛÝ]×Ù\œ›Üˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ™˜Z[YÈÙ]˜[™ÛHÝ]]ÈÈZ^ˆŠHKÚ]
+
+NÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ››ÝÙ[›ÝYÚÝ[›ØÚÙYÛ[Û™^IˆJBˆÂˆÑ×Ô’S•Ó
+›ÛÜÝŽ™›Ü›X]
+››Ý[›ÝYÚ[Û™^HÈ˜[œÙ™\‹]˜Z[X›HÛ›H	\ËÙ[[[Ý[	\ÈŠH	Bˆš[Û[Û™^JK˜]˜Z[X›J
+JH	Bˆš[Û[Û™^JKØ[[Ý[
+
+JJNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ“›Ý[›ÝYÚ[Û™^H[ˆ[›ØÚÙY˜[[˜ÙHŠNÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ››ÝÙ[›ÝYÚÛ[Û™^IˆJBˆÂˆÑ×Ô’S•Ó
+›ÛÜÝŽ™›Ü›X]
+››Ý[›ÝYÚ[Û™^HÈ˜[œÙ™\‹]˜Z[X›HÛ›H	\ËÙ[[[Ý[	\ÈŠH	Bˆš[Û[Û™^JK˜]˜Z[X›J
+JH	Bˆš[Û[Û™^JKØ[[Ý[
+
+JJNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ“›Ý[›ÝYÚ[Û™^H[ˆ[›ØÚÙY˜[[˜ÙHŠNÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽÛ›ÝÜÜÜÚX›IˆJBˆÂˆÑ×Ô’S•Ó
+›ÛÜÝŽ™›Ü›X]
+››Ý[›ÝYÚ[Û™^HÈ˜[œÙ™\‹]˜Z[X›HÛ›H	\Ë˜[œØXÝ[Ûˆ[[Ý[	\ÈH	\È
+È	\È
+™YJHŠH	Bˆš[Û[Û™^JK˜]˜Z[X›J
+JH	Bˆš[Û[Û™^JKØ[[Ý[
+
+H
+ÈK™™YJ
+JH	Bˆš[Û[Û™^JKØ[[Ý[
+
+JH	Bˆš[Û[Û™^JK™™YJ
+JJNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ‘˜Z[YÈš[™HØ^HÈÜ™X]H˜[œØXÝ[ÛœËˆ\È\È\ÝX[HYHÈ\ÝÚXÚ\ÈÛÈÛX[]Ø[››Ý^H›Üˆ]Ù[ˆ[ˆ™Y\ËÜˆžZ[™ÈÈÙ[™[Ü™H[Û™^H[ˆH[›ØÚÙY˜[[˜ÙKÜˆ›ÝX]š[™È[›ÝYÚ›Üˆ™Y\ÈŠNÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ››ÝÙ[›ÝYÚÛÝ]×Ý×ÛZ^	ˆJBˆÂˆ]]ÈÜš]\ˆH˜Z[Û\Ù×ÝÜš]\Š
+NÂˆÜš]\ˆÝÎŽŠ››Ý[›ÝYÚÝ]]È›ÜˆÜXÚYšYYš[™ÈÚ^™HŠHˆHˆ
+K›Z^[—ØÛÝ[
+
+H
+ÈJHŽˆŽÂˆ›Üˆ
+ÝŽœZ\Z[ÝZ[ÝˆÝ]×Ù›Ü—Ø[[Ý[ˆKœØØ[WÛÝ]Ê
+JBˆÂˆÜš]\ˆ—ˆˆÝÎŽŠ›Ý]][[Ý[ŠHˆHˆš[Û[Û™^JÝ]×Ù›Ü—Ø[[Ý[™š\œÝ
+H‹ˆÝÎŽŠ™›Ý[™Ý]]ÈÈ\ÙHŠHˆHˆÝ]×Ù›Ü—Ø[[Ý[œÙXÛÛ™ÂˆBˆÜš]\ˆÝÎŽŠ”X\ÙH\ÙHÝÙY\Ý[›Z^X›KˆŠNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽÛ›ÝØÛÛœÝXÝY	ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ˜[œØXÝ[ÛˆØ\È›ÝÛÛœÝXÝYŠNÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽÜ™Z™XÝY	ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+ÝÎŽŠ˜[œØXÝ[Ûˆ	\ÈØ\È™Z™XÝYžHY[[ÛˆŠJH	HÙ]Ý˜[œØXÝ[Û—Ú\Ú
+K
+
+JJNÂˆÝŽœÝš[™È™X\ÛÛˆHKœ™X\ÛÛŠ
+NÂˆYˆ
+\™X\ÛÛ‹™[\J
+JBˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ”™X\ÛÛŽˆŠH™X\ÛÛŽÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽÜÝ[WÛÝ™\™›ÝÉˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽž™\›×Ø[[Ý[	ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ™\Ý[˜][Ûˆ[[Ý[\È™\›ÈŠNÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽž™\›×Ù\Ý[˜][Û‰ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ˜[œØXÝ[Ûˆ\È›È\Ý[˜][ÛˆŠNÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽÝÛ×ØšYÉˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ™˜Z[YÈš[™HÝZ]X›HØ^HÈÜ]˜[œØXÝ[ÛœÈŠNÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ˜[œÙ™\—Ù\œ›Ü‰ˆJBˆÂˆÑ×ÑT”“ÔŠ[šÛ›ÝÛˆ˜[œÙ™\ˆ\œ›ÜŽˆˆK×ÜÝš[™Ê
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ[šÛ›ÝÛˆ˜[œÙ™\ˆ\œ›ÜŽˆŠHKÚ]
+
+NÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ›][\ÚY×Ù^ÜÛ™YYY	ˆJBˆÂˆÑ×ÑT”“ÔŠ“][\ÚYÈ\œ›ÜŽˆˆK×ÜÝš[™Ê
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ“][\ÚYÈ\œ›ÜŽˆŠHKÚ]
+
+NÂˆØ\›—ÛÙ—ÜÜÜÚX›WØ]XÚÈH˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽØ[]Ú[\›˜[Ù\œ›Ü‰ˆJBˆÂˆÑ×ÑT”“ÔŠš[\›˜[\œ›ÜŽˆˆK×ÜÝš[™Ê
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠš[\›˜[\œ›ÜŽˆŠHKÚ]
+
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆÑ×ÑT”“ÔŠ[™^XÝY\œ›ÜŽˆˆKÚ]
+
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ[™^XÝY\œ›ÜŽˆŠHKÚ]
+
+NÂˆB‚ˆYˆ
+Ø\›—ÛÙ—ÜÜÜÚX›WØ]XÚÊBˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ•\™HØ\È[ˆ\œ›Ü‹ÚXÚÛÝ[YX[ˆH›ÙHX^H™HžZ[™ÈÈÙ][ÝHÈ™]žHÜ™X][™ÈH˜[œØXÝ[Û‹[™™\›È[ˆÛˆÚXÚÝ]]È[ÝHÝÛ‹ˆÜˆ]ÛÝ[™HH›Û˜HšYH\œ›Ü‹ˆ]X^H™HY[È\ØÛÛ›™XÝœ›ÛH\È›ÙK[™›ÝžHÈÙ[™H˜[œØXÝ[Ûˆ[[YYX][Kˆ[\›˜]]™[KÛÛ›™XÝÈ[›Ý\ˆ›ÙHÛÈHÜšYÚ[˜[›ÙHØ[››ÝÛÜœ™[]H[™›Ü›X][Û‹ˆŠNÂŸB‚›˜[Y\ÜXÙBžÂˆ›ÛÛÚXÚ×Ùš[WÛÝ™\Üš]JÛÛœÝÝŽœÝš[™È	™š[[˜[YJBˆÂˆ›ÛÜÝŽœÞ\Ý[NŽ™\œ›Ü—ØÛÙH\œ˜ÛÙNÂˆYˆ
+›ÛÜÝŽ™š[\Þ\Ý[NŽ™^\ÝÊš[[˜[YK\œ˜ÛÙJJBˆÂˆYˆ
+›ÛÜÝŽ™[™×ÝÚ]
+š[[˜[YK‹šÙ^\ÈŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+ÝÎŽŠ‘š[H	\ÈZÙ[HÝÜ™\ÈØ[]š]˜]HÙ^\ÈH\ÙHHY™™\™[š[H˜[YKˆŠJH	Hš[[˜[YNÂˆ™]\›ˆ˜[ÙNÂˆBˆ™]\›ˆÛÛ[X[™Û[™NŽš\×ÞY\Ê[œ]Û[™J
+›ÛÜÝŽ™›Ü›X]
+ÝÎŽŠ‘š[H	\È[™XYH^\ÝËˆ\™H[ÝHÝ\™H[ÝHØ[ÈÝ™\Üš]H]ÈŠJH	Hš[[˜[YJKœÝŠ
+KYJJNÂˆBˆ™]\›ˆYNÂˆB‚ˆ›ÚYš[ÜÙXÜ™]ÚÙ^JÛÛœÝÜž\ÎŽœÙXÜ™]ÚÙ^H	šÊBˆÂˆÝ]XÈÛÛœÝ^ˆÛÛœÝÚ\ˆ^×HHNŒLŒÍMÎXX˜ÙYˆŽÂˆÛÛœÝZ[Ý
+œˆH
+ÛÛœÝZ[Ý
+ŠZË™]NÂˆ›Üˆ
+Ú^™WÝHHÞˆHÚ^™[ÙŠÊNÈHÞŽÈ
+ÊÚJBˆÂˆ]Ú\Š^ÊœˆˆJNÂˆ]Ú\Š^Êœˆ	ˆMWJNÂˆ
+ÊÜŽÂˆBˆBŸB‚˜›ÛÛ\œÙWÜš[Üš]JÛÛœÝÝŽœÝš[™Éˆ\™Ë™YWÜš[Üš]Iˆš[Üš]JBžÂˆÛÛœÝ]]Èš[Üš]WÛÜ[Û˜[HÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ™œ›ÛWÜÝš[™Ê\™ÊNÂˆYˆ
+\š[Üš]WÛÜ[Û˜[š\×Ý˜[YJ
+JBˆ™]\›ˆ˜[ÙNÂˆš[Üš]HHš[Üš]WÛÜ[Û˜[˜[YJ
+NÂˆ™]\›ˆYNÂŸB‚œÝŽœÝš[™È›Ú[—Üš[Üš]WÜÝš[™ÜÊÛÛœÝÚ\ˆ
+™[[Z]\ŠBžÂˆÝŽœÝš[™ÈÎÂˆ›Üˆ
+Ú^™WÝˆHÈˆ[ÝÙYÜš[Üš]WÜÝš[™ÜËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+\Ë™[\J
+JBˆÈ
+ÏH[[Z]\ŽÂˆÈ
+ÏH[ÝÙYÜš[Üš]WÜÝš[™ÜÖÛ—NÂˆBˆ™]\›ˆÎÂŸB‚œÝŽœÝš[™ÈÚ[\WÝØ[]Ž™Ù]ØÛÛ[X[™×ÜÝŠ
+BžÂˆÝŽœÝš[™ÜÝ™X[HÜÎÂˆÜÈŠÛÛ[X[™ÎˆŠHS‘ÂˆÝŽœÝš[™È\ØYÙHHWØÛYØš[™\‹™Ù]Ý\ØYÙJ
+NÂˆ›ÛÜÝŽœ™\XÙWØ[
+\ØYÙK—ˆ‹—ˆŠNÂˆ\ØYÙKš[œÙ\
+ˆŠNÂˆÜÈ\ØYÙHS‘Âˆ™]\›ˆÜËœÝŠ
+NÂŸB‚œÝŽœÝš[™ÈÚ[\WÝØ[]Ž™Ù]ØÛÛ[X[™Ý\ØYÙJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÝŽœZ\ÝŽœÝš[™ËÝŽœÝš[™ÏˆØÝ[Y[][ÛˆHWØÛYØš[™\‹™Ù]ÙØÝ[Y[][ÛŠ\™ÜÊNÂˆÝŽœÝš[™ÜÝ™X[HÜÎÂˆYŠØÝ[Y[][Û‹™š\œÝ™[\J
+JBˆÂˆÜÈŠ•[šÛ›ÝÛˆÛÛ[X[™ˆŠH\™ÜË™œ›Û
+
+NÂˆBˆ[ÙBˆÂˆÝŽœÝš[™È\ØYÙHHØÝ[Y[][Û‹œÙXÛÛ™™[\J
+HÈ\™ÜË™œ›Û
+
+HˆØÝ[Y[][Û‹™š\œÝÂˆÝŽœÝš[™È\ØÜš\[ÛˆHØÝ[Y[][Û‹œÙXÛÛ™™[\J
+HÈØÝ[Y[][Û‹™š\œÝˆØÝ[Y[][Û‹œÙXÛÛ™Âˆ\ØYÙKš[œÙ\
+ˆŠNÂˆÜÈŠÛÛ[X[™\ØYÙNˆŠHS‘\ØYÙHS‘S‘Âˆ›ÛÜÝŽœ™\XÙWØ[
+\ØÜš\[Û‹—ˆ‹—ˆŠNÂˆ\ØÜš\[Û‹š[œÙ\
+ˆŠNÂˆÜÈŠÛÛ[X[™\ØÜš\[ÛŽˆŠHS‘\ØÜš\[ÛˆS‘ÂˆBˆ™]\›ˆÜËœÝŠ
+NÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽšY]ÚÙ^JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆËÈÛ‰ÝÙÂˆUTÑWÔ‘PQS‘J
+NÂˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂˆÜž\ÎŽœÙXÜ™]ÚÙ^HšY]ÚÙ^HHWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÚÙ^\Ê
+K›WÝšY]×ÜÙXÜ™]ÚÙ^NÂˆ›ÛÛ]˜Z[X›HHšY]ÚÙ^HOHÜž\ÎŽ›[ÜÚÙ^NÂˆYˆ
+X]˜Z[X›H	‰ˆWÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JH]˜Z[X›HHWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]Ù]šXÙJ
+K™Ù]ØØXÚYÝšY]×ÚÙ^JšY]ÚÙ^JNÂˆYˆ
+]˜Z[X›JHÂˆš[ŠœÙXÜ™]ˆŠNÂˆš[ÜÙXÜ™]ÚÙ^JšY]ÚÙ^JNÂˆ]Ú\Š	×‰ÊNÂˆH[ÙHÂˆÝŽ˜ÛÝ]œÙXÜ™]ˆÛˆ]šXÙKˆ›Ý]˜Z[X›HˆÝŽ™[™ÂˆBˆÝŽ˜ÛÝ]œX›XÎˆˆÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+WÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÚÙ^\Ê
+K›WØXØÛÝ[ØY™\ÜË›WÝšY]×ÜX›X×ÚÙ^JHÝŽ™[™Â‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÜ[™Ù^JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™\È›ÈÜ[™Ù^HŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Êš\È›ÈÜ[™Ù^HŠNÂˆËÈÛ‰ÝÙÂˆUTÑWÔ‘PQS‘J
+NÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JHÂˆÝŽ˜ÛÝ]œÙXÜ™]ˆÛˆ]šXÙKˆ›Ý]˜Z[X›HˆÝŽ™[™ÂˆH[ÙHÂˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂˆš[ŠœÙXÜ™]ˆŠNÂˆš[ÜÙXÜ™]ÚÙ^JWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÚÙ^\Ê
+K›WÜÜ[™ÜÙXÜ™]ÚÙ^JNÂˆ]Ú\Š	×‰ÊNÂˆBˆÝŽ˜ÛÝ]œX›XÎˆˆÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+WÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÚÙ^\Ê
+K›WØXØÛÝ[ØY™\ÜË›WÜÜ[™ÜX›X×ÚÙ^JHÝŽ™[™Â‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žœš[ÜÙYY
+›ÛÛ[˜Üž\Y
+BžÂˆ›ÛÛÝXØÙ\ÜÈH˜[ÙNÂˆ\YNŽÚ\XX›WÜÝš[™ÈÙYYÂ‚ˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™\È›ÈÙYYŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Êš\È›ÈÙYYŠNÂ‚ˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂˆYˆ
+\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆYˆ
+[\×ÜÝ]\Ëš\×Ü™XYJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\È][\ÚYÈ]›ÝY]š[˜[^™YŠNÂˆ™]\›ˆYNÂˆBˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™H	‰ˆ[WÝØ[]Oš\×Ù]\›Z[š\ÝXÊ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\È›Û‹Y]\›Z[š\ÝXÈ[™\È›ÈÙYYŠNÂˆ™]\›ˆYNÂˆB‚ˆ\YNŽÚ\XX›WÜÝš[™ÈÙYYÜ\ÜÎÂˆYˆ
+[˜Üž\Y
+BˆÂˆ]]ÈÙØÛÛZ[™\ˆH\ÜÝÛÜ™Ü›Û\\ŠŠ‘[\ˆÜ[Û˜[ÙYYÙ™œÙ]\ÜÜ˜\ÙK[\HÈÙYH˜]ÈÙYYŠKYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+H\ÙØÛÛZ[™\ŠBˆ™]\›ˆYNÂˆÙYYÜ\ÜÈHÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+NÂˆB‚ˆYˆ
+\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÝXØÙ\ÜÈHWÝØ[]O™Ù]Û][\ÚY×ÜÙYY
+ÙYYÙYYÜ\ÜÊNÂˆ[ÙHYˆ
+WÝØ[]Oš\×Ù]\›Z[š\ÝXÊ
+JBˆÝXØÙ\ÜÈHWÝØ[]O™Ù]ÜÙYY
+ÙYYÙYYÜ\ÜÊNÂ‚ˆYˆ
+ÝXØÙ\ÜÊHˆÂˆš[ÜÙYY
+ÙYY
+NÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ™]šY]™HÙYYŠNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙYY
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆ™]\›ˆš[ÜÙYY
+˜[ÙJNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™[˜Üž\YÜÙYY
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆ™]\›ˆš[ÜÙYY
+YJNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žœ™\ÝÜ™WÚZYÚ
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HWÝØ[]O™Ù]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+
+NÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙYYÜÙ]Û[™ÝXYÙJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\È][\ÚYÈ[™\È›ÈÙYYŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™\È›ÈÙYYŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Êš\È›ÈÙYYŠNÂ‚ˆ\YNŽÚ\XX›WÜÝš[™È\ÜÝÛÜ™ÂˆÂˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆYˆ
+[WÝØ[]Oš\×Ù]\›Z[š\ÝXÊ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\È›Û‹Y]\›Z[š\ÝXÈ[™\È›ÈÙYYŠNÂˆ™]\›ˆYNÂˆB‚ˆËÈÙH™YYH\ÜÝÛÜ™]™[ˆYˆ\ÚË\\ÜÝÛÜ™\È[œÙ]ˆYˆ
+\ÙØÛÛZ[™\ŠBˆÂˆÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ˆOH›ÛÜÝŽ››Û™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜ÛÜœ™XÝ\ÜÝÛÜ™ŠNÂˆ™]\›ˆYNÂˆBˆBˆ\ÜÝÛÜ™HÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+NÂˆB‚ˆÝŽœÝš[™È[™[[ÛšX×Û[™ÝXYÙHHÙ]Û[™[[ÛšX×Û[™ÝXYÙJ
+NÂˆYˆ
+[™[[ÛšX×Û[™ÝXYÙK™[\J
+JBˆ™]\›ˆYNÂ‚ˆWÝØ[]OœÙ]ÜÙYYÛ[™ÝXYÙJÝŽ›[Ý™J[™[[ÛšX×Û[™ÝXYÙJJNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[K\ÜÝÛÜ™
+NÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž˜Ú[™ÙWÜ\ÜÝÛÜ™
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÈˆÛÛœÝ]]ÈÜšY×ÜÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂ‚ˆYŠÜšY×ÜÙØÛÛZ[™\ˆOH›ÛÜÝŽ››Û™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ–[Ý\ˆÜšYÚ[˜[\ÜÝÛÜ™Ø\È[˜ÛÜœ™XÝˆŠNÂˆ™]\›ˆYNÂˆB‚ˆËÈ›Û\È›ÜˆH™]È\ÜÝÛÜ™\ÜÈYHÈ™\šYžHH\ÜÝÛÜ™ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHY˜][Ü\ÜÝÛÜ™Ü›Û\\ŠYJNÂˆYŠ\ÙØÛÛZ[™\ŠBˆ™]\›ˆYNÂ‚ˆžBˆÂˆWÝØ[]O˜Ú[™ÙWÜ\ÜÝÛÜ™
+WÝØ[]O™Ù]ÝØ[]Ùš[J
+KÜšY×ÜÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽØ[]ÛÙÚX×Ù\œ›Ü‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜˆÚ]Ø[]™]Üš]NˆŠHKÚ]
+
+NÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žœ^[Y[ÚY
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÓ‘×ÔVSQS•ÒQÔÕTÔ•ÐÒPÒÊ
+NÂŸB‚˜›ÛÛÚ[\WÝØ[]Žœš[Ù™YWÚ[™›ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂˆÛÛœÝ›ÛÛ\—Øž]HHWÝØ[]O\ÙWÙ›Üš×Ü[\Ê—Õ‘T”ÒSÓ—ÔT—Ð–UWÑ‘QJNÂˆÛÛœÝZ[Ý˜\ÙWÙ™YHHWÝØ[]O™Ù]Ø˜\ÙWÙ™YJ
+NÂˆÛÛœÝÚ\ˆ
+˜˜\ÙHH\—Øž]HÈ˜ž]HˆˆšÐˆŽÂˆÛÛœÝZ[Ý\XØ[ÜÚ^™HH\—Øž]HÈLˆLÎÂˆÛÛœÝZ[ÝÚ^™WÙÜ˜[[\š]HH\—Øž]HÈHˆLÂˆY\ÜØYÙWÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+ŠÝ\œ™[™YH\È	\È	\È\ˆ	\ÈŠJH	Hš[Û[Û™^J˜\ÙWÙ™YJH	HÜž\Û›ÝNŽ™Ù]Ý[š]
+Üž\Û›ÝNŽ™Ù]ÙY˜][ÙXÚ[X[ÜÚ[
+
+JH	H˜\ÙJKœÝŠ
+NÂ‚ˆÝŽ™XÝÜZ[Ýˆ™Y\ÎÂˆ›Üˆ
+ÛÛœÝ]]Èš[Üš]HˆÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ™[[\ÊBˆÂˆYˆ
+š[Üš]HOH™YWÜš[Üš]NŽ‘Y˜][
+BˆÛÛ[YNÂˆZ[Ý][HWÝØ[]O™Ù]Ù™YWÛ][\Y\Šš[Üš]JNÂˆ™Y\Ëœ\ÚØ˜XÚÊ˜\ÙWÙ™YH
+ˆ\XØ[ÜÚ^™H
+ˆ][
+NÂˆBˆÝŽ™XÝÜÝŽœZ\Z[ÝZ[Ýˆ›ØÚÜÎÂˆžBˆÂˆZ[Ý˜\ÙWÜÚ^™HH\XØ[ÜÚ^™H
+ˆÚ^™WÙÜ˜[[\š]NÂˆ›ØÚÜÈHWÝØ[]O™\Ý[X]WØ˜XÚÛÙÊ˜\ÙWÜÚ^™K˜\ÙWÜÚ^™H
+ÈÚ^™WÙÜ˜[[\š]HHK™Y\ÊNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜŽˆ˜Z[YÈ\Ý[X]H˜XÚÛÙÈ\œ˜^HÚ^™NˆŠHKÚ]
+
+NÂˆ™]\›ˆYNÂˆBˆYˆ
+›ØÚÜËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜŽˆ˜Y\Ý[X]Y˜XÚÛÙÈ\œ˜^HÚ^™HŠNÂˆ™]\›ˆYNÂˆB‚ˆ›Üˆ
+ÛÛœÝ]]Èš[Üš]HˆÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ™[[\ÊBˆÂˆYˆ
+š[Üš]HOHÛÛÎŽ™™YWÜš[Üš]NŽ‘Y˜][
+BˆÛÛ[YNÂ‚ˆÛÛœÝ]]ÈÝÙ\—Üš[Üš]HHÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ™XÜ™X\ÙJš[Üš]JNÂˆÛÛœÝ]]ÈÝÙ\—Üš[Üš]WÚ[™^HÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ˜\×Ú[YÜ˜[
+ÝÙ\—Üš[Üš]JNÂˆÛÛœÝ]]ÈÝ\œ™[Üš[Üš]WÚ[™^HÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ˜\×Ú[YÜ˜[
+š[Üš]JNÂˆZ[Ý˜›ØÚÜ×ÛÝÈH›ØÚÜÖÛÝÙ\—Üš[Üš]WÚ[™^K™š\œÝÂˆZ[Ý˜›ØÚÜ×ÚYÚH›ØÚÜÖÛÝÙ\—Üš[Üš]WÚ[™^KœÙXÛÛ™ÂˆYˆ
+˜›ØÚÜ×ÛÝÈˆ
+BˆÂˆÝŽœÝš[™È\ÙÎÂˆYˆ
+š[Üš]HOHWÝØ[]O™Ù]ÙY˜][Üš[Üš]J
+H
+WÝØ[]O™Ù]ÙY˜][Üš[Üš]J
+HOH™YWÜš[Üš]NŽ‘Y˜][	‰ˆš[Üš]HOH™YWÜš[Üš]NŽ“›Ü›X[
+JBˆ\ÙÈHŠˆ
+Ý\œ™[
+HŠNÂˆZ[ÝZ[]\×ÛÝÈH˜›ØÚÜ×ÛÝÈ
+ˆQ‘’PÕSWÕT‘ÑUÕŒˆÈŒZ[]\×ÚYÚH˜›ØÚÜ×ÚYÚ
+ˆQ‘’PÕSWÕT‘ÑUÕŒˆÈŒÂˆYˆ
+˜›ØÚÜ×ÚYÚOH˜›ØÚÜ×ÛÝÊBˆY\ÜØYÙWÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Š‰]H›ØÚÈ
+	]HZ[]\ÊH˜XÚÛÙÈ]š[Üš]H	]I\ÈŠJH	H˜›ØÚÜ×ÛÝÈ	HZ[]\×ÛÝÈ	HÝ\œ™[Üš[Üš]WÚ[™^	H\ÙÊKœÝŠ
+NÂˆ[ÙBˆY\ÜØYÙWÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Š‰]HÈ	]H›ØÚÈ
+	]HÈ	]HZ[]\ÊH˜XÚÛÙÈ]š[Üš]H	]HŠJH	H˜›ØÚÜ×ÛÝÈ	H˜›ØÚÜ×ÚYÚ	HZ[]\×ÛÝÈ	HZ[]\×ÚYÚ	HÝ\œ™[Üš[Üš]WÚ[™^
+KœÝŠ
+NÂˆBˆ[ÙBˆY\ÜØYÙWÝÜš]\Š
+HŠ“›È˜XÚÛÙÈ]š[Üš]HŠHÝ\œ™[Üš[Üš]WÚ[™^ÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žœ™\\™WÛ][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆ™\\™WÛ][\ÚY×ÛXZ[Š\™ÜË˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žœ™\\™WÛ][\ÚY×ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜË›ÛÛØ[YØžWÛ[\ÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È[™XYH][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™Ø[››Ý™HXYH][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý™HXYH][\ÚYÈŠNÂ‚ˆYŠWÝØ[]O™Ù]Û[WÝ˜[œÙ™\—Ù]Z[Ê
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È™Y[ˆ\ÙY™Y›Ü™KX\ÙH\ÙHH™]ÈØ[]ÈÜ™X]HH][\ÚYÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+™]\›ˆ˜[ÙNÊNÂ‚ˆÝŽœÝš[™È][\ÚY×Ú[™›ÈHWÝØ[]O™Ù]Û][\ÚY×Ùš\œÝÚÙ^Û\ÙÊ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H][\ÚY×Ú[™›ÎÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”Ù[™\È][\ÚYÈ[™›ÈÈ[Ý\ˆ\XÚ\[Ë[ˆ\ÙHXZÙWÛ][\ÚYÈ™\ÚÛˆ[™›ÌOˆÏ[™›Ì‹‹‹—HÚ]Ý\œÉÈ][\ÚYÈ[™›ÈŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•\È[˜ÛY\ÈH’UUHšY]ÈÙ^KÛÈ™YYÈÈ™H\ØÛÜÙYÛ›HÈ]][\ÚYÈØ[]	ÜÈ\XÚ\[ÈŠNÂ‚ˆYˆ
+Ø[YØžWÛ[\ÊBˆÂˆÙ]ÛY\ÜØYÙWÜÝÜ™J
+Kœ›ØÙ\Ü×ÝØ[]ØÜ™X]YÙ]JÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K[\ÎŽ›Y\ÜØYÙWÝ\NŽšÙ^WÜÙ]][\ÚY×Ú[™›ÊNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›XZÙWÛ][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆXZÙWÛ][\ÚY×ÛXZ[Š\™ÜË˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›XZÙWÛ][\ÚY×ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜË›ÛÛØ[YØžWÛ[\ÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È[™XYH][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™Ø[››Ý™HXYH][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý™HXYH][\ÚYÈŠNÂ‚ˆYŠWÝØ[]O™Ù]Û[WÝ˜[œÙ™\—Ù]Z[Ê
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È™Y[ˆ\ÙY™Y›Ü™KX\ÙH\ÙHH™]ÈØ[]ÈÜ™X]HH][\ÚYÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆYˆ
+\™ÜËœÚ^™J
+HŠBˆÂˆ’S•ÕTÐQÑJTÐQÑWÓPRÑWÓUSTÒQÊNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈ\œÙH™\ÚÛˆZ[Ì—Ý™\ÚÛÂˆYˆ
+\Ýš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê™\ÚÛ\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y™\ÚÛŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÛÛœÝ]]ÈÜšY×ÜÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYŠÜšY×ÜÙØÛÛZ[™\ˆOH›ÛÜÝŽ››Û™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ–[Ý\ˆÜšYÚ[˜[\ÜÝÛÜ™Ø\È[˜ÛÜœ™XÝˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂ‚ˆžBˆÂˆ]]ÈØØ[Ø\™ÜÈH\™ÜÎÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆÝŽœÝš[™È][\ÚY×Ù^˜WÚ[™›ÈHWÝØ[]O›XZÙWÛ][\ÚYÊÜšY×ÜÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+KØØ[Ø\™ÜË™\ÚÛ
+NÂˆYˆ
+[WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+Kš\×Ü™XYJBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ[›Ý\ˆÝ\\È™YYYŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H][\ÚY×Ù^˜WÚ[™›ÎÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”Ù[™\È][\ÚYÈ[™›ÈÈ[Ý\ˆ\XÚ\[Ë[ˆ\ÙH^Ú[™ÙWÛ][\ÚY×ÚÙ^\È[™›ÌOˆÏ[™›Ì‹‹‹—HÚ]Ý\œÉÈ][\ÚYÈ[™›ÈŠNÂˆYˆ
+Ø[YØžWÛ[\ÊBˆÂˆÙ]ÛY\ÜØYÙWÜÝÜ™J
+Kœ›ØÙ\Ü×ÝØ[]ØÜ™X]YÙ]JÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K[\ÎŽ›Y\ÜØYÙWÝ\NŽ˜Y][Û˜[ÚÙ^WÜÙ]][\ÚY×Ù^˜WÚ[™›ÊNÂˆBˆ™]\›ˆYNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜˆÜ™X][™È][\ÚYÎˆŠHKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜˆÜ™X][™È][\ÚYÎˆ™]ÈØ[]\È›Ý][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÝŽ×ÜÝš[™Ê\×ÜÝ]\Ë™\ÚÛ
+H‹Èˆ\×ÜÝ]\ËÝ[Šˆ][\ÚYÈY™\ÜÎˆŠBˆWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÜX›X×ØY™\Ü×ÜÝŠWÝØ[]O›™]\J
+JNÂ‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™^Ú[™ÙWÛ][\ÚY×ÚÙ^\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆ›ÛÛ›Ü˜ÙWÝ\]WÝ\ÙWÝÚ]ØØ]][ÛˆH˜[ÙNÂ‚ˆ]]ÈØØ[Ø\™ÜÈH\™ÜÎÂˆYˆ
+\™ÜËœÚ^™J
+HHH	‰ˆØØ[Ø\™ÜÖÌHOH™›Ü˜ÙK]\]K]\ÙK]Ú]XØ]][ÛˆŠBˆÂˆ›Ü˜ÙWÝ\]WÝ\ÙWÝÚ]ØØ]][ÛˆHYNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆ^Ú[™ÙWÛ][\ÚY×ÚÙ^\×ÛXZ[ŠØØ[Ø\™ÜË›Ü˜ÙWÝ\]WÝ\ÙWÝÚ]ØØ]][Û‹˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™^Ú[™ÙWÛ][\ÚY×ÚÙ^\×ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËˆÛÛœÝ›ÛÛ›Ü˜ÙWÝ\]WÝ\ÙWÝÚ]ØØ]][Û‹ˆÛÛœÝ›ÛÛØ[YØžWÛ[\ÊHÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È›Ý][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+\×ÜÝ]\Ëš\×Ü™XYJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È[™XYHš[˜[^™YŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÛÛœÝ]]ÈÜšY×ÜÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYŠÜšY×ÜÙØÛÛZ[™\ˆOH›ÛÜÝŽ››Û™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ–[Ý\ˆÜšYÚ[˜[\ÜÝÛÜ™Ø\È[˜ÛÜœ™XÝˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂ‚ˆžBˆÂˆÝŽœÝš[™È][\ÚY×Ù^˜WÚ[™›ÈHWÝØ[]O™^Ú[™ÙWÛ][\ÚY×ÚÙ^\ÊÜšY×ÜÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+K\™ÜË›Ü˜ÙWÝ\]WÝ\ÙWÝÚ]ØØ]][ÛŠNÂˆYˆ
+[WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+Kš\×Ü™XYJBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ[›Ý\ˆÝ\\È™YYYŠNÂˆY\ÜØYÙWÝÜš]\Š
+H][\ÚY×Ù^˜WÚ[™›ÎÂˆY\ÜØYÙWÝÜš]\Š
+HŠ”Ù[™\È][\ÚYÈ[™›ÈÈ[Ý\ˆ\XÚ\[Ë[ˆ\ÙH^Ú[™ÙWÛ][\ÚY×ÚÙ^\È[™›ÌOˆÏ[™›Ì‹‹‹—HÚ]Ý\œÉÈ][\ÚYÈ[™›ÈŠNÂˆYˆ
+Ø[YØžWÛ[\ÊBˆÂˆÙ]ÛY\ÜØYÙWÜÝÜ™J
+Kœ›ØÙ\Ü×ÝØ[]ØÜ™X]YÙ]JÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K[\ÎŽ›Y\ÜØYÙWÝ\NŽ˜Y][Û˜[ÚÙ^WÜÙ]][\ÚY×Ù^˜WÚ[™›ÊNÂˆBˆ™]\›ˆYNÂˆH[ÙHÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\×Û™]ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈØ[]\È™Y[ˆÝXØÙ\ÜÙ[HÜ™X]YˆÝ\œ™[Ø[]\NˆŠH\×ÜÝ]\×Û™]Ë™\ÚÛ‹Èˆ\×ÜÝ]\×Û™]ËÝ[ÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈY™\ÜÎˆŠHWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÜX›X×ØY™\Ü×ÜÝŠWÝØ[]O›™]\J
+JNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ\™›Ü›H][\ÚYÈÙ^\È^Ú[™ÙNˆŠHKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™^ÜÛ][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆ^ÜÛ][\ÚY×ÛXZ[Š\™ÜË˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™^ÜÛ][\ÚY×ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜË›ÛÛØ[YØžWÛ[\ÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È›Ý][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ëš\×Ü™XYJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\È][\ÚYÈØ[]\È›ÝY]š[˜[^™YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÑVÔ•ÓUSTÒQ×ÒS‘“ÊNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÛÛœÝÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂˆYˆ
+XØ[YØžWÛ[\È	‰ˆWÝØ[]O˜ÛÛ™š\›WÙ^ÜÛÝ™\Üš]J
+H	‰ˆXÚXÚ×Ùš[WÛÝ™\Üš]Jš[[˜[YJJBˆ™]\›ˆYNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+™]\›ˆ˜[ÙNÊNÂ‚ˆžBˆÂˆÜž\Û›ÝNŽ˜›Ø™]HÚ\\^HWÝØ[]O™^ÜÛ][\ÚYÊ
+NÂ‚ˆYˆ
+Ø[YØžWÛ[\ÊBˆÂˆÙ]ÛY\ÜØYÙWÜÝÜ™J
+Kœ›ØÙ\Ü×ÝØ[]ØÜ™X]YÙ]JÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K[\ÎŽ›Y\ÜØYÙWÝ\NŽ›][\ÚY×ÜÞ[˜×Ù]KÚ\\^
+NÂˆBˆ[ÙBˆÂˆ›ÛÛˆHWÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YKÚ\\^
+NÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØ]™Hš[HŠHš[[˜[YNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆÑ×ÑT”“ÔŠ‘\œ›Üˆ^Ü[™È][\ÚYÈ[™›ÎˆˆKÚ]
+
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›Üˆ^Ü[™È][\ÚYÈ[™›ÎˆŠHKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈ[™›È^ÜYÈŠHš[[˜[YNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žš[\ÜÛ][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆ[\ÜÛ][\ÚY×ÛXZ[Š\™ÜË˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žš[\ÜÛ][\ÚY×ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜË›ÛÛØ[YØžWÛ[\ÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂ‚ˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È›Ý][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ëš\×Ü™XYJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\È][\ÚYÈØ[]\È›ÝY]š[˜[^™YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+\™ÜËœÚ^™J
+H
+ÈH\×ÜÝ]\Ë™\ÚÛ
+BˆÂˆ’S•ÕTÐQÑJTÐQÑWÒSTÔ•ÓUSTÒQ×ÒS‘“ÊNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÝŽ™XÝÜÜž\Û›ÝNŽ˜›Ø™]Oˆ[™›ÎÂˆ›Üˆ
+Ú^™WÝˆHÈˆ\™ÜËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+Ø[YØžWÛ[\ÊBˆÂˆ[™›Ëœ\ÚØ˜XÚÊ\™ÜÖÛ—JNÂˆBˆ[ÙBˆÂˆÛÛœÝÝŽœÝš[™È	™š[[˜[YHH\™ÜÖÛ—NÂˆÝŽœÝš[™È]NÂˆ›ÛÛˆHWÝØ[]O›ØYÙœ›ÛWÙš[Jš[[˜[YK]JNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™XYš[HŠHš[[˜[YNÂˆ™]\›ˆ˜[ÙNÂˆBˆ[™›Ëœ\ÚØ˜XÚÊÝŽ›[Ý™J]JJNÂˆBˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+™]\›ˆ˜[ÙNÊNÂ‚ˆËÈ[™XY[™\œÙYXÝX[H[\ÜˆžBˆÂˆWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™JYKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÂˆÛÛœÝ\YNŽœØÛÜWÙÝX\™ØÛÜWÙ^]Ú[™\ŠÉ—J
+^ÛWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™J˜[ÙKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NßJNÂˆÚ^™WÝ—ÛÝ]]ÈHWÝØ[]Oš[\ÜÛ][\ÚYÊ[™›ÊNÂˆËÈÛX\ˆ[™H’ZYÚÙˆ‚ˆÝŽ˜ÛÝ]—ˆˆŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈ[™›È[\ÜYˆ[X™\ˆÙˆÝ]]È\]YˆŠH—ÛÝ]]ÎÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ[\Ü][\ÚYÈ[™›ÎˆŠHKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+WÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JBˆÂˆžBˆÂˆWÝØ[]Oœ™\ØØ[—ÜÜ[
+
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ‘˜Z[YÈ\]HÜ[Ý]\ÈY\ˆ[\Ü[™È][\ÚYÈ[™›ÎˆŠHKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ[ÙBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•[\ÝYY[[Û‹Ü[Ý]\ÈX^H™H[˜ÛÜœ™XÝˆ\ÙHH\ÝYY[[Ûˆ[™[ˆœ™\ØØ[—ÜÜ[ˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž˜XØÙ\ÛØYYÝ
+ÛÛœÝÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]	ÊBžÂˆÝŽœÝš[™È^˜WÛY\ÜØYÙNÂˆ™]\›ˆXØÙ\ÛØYYÝ
+É×J
+^Ü™]\›ˆË›WÜœÚ^™J
+NßKÉ×JÚ^™WÝŠKO˜ÛÛœÝÛÛÎŽØ[]ŽŽØÛÛœÝXÝ[Û—Ù]IžÜ™]\›ˆË›WÜÛ—K˜ÛÛœÝXÝ[Û—Ù]NßK^˜WÛY\ÜØYÙJNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÚYÛ—Û][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÚYÛ—Û][\ÚY×ÛXZ[Š\™ÜË˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÚYÛ—Û][\ÚY×ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜË›ÛÛØ[YØžWÛ[\ÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_N×‚ˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È›Ý][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ëš\×Ü™XYJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\È][\ÚYÈØ[]\È›ÝY]š[˜[^™YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÒQÓ—ÓUSTÒQÊNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+™]\›ˆ˜[ÙNÊNÂ‚ˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂˆÝŽ™XÝÜÜž\ÎŽš\ÚˆYÎÂˆZ[Ì—ÝÚYÛ™\œÈHÂˆžBˆÂˆYˆ
+Ø[YØžWÛ[\ÊBˆÂˆÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]^ÜYÝÎÂˆÝŽœÝš[™ÈÚ\\^Âˆ›ÛÛˆHWÝØ[]O›ØYÛ][\ÚY×Ý
+\™ÜÖÌK^ÜYÝËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]	
+^ÈÚYÛ™\œÈH›WÜÚYÛ™\œËœÚ^™J
+NÈ™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJNÂˆYˆ
+ŠBˆÂˆˆHWÝØ[]OœÚYÛ—Û][\ÚY×Ý
+^ÜYÝËYÊNÂˆBˆYˆ
+ŠBˆÂˆÚ\\^HWÝØ[]OœØ]™WÛ][\ÚY×Ý
+^ÜYÝÊNÂˆYˆ
+Ú\\^™[\J
+JBˆÂˆˆH˜[ÙNÂˆBˆBˆYˆ
+ŠBˆÂˆ[\ÎŽ›Y\ÜØYÙWÝ\HY\ÜØYÙWÝ\HH[\ÎŽ›Y\ÜØYÙWÝ\NŽ™[WÜÚYÛ™YÝÂˆYˆ
+YË™[\J
+JBˆÂˆY\ÜØYÙWÝ\HH[\ÎŽ›Y\ÜØYÙWÝ\NŽœ\X[WÜÚYÛ™YÝÂˆBˆÙ]ÛY\ÜØYÙWÜÝÜ™J
+Kœ›ØÙ\Ü×ÝØ[]ØÜ™X]YÙ]JÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+KY\ÜØYÙWÝ\KÚ\\^
+NÂˆš[[˜[YHH“STÈŽÈËÈ›ÜˆHY\ÜØYÙ\È™[ÝÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÚYÛˆ][\ÚYÈ˜[œØXÝ[ÛˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ[ÙBˆÂˆ›ÛÛˆHWÝØ[]OœÚYÛ—Û][\ÚY×ÝÙœ›ÛWÙš[Jš[[˜[YKYËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]	
+^ÈÚYÛ™\œÈH›WÜÚYÛ™\œËœÚ^™J
+NÈ™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÚYÛˆ][\ÚYÈ˜[œØXÝ[ÛˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ›][\ÚY×Ù^ÜÛ™YYY	ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈ\œ›ÜŽˆŠHKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÚYÛˆ][\ÚYÈ˜[œØXÝ[ÛŽˆŠHKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆYˆ
+YË™[\J
+JBˆÂˆZ[Ì—ÝÚYÛ™\œ×Û™YYYH\×ÜÝ]\Ë™\ÚÛHÚYÛ™\œÈHNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•˜[œØXÝ[ÛˆÝXØÙ\ÜÙ[HÚYÛ™YÈš[HŠHš[[˜[YH‹‚ˆÚYÛ™\œ×Û™YYYˆ[Ü™HÚYÛ™\ŠÊH™YYYŽÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆÝŽœÝš[™ÈY×Ø\×Ý^Âˆ›Üˆ
+ÛÛœÝ]]È	YˆYÊBˆÂˆYˆ
+]Y×Ø\×Ý^™[\J
+JBˆY×Ø\×Ý^
+ÏH
+‹ŠNÂˆY×Ø\×Ý^
+ÏH\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+Y
+NÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•˜[œØXÝ[ÛˆÝXØÙ\ÜÙ[HÚYÛ™YÈš[HŠHš[[˜[YH‹YˆY×Ø\×Ý^ÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ’]X^H™H™[^YYÈH™]ÛÜšÈÚ]ÝX›Z]Û][\ÚYÈŠNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÝX›Z]Û][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÝX›Z]Û][\ÚY×ÛXZ[Š\™ÜË˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÝX›Z]Û][\ÚY×ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜË›ÛÛØ[YØžWÛ[\ÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂ‚ˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È›Ý][\ÚYÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[\×ÜÝ]\Ëš\×Ü™XYJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\È][\ÚYÈØ[]\È›ÝY]š[˜[^™YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÕP“RUÓUSTÒQÊNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆ˜[ÙNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+™]\›ˆ˜[ÙNÊNÂ‚ˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂˆžBˆÂˆÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]ÎÂˆYˆ
+Ø[YØžWÛ[\ÊBˆÂˆ›ÛÛˆHWÝØ[]O›ØYÛ][\ÚY×Ý
+\™ÜÖÌKËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈØY][\ÚYÈ˜[œØXÝ[Ûˆœ›ÛHSTÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ[ÙBˆÂˆ›ÛÛˆHWÝØ[]O›ØYÛ][\ÚY×ÝÙœ›ÛWÙš[Jš[[˜[YKËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈØY][\ÚYÈ˜[œØXÝ[Ûˆœ›ÛHš[HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆYˆ
+Ë›WÜÚYÛ™\œËœÚ^™J
+H\×ÜÝ]\Ë™\ÚÛ
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Š“][\ÚYÈ˜[œØXÝ[ÛˆÚYÛ™YžHÛ›H	]HÚYÛ™\œË™YYÈ	]H[Ü™HÚYÛ˜]\™\ÈŠJBˆ	HË›WÜÚYÛ™\œËœÚ^™J
+H	H
+\×ÜÝ]\Ë™\ÚÛHË›WÜÚYÛ™\œËœÚ^™J
+JJKœÝŠ
+NÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈXÝX[HÛÛ[Z]H˜[œØXÝ[ÛœÂˆÛÛ[Z]ÛÜ—ÜØ]™JË›WÜÊˆ×Û›ÝÜ™[^H
+‹È˜[ÙJNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™^ÜÜ˜]×Û][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂ‚ˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+[\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È›Ý][\ÚYÈŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+[\×ÜÝ]\Ëš\×Ü™XYJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\È][\ÚYÈØ[]\È›ÝY]š[˜[^™YŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÑVÔ•ÔU×ÓUSTÒQ×Õ
+NÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂˆYˆ
+WÝØ[]O˜ÛÛ™š\›WÙ^ÜÛÝ™\Üš]J
+H	‰ˆXÚXÚ×Ùš[WÛÝ™\Üš]Jš[[˜[YJJBˆ™]\›ˆYNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]ÎÂˆ›ÛÛˆHWÝØ[]O›ØYÛ][\ÚY×ÝÙœ›ÛWÙš[Jš[[˜[YKËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽ›][\ÚY×ÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈØY][\ÚYÈ˜[œØXÝ[Ûˆœ›ÛHš[HŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+Ë›WÜÚYÛ™\œËœÚ^™J
+H\×ÜÝ]\Ë™\ÚÛ
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Š“][\ÚYÈ˜[œØXÝ[ÛˆÚYÛ™YžHÛ›H	]HÚYÛ™\œË™YYÈ	]H[Ü™HÚYÛ˜]\™\ÈŠJBˆ	HË›WÜÚYÛ™\œËœÚ^™J
+H	H
+\×ÜÝ]\Ë™\ÚÛHË›WÜÚYÛ™\œËœÚ^™J
+JJKœÝŠ
+NÂˆ™]\›ˆYNÂˆB‚ˆËÈØ]™HH˜[œØXÝ[ÛœÂˆÝŽœÝš[™Èš[[˜[Y\ÎÂˆ›Üˆ
+]]È	œˆË›WÜ
+BˆÂˆÛÛœÝÜž\ÎŽš\ÚYHÜž\Û›ÝNŽ™Ù]Ý˜[œØXÝ[Û—Ú\Ú
+
+NÂˆÛÛœÝÝŽœÝš[™Èš[[˜[YHHÝŽœÝš[™Êœ˜]×Û][\ÚY×ÞÝÝÈŠH
+È\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+Y
+NÂˆYˆ
+Yš[[˜[Y\Ë™[\J
+JBˆš[[˜[Y\È
+ÏH‹ŽÂˆš[[˜[Y\È
+ÏHš[[˜[YNÂˆYˆ
+[WÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YKÜž\Û›ÝNŽÝ×Ø›ØŠ
+JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ^Ü][\ÚYÈ˜[œØXÝ[ÛˆÈš[HŠHš[[˜[YNÂˆ™]\›ˆYNÂˆBˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”Ø]™Y^ÜY][\ÚYÈ˜[œØXÝ[Ûˆš[JÊNˆŠHš[[˜[Y\ÎÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆÑ×ÑT”“ÔŠ[™^XÝY\œ›ÜŽˆˆKÚ]
+
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[™^XÝY\œ›ÜŽˆŠHKÚ]
+
+NÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ•[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žœš[Üš[™ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÜž\ÎŽšÙ^WÚ[XYÙHÙ^WÚ[XYÙNÂˆÜž\ÎŽš\ÚYÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔ’S•Ô’S‘ÊNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKÙ^WÚ[XYÙJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YÙ^H[XYÙHŠNÂˆ™]\›ˆYNÂˆBˆËÈ\ÈÛ™HÚ[[Ø^\ÈÛÜšË^IÜ™H[Ìˆž]H^ˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YYŠNÂˆ™]\›ˆYNÂˆB‚ˆÝŽ™XÝÜZ[Ýˆš[™ÎÂˆÝŽ™XÝÜÝŽœZ\Üž\ÎŽšÙ^WÚ[XYÙKÝŽ™XÝÜZ[Ýˆš[™ÜÎÂˆžBˆÂˆYˆ
+WÝØ[]O™Ù]Üš[™ÊÙ^WÚ[XYÙKš[™ÊJBˆš[™ÜËœ\ÚØ˜XÚÊÚÙ^WÚ[XYÙKš[™ßJNÂˆ[ÙHYˆ
+[WÝØ[]O™Ù]Üš[™ÜÊYš[™ÜÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’Ù^H[XYÙHZ]\ˆ›ÝÜ[ÜˆÜ[Ú]š[™ÈÚ^™HHŠNÂˆ™]\›ˆYNÂˆB‚ˆ›Üˆ
+ÛÛœÝ]]È	œš[™Îˆš[™ÜÊBˆÂˆÝŽœÝš[™ÜÝ™X[HÝŽÂˆ›Üˆ
+ÛÛœÝ]]È	žˆš[™ËœÙXÛÛ™
+BˆÝˆˆŽÂˆËÈÈ“Õ˜[œÛ]H\È˜XœÛÛ]Hˆ™[ÝËH[ˆØ[ˆ™H\ÙY\È[œ]ÈÙ]Üš[™ÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+š[™Ë™š\œÝ
+HˆXœÛÛ]HˆÝ‹œÝŠ
+NÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÙ]Ù^H[XYÙHš[™ÎˆŠHKÚ]
+
+NÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Üš[™ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÜž\ÎŽšÙ^WÚ[XYÙHÙ^WÚ[XYÙNÂ‚ˆËÈžHš[[˜[YHš\œÝˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆYˆ
+Y\YNŽ™š[WÚ[×Ý][ÎŽš\×Ùš[WÙ^\Ý
+\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘š[HÙ\Û‰Ý^\ÝŠNÂˆ™]\›ˆYNÂˆB‚ˆÚ\ˆÝ–ÍM—NÂˆÝŽ[š\]YWÜ’SKÛÛÎŽ˜ÛÜÙWÙš[OˆŠ›Ü[Š\™ÜÖÌK˜×ÜÝŠ
+KœˆŠJNÂˆYˆ
+ŠBˆÂˆÚ[H
+Y™[ÙŠ‹™Ù]
+
+JJBˆÂˆYˆ
+Y™Ù]ÊÝ‹Ú^™[ÙŠÝŠK‹™Ù]
+
+JJBˆœ™XZÎÂˆÛÛœÝÚ^™WÝ[ˆHÝ›[ŠÝŠNÂˆYˆ
+[ˆˆ	‰ˆÝ–Û[ˆHWHOH	×‰ÊBˆÝ–Û[ˆHWHHÂˆYˆ
+\Ý–ÌJBˆÛÛ[YNÂˆÚ\ˆÙ^WÚ[XYÙWÜÝ–ÍWK\WÜÝ–ÎWNÂˆ[™XYØY\—ÚÙ^WÚ[XYÙHH™XYHÂˆ[šY[ÈHÜØØ[™ŠÝ‹‰MØX˜ÙYPÑQŒLŒÍMÎWH	[‰NÈ	[ˆ‹Ù^WÚ[XYÙWÜÝ‹	œ™XYØY\—ÚÙ^WÚ[XYÙK\WÜÝ‹	œ™XY
+NÂˆYˆ
+šY[ÈOHŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Yš[™ÈÜXÚYšXØ][ÛŽˆŠHÝŽÂˆÛÛ[YNÂˆBˆÙ^WÚ[XYÙWÜÝ–ÍHHÂˆ\WÜÝ–ÎHHÂˆÜž\ÎŽšÙ^WÚ[XYÙHÙ^WÚ[XYÙNÂˆYˆ
+™XYØY\—ÚÙ^WÚ[XYÙHOHY\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+Ù^WÚ[XYÙWÜÝ‹Ù^WÚ[XYÙJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YÙ^H[XYÙNˆŠHÝŽÂˆÛÛ[YNÂˆBˆYˆ
+™XYOH™XYØY\—ÚÙ^WÚ[XYÙJÎ
+Ý˜Û\
+\WÜÝ‹˜XœÛÛ]HŠH	‰ˆÝ˜Û\
+\WÜÝ‹œ™[]]™HŠJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Yš[™È\K^XÝY™[]]™HÜˆXœÛÛ]NˆŠHÝŽÂˆÛÛ[YNÂˆBˆ›ÛÛ™[]]™HH\Ý˜Û\
+\WÜÝ‹œ™[]]™HŠNÂˆYˆ
+™XY
+Ú^™WÝ
+\™XYˆÝ›[ŠÝŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›Üˆ™XY[™È[™NˆŠHÝŽÂˆÛÛ[YNÂˆBˆ›ÛÛ˜[YHYNÂˆÝŽ™XÝÜZ[Ýˆš[™ÎÂˆÛÛœÝÚ\ˆ
+œˆHÝˆ
+È™XYÂˆÚ[H
+
+œŠBˆÂˆ[œÚYÛ™YÛ™ÈÙ™œÙ]Âˆ[[[Y[ÈHÜØØ[™Š‹‰[H	[ˆ‹	›Ù™œÙ]	œ™XY
+NÂˆYˆ
+[[Y[ÈOH™XYH
+Ú^™WÝ
+\™XYˆÝ›[ŠÝŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›Üˆ™XY[™È[™NˆŠHÝŽÂˆ˜[YH˜[ÙNÂˆœ™XZÎÂˆBˆš[™Ëœ\ÚØ˜XÚÊÙ™œÙ]
+NÂˆˆ
+ÏH™XYÂˆBˆYˆ
+]˜[Y
+BˆÛÛ[YNÂˆYˆ
+š[™Ë™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Yš[™ÎˆŠHÝŽÂˆÛÛ[YNÂˆBˆYˆ
+™[]]™JBˆÂˆ›Üˆ
+Ú^™WÝˆHNÈˆš[™ËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+š[™ÖÛ—HH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y™[]]™Hš[™ÎˆŠHÝŽÂˆ˜[YH˜[ÙNÂˆœ™XZÎÂˆBˆBˆBˆ[ÙBˆÂˆ›Üˆ
+Ú^™WÝˆHNÈˆš[™ËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+š[™ÖÛ—HHš[™ÖÛ‹LWJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YXœÛÛ]Hš[™ÎˆŠHÝŽÂˆ˜[YH˜[ÙNÂˆœ™XZÎÂˆBˆBˆBˆYˆ
+]˜[Y
+BˆÛÛ[YNÂˆYˆ
+[WÝØ[]OœÙ]Üš[™ÊÙ^WÚ[XYÙKš[™Ë™[]]™JJBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÙ]š[™È›ÜˆÙ^H[XYÙNˆŠHÙ^WÚ[XYÙH‹ˆˆŠÛÛ[Z[™ËˆŠNÂˆBˆ‹œ™\Ù]
+
+NÂˆBˆ™]\›ˆYNÂˆB‚ˆYˆ
+\™ÜËœÚ^™J
+HÊBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÑUÔ’S‘ÊNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKÙ^WÚ[XYÙJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YÙ^H[XYÙHŠNÂˆ™]\›ˆYNÂˆB‚ˆ›ÛÛ™[]]™NÂˆYˆ
+\™ÜÖÌWHOH˜XœÛÛ]HŠBˆÂˆ™[]]™HH˜[ÙNÂˆBˆ[ÙHYˆ
+\™ÜÖÌWHOHœ™[]]™HŠBˆÂˆ™[]]™HHYNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“Z\ÜÚ[™ÈXœÛÛ]HÜˆ™[]]™HÙ^]ÛÜ™ŠNÂˆ™]\›ˆYNÂˆB‚ˆÝŽ™XÝÜZ[Ýˆš[™ÎÂˆ›Üˆ
+Ú^™WÝˆHŽÈˆ\™ÜËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆš[™Ëœ™\Ú^™Jš[™ËœÚ^™J
+H
+ÈJNÂˆYˆ
+\Ýš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Êš[™Ë˜˜XÚÊ
+K\™ÜÖÛ—JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y[™^ˆ]\Ý™HHÝšXÝHÜÚ]]™H[œÚYÛ™Y[YÙ\ˆŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+™[]]™JBˆÂˆYˆ
+š[™ËœÚ^™J
+HˆH	‰ˆ\š[™Ë˜˜XÚÊ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y[™^ˆ]\Ý™HHÝšXÝHÜÚ]]™H[œÚYÛ™Y[YÙ\ˆŠNÂˆ™]\›ˆYNÂˆBˆZ[ÝÝ[HHÂˆ›Üˆ
+Z[ÝÝ]ˆš[™ÊBˆÂˆYˆ
+Ý]ˆÝŽ›[Y\šX×Û[Z]ÏZ[ÝŽŽ›X^
+
+HHÝ[JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y[™^ˆ[™XÙ\ÈÜ˜\ŠNÂˆ™]\›ˆYNÂˆBˆÝ[H
+ÏHÝ]ÂˆBˆBˆ[ÙBˆÂˆYˆ
+š[™ËœÚ^™J
+HˆH	‰ˆš[™ÖÜš[™ËœÚ^™J
+HH—HHš[™ÖÜš[™ËœÚ^™J
+HHWJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y[™^ˆ[™XÙ\ÈÚÝ[™H[ˆÝšXÝH\ØÙ[™[™ÈÜ™\ˆŠNÂˆ™]\›ˆYNÂˆBˆBˆBˆYˆ
+[WÝØ[]OœÙ]Üš[™ÊÙ^WÚ[XYÙKš[™Ë™[]]™JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈÙ]š[™ÈŠNÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž[œÙ]Üš[™ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÜž\ÎŽš\ÚYÂˆÝŽ™XÝÜÜž\ÎŽšÙ^WÚ[XYÙOˆÙ^WÚ[XYÙ\ÎÂ‚ˆYˆ
+\™ÜËœÚ^™J
+HJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÕS”ÑUÔ’S‘ÊNÂˆ™]\›ˆYNÂˆB‚ˆÙ^WÚ[XYÙ\Ëœ™\Ú^™J\™ÜËœÚ^™J
+JNÂˆ›Üˆ
+Ú^™WÝHHÈH\™ÜËœÚ^™J
+NÈ
+ÊÚJBˆÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÚWKÙ^WÚ[XYÙ\ÖÚWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YÙ^H[XYÙHÜˆYŠNÂˆ™]\›ˆYNÂˆBˆBˆÝ]X×Ø\ÜÙ\
+Ú^™[ÙŠÜž\ÎŽš\Ú
+HOHÚ^™[ÙŠÜž\ÎŽšÙ^WÚ[XYÙJKš\Ú[™Ù^WÚ[XYÙH]\Ý]™HHØ[YHÚ^™HŠNÂˆY[XÜJ	Y	šÙ^WÚ[XYÙ\ÖÌKÚ^™[ÙŠY
+JNÂ‚ˆYˆ
+[WÝØ[]O[œÙ]Üš[™ÊÙ^WÚ[XYÙ\ÊH	‰ˆ[WÝØ[]O[œÙ]Üš[™ÊY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ[œÙ]š[™ÈŠNÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœØ]™WÚÛ›ÝÛ—Üš[™ÜÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœØ]™WÚÛ›ÝÛ—Üš[™ÜÈ\È\™XØ]YŠNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™œ™Y^™WÝ]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜË›ÛÛœ™Y^™JBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ýœ™Y^™KÝ]ÈŠNÂˆYˆ
+\™ÜË™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š\ØYÙNˆ	\ÈÙ^WÚ[XYÙOŸXšÙ^OˆŠJH	H
+œ™Y^™HÈ™œ™Y^™Hˆˆ]ÈŠNÂˆ™]\›ˆYNÂˆBˆÜž\ÎŽšÙ^WÚ[XYÙHÚNÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKÚJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÙ^H[XYÙHŠNÂˆ™]\›ˆYNÂˆBˆžBˆÂˆYˆ
+œ™Y^™JBˆWÝØ[]O™œ™Y^™JÚJNÂˆ[ÙBˆWÝØ[]O]ÊÚJNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™œ™Y^™JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ™]\›ˆœ™Y^™WÝ]Ê\™ÜËYJNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ™]\›ˆœ™Y^™WÝ]Ê\™ÜË˜[ÙJNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™œ›Þ™[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙYHœ›Þ™[ˆÙ^H[XYÙ\ÈŠNÂˆYˆ
+\™ÜË™[\J
+JBˆÂˆÚ^™WÝHWÝØ[]O™Ù]Û[WÝ˜[œÙ™\—Ù]Z[Ê
+NÂˆ›Üˆ
+Ú^™WÝHHÈHÈ
+ÊÚJBˆÂˆYˆ
+[WÝØ[]O™œ›Þ™[ŠJJBˆÛÛ[YNÂˆÛÛœÝÛÛÎŽØ[]ŽŽ˜[œÙ™\—Ù]Z[È	HWÝØ[]O™Ù]Ý˜[œÙ™\—Ù]Z[ÊJNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ‘œ›Þ™[ŽˆŠH›WÚÙ^WÚ[XYÙHˆˆÜž\Û›ÝNŽœš[Û[Û™^J˜[[Ý[
+
+JNÂˆBˆBˆ[ÙBˆÂˆÜž\ÎŽšÙ^WÚ[XYÙHÚNÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKÚJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÙ^H[XYÙHŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]O™œ›Þ™[ŠÚJJBˆY\ÜØYÙWÝÜš]\Š
+HŠ‘œ›Þ™[ŽˆŠHÚNÂˆ[ÙBˆY\ÜØYÙWÝÜš]\Š
+HŠ“›Ýœ›Þ™[ŽˆŠHÚNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›ØÚÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆWÛØÚÙYHYNÂˆÚXÚ×Ù›Ü—Ú[˜XÝ]š]WÛØÚÊYJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›™]ÜÝ]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆY\ÜØYÙWÝÜš]\Š
+HÝŽ×ÜÝš[™ÊWÝØ[]O™Ù]Øž]\×ÜÙ[
+
+JH
+ÈŠˆž]\ÈÙ[ŠNÂˆY\ÜØYÙWÝÜš]\Š
+HÝŽ×ÜÝš[™ÊWÝØ[]O™Ù]Øž]\×Ü™XÙZ]™Y
+
+JH
+ÈŠˆž]\È™XÙZ]™YŠNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœX›X×Û›Ù\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆžBˆÂˆ]]È›Ù\ÈHWÝØ[]O™Ù]ÜX›X×Û›Ù\Ê˜[ÙJNÂˆYˆ
+›Ù\Ë™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈÛ›ÝÛˆX›XÈ›Ù\ÈŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝZ[Ý›ÝÈH[YJ•S
+NÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+‰LÌœÈ	LMœÈŠH	HŠ˜Y™\ÜÈŠH	HŠ›\ÝÜÙY[ˆŠNÂˆ›Üˆ
+ÛÛœÝ]]È	››ÙNˆ›Ù\ÊBˆÂˆÛÛœÝÝŽœÝš[™È\ÝÜÙY[ˆH›ÙK›\ÝÜÙY[ˆOHÈŠ›™]™\ˆŠHˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ü[ŠÝŽ˜Ú›Û›ÎŽœÙXÛÛ™Ê›ÝÈH›ÙK›\ÝÜÙY[ŠJNÂˆÝŽœÝš[™ÈÜÝH›ÙKšÜÝ
+ÈŽˆˆ
+ÈÝŽ×ÜÝš[™Ê›ÙKœœ×ÜÜ
+NÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+‰LÌœÈ	LMœÈŠH	HÜÝ	H\ÝÜÙY[ŽÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›Üˆ™]šY]š[™ÈX›XÈ›ÙH\ÝˆŠHKÚ]
+
+NÂˆBˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—Ü™YYJHŠ“[ÜÝÙˆ\ÙH›Ù\È\™H›Ø˜X›HÜY\Ëˆ[ÝHÚÝ[›Ý\ÙH[H[›\ÜÈÛÛ›™XÝ[™ÈšXHÜˆÜˆL”ŠNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽÙ[ÛÛYJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•Ù[ÛÛYHÈÐSQKUSQV
+Õ
+KˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆY\ÜØYÙWÝÜš]\Š
+HŠ–Õ\ÈH˜]]™H›ÛÙ‹[Ù‹]ÛÜšÈÜž\ØÝ\œ™[˜ÞHÙˆHÐSQKUSQV™]ÛÜšËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•\ÙH\ÈØ[]ÈX[˜YÙH[Ý\ˆÕY™\ÜÙ\Ë˜[[˜Ù\Ë[™˜[œØXÝ[ÛœËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ‘›Üˆ[Ú]]˜Z[X›HØ[]ÛÛ[X[™Ë\Hš[‹ˆŠNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™\œÚ[ÛŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆY\ÜØYÙWÝÜš]\Š
+HžÐSQKUSQV	ÈˆSÓ‘T“×Ô‘SPTÑWÓSQH‰È
+ˆˆSÓ‘T“×Õ‘T”ÒSÓ—Ñ•SŠHŽÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž˜ÛX\ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆUTÑWÔ‘PQS‘J
+NÂˆÛÛÎŽ˜ÛX\—ÜØÜ™Y[Š
+NÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›Û—Ý[šÛ›ÝÛ—ØÛÛ[X[™
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜÖÌHOH™^]ˆ\™ÜÖÌHOHœHŠHËÈ˜XÚÝØ\™ÛÛ\]ˆ™]\›ˆ˜[ÙNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š•[šÛ›ÝÛˆÛÛ[X[™	É\ÉËžH	Ú[	ÈŠJH	H\™ÜË™œ›Û
+
+NÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›Û—Ù[\WØÛÛ[X[™
+
+BžÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›Û—ØØ[˜Ù[YØÛÛ[X[™
+
+BžÂˆÚXÚ×Ù›Ü—Ú[˜XÝ]š]WÛØÚÊ˜[ÙJNÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž˜ÛÛÜÚYÛ—Ý
+ÛÛœÝÝŽ™XÝÜÛÛÎŽØ[]ŽŽœ[™[™×Ý‰ˆÝ™XÝÜ‹ÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]	™^ÜYÝËÝŽ™XÝÜÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›Ïˆ	™Ý×Ú[™›ËÝŽ™[˜Ý[Û›ÛÛ
+ÛÛœÝÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]	ŠOˆXØÙ\Ù[˜ÊBžÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆØ]^Â‚ˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÝÚ]K˜[ÙJHŠ”X\ÙHÛÛ™š\›HH˜[œØXÝ[ÛˆÛˆH]šXÙHŠNÂ‚ˆWÝØ[]O˜ÛÛÜÚYÛ—Ý
+Ý™XÝÜ‹^ÜYÝËÝ×Ú[™›ËØ]^
+NÂ‚ˆYˆ
+XØÙ\Ù[˜È	‰ˆXXØÙ\Ù[˜Ê^ÜYÝÊJBˆÂˆQT”“ÔŠ•˜[œØXÝ[ÛœÈ™Z™XÝYžHØ[˜XÚÈŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈ]^[™›ÂˆWÝØ[]O˜ÛÛÝØ]^Ú[\Ü
+^ÜYÝËœØ]^
+NÂ‚ˆËÈ[\ÜÙ^H[XYÙ\Âˆ™]\›ˆWÝØ[]Oš[\ÜÚÙ^WÚ[XYÙ\Ê^ÜYÝËYJNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÚÝ×Ü\—ØÛÙJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆZ[Ì—ÝÝX˜Y™\Ü×Ú[™^HÂˆYˆ
+\™ÜËœÚ^™J
+HHJBˆÂˆYˆ
+\Ýš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊÝX˜Y™\Ü×Ú[™^\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y[™^ˆ]\Ý™H[ˆ[œÚYÛ™Y[YÙ\ˆŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+ÝX˜Y™\Ü×Ú[™^HWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠÝX˜Y™\Ü×Ú[™^ˆ\ÈÝ]Ùˆ›Ý[™ÈŠNÂˆ™]\›ˆYNÂˆBˆB‚ˆÚY™YˆÕÒSŒÌ‚ˆÙYš[™H’S•ÕUŽ
+™K
+HÝŽØÛÝ]™HÈÈˆÙYš[™HÕVÓŠ
+HÜÙ][ÙJÙš[[›ÊÝÝ]
+KÓ×ÕÕV
+BˆÙYš[™HÕVÑ‘Š
+HÜÙ][ÙJÙš[[›ÊÝÝ]
+KÓ×ÕV
+BˆÙ[ÙBˆÙYš[™H’S•ÕUŽ
+™K
+HÝŽ˜ÛÝ]ˆÙYš[™HÕVÓŠ
+BˆÙYš[™HÕVÑ‘Š
+BˆÙ[™Y‚‚ˆÕVÓŠ
+NÂˆžBˆÂˆÛÛœÝÝŽœÝš[™ÈY™\ÜÈHžÝˆˆ
+ÈWÝØ[]O™Ù]ÜÝX˜Y™\Ü×Ø\×ÜÝŠÛWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ÝX˜Y™\Ü×Ú[™^JNÂˆÛÛœÝ\˜ÛÙYÙ[ŽŽ”\ÛÙH\ˆH\˜ÛÙYÙ[ŽŽ”\ÛÙNŽ™[˜ÛÙU^
+Y™\ÜË˜×ÜÝŠ
+K\˜ÛÙYÙ[ŽŽ”\ÛÙNŽ‘XØÎŽ“ÕÊNÂˆ›Üˆ
+[HHLŽÈH\‹™Ù]Ú^™J
+H
+ÈŽÈJÏLŠBˆÂˆ›Üˆ
+[HLŽÈ\‹™Ù]Ú^™J
+H
+ÈŽÈ
+ÊÊBˆÂˆYˆ
+\‹™Ù][Ù[JJH	‰ˆ\‹™Ù][Ù[JH
+ÈJJBˆ’S•ÕUŽ
+—LNŠNÂˆ[ÙHYˆ
+\‹™Ù][Ù[JJH	‰ˆ\\‹™Ù][Ù[JH
+ÈJJBˆ’S•ÕUŽ
+—LNŠNÂˆ[ÙHYˆ
+\\‹™Ù][Ù[JJH	‰ˆ\‹™Ù][Ù[JH
+ÈJJBˆ’S•ÕUŽ
+—LNŠNÂˆ[ÙBˆ’S•ÕUŽ
+ˆŠNÂˆBˆ’S•ÕUŽ
+ÝŽ™[™
+NÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ›[™ÝÙ\œ›Ü‰ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÙ[™\˜]HTˆÛÙK[œ]ÛÈ\™ÙHŠNÂˆBˆÕVÑ‘Š
+NÂˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ø[Ø^\×ØÛÛ™š\›WÝ˜[œÙ™\œÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]O˜[Ø^\×ØÛÛ™š\›WÝ˜[œÙ™\œÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Üš[Üš[™×ÛY[X™\œÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]Oœš[Üš[™×ÛY[X™\œÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÜÝÜ™WÝÚ[™›ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™Ø[››Ý˜[œÙ™\ˆŠNÂˆ™]\›ˆYNÂˆBˆˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]OœÝÜ™WÝÚ[™›ÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÙY˜][Üš[Üš]JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆZ[Ì—Ýš[Üš]HHÂˆžBˆÂˆYˆ
+Ý˜ÚŠ\™ÜÖÌWK˜×ÜÝŠ
+K	ËIÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœš[Üš]H]\Ý™HZ]\ˆK‹ËÜˆÜˆÛ™HÙŽˆŠH›Ú[—Üš[Üš]WÜÝš[™ÜÊ‹ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+\™ÜÖÌWHOHŒŠBˆÂˆš[Üš]HHÂˆBˆ[ÙBˆÂˆ›ÛÛ›Ý[™H˜[ÙNÂˆ›Üˆ
+Ú^™WÝˆHÈˆ[ÝÙYÜš[Üš]WÜÝš[™ÜËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+[ÝÙYÜš[Üš]WÜÝš[™ÜÖÛ—HOH\™ÜÖÌWJBˆÂˆ›Ý[™HYNÂˆš[Üš]HHŽÂˆBˆBˆYˆ
+Y›Ý[™
+BˆÂˆš[Üš]HH›ÛÜÝŽ›^XØ[ØØ\Ý[Š\™ÜÖÌWJNÂˆYˆ
+š[Üš]HÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ˜\×Ú[YÜ˜[
+™YWÜš[Üš]NŽ•[š[\Ü[
+Hš[Üš]HˆÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ˜\×Ú[YÜ˜[
+™YWÜš[Üš]NŽ”š[Üš]JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœš[Üš]H]\Ý™HZ]\ˆK‹ËÜˆÜˆÛ™HÙŽˆŠH›Ú[—Üš[Üš]WÜÝš[™ÜÊ‹ŠNÂˆ™]\›ˆYNÂˆBˆBˆBˆˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]OœÙ]ÙY˜][Üš[Üš]JÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ™œ›ÛWÚ[YÜ˜[
+š[Üš]JJNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂˆBˆØ]Ú
+ÛÛœÝ›ÛÜÝŽ˜˜YÛ^XØ[ØØ\Ý	ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœš[Üš]H]\Ý™HZ]\ˆK‹ËÜˆÜˆÛ™HÙŽˆŠH›Ú[—Üš[Üš]WÜÝš[™ÜÊ‹ŠNÂˆ™]\›ˆYNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÝ[›ÝÚ[™ÙHY˜][š[Üš]HŠNÂˆ™]\›ˆYNÂˆBŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ø]]×Ü™Yœ™\Ú
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛ]]×Ü™Yœ™\Ú
+HÂˆWØ]]×Ü™Yœ™\ÚÙ[˜X›YœÝÜ™J˜[ÙKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÂˆWÝØ[]O˜]]×Ü™Yœ™\Ú
+]]×Ü™Yœ™\Ú
+NÂˆWÚYWÛ]]^›ØÚÊ
+NÂˆWØ]]×Ü™Yœ™\ÚÙ[˜X›YœÝÜ™J]]×Ü™Yœ™\ÚÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÂˆWÚYWØÛÛ™››ÝYžWÛÛ™J
+NÂˆWÚYWÛ]]^[›ØÚÊ
+NÂ‚ˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ü™Yœ™\ÚÝ\JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛÎŽØ[]ŽŽ”™Yœ™\Ú\H™Yœ™\ÚÝ\NÂˆYˆ
+\\œÙWÜ™Yœ™\ÚÝ\J\™ÜÖÌWK™Yœ™\ÚÝ\JJBˆÂˆ™]\›ˆYNÂˆBˆˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]OœÙ]Ü™Yœ™\ÚÝ\J™Yœ™\ÚÝ\JNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ø\Ú×Ü\ÜÝÛÜ™
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™\H\ÚÈHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÑXÜž\ÂˆYˆ
+\™ÜÖÌWHOH›™]™\ˆˆ\™ÜÖÌWHOHŒŠBˆ\ÚÈHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™™]™\ŽÂˆ[ÙHYˆ
+\™ÜÖÌWHOH˜XÝ[Ûˆˆ\™ÜÖÌWHOHŒHŠBˆ\ÚÈHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÛXÝ[ÛŽÂˆ[ÙHYˆ
+\™ÜÖÌWHOH™[˜Üž\ˆ\™ÜÖÌWHOH™XÜž\ˆ\™ÜÖÌWHOHŒˆŠBˆ\ÚÈHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÑXÜž\Âˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y\™Ý[Y[ˆ]\Ý™HZ]\ˆÛ™]™\‹KØXÝ[Û‹Üˆ‹Ù[˜Üž\ÙXÜž\ŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™\HÝ\—Ø\ÚÈHWÝØ[]O˜\Ú×Ü\ÜÝÛÜ™
+
+NÂˆYˆ
+[WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆYˆ
+Ý\—Ø\ÚÈOHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÑXÜž\	‰ˆ\ÚÈOHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÑXÜž\
+BˆWÝØ[]O™XÜž\ÚÙ^\ÊÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆ[ÙHYˆ
+Ý\—Ø\ÚÈOHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÑXÜž\	‰ˆ\ÚÈOHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÑXÜž\
+BˆWÝØ[]O™[˜Üž\ÚÙ^\ÊÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆWÝØ[]O˜\Ú×Ü\ÜÝÛÜ™
+\ÚÊNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ý[š]
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝÝŽœÝš[™È	[š]H\™ÜÖÌWNÂˆ[œÚYÛ™Y[XÚ[X[ÜÚ[HÔ–TÓ“ÕWÑTÔVWÑPÒSPSÔÒS•Â‚ˆYˆ
+[š]OH–Õˆ[š]OHžÝŠBˆXÚ[X[ÜÚ[HLÂˆ[ÙHYˆ
+[š]OH›VÕˆ[š]OH›^ÝŠBˆXÚ[X[ÜÚ[HÎÂˆ[ÙHYˆ
+[š]OHVÕˆ[š]OH^ÝŠBˆXÚ[X[ÜÚ[HÂˆ[ÙHYˆ
+[š]OH›–Õˆ[š]OH›žÝŠBˆXÚ[X[ÜÚ[HNÂˆ[ÙHYˆ
+[š]OH˜]ÛZXÈˆ[š]OH˜]ÛZXË^ÝŠBˆXÚ[X[ÜÚ[HÂˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y[š]ŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆÜž\Û›ÝNŽœÙ]ÙY˜][ÙXÚ[X[ÜÚ[
+XÚ[X[ÜÚ[
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÛX^Ü™[Ü™×Ù\
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆZ[Ý\ÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê\\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y˜[YHŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]O›X^Ü™[Ü™×Ù\
+\
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÛZ[—ÛÝ]]ØÛÝ[
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆZ[Ì—ÝÛÝ[ÂˆYˆ
+\Ýš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊÛÝ[\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[YÛÝ[ˆ]\Ý™H[ˆ[œÚYÛ™Y[YÙ\ˆŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]OœÙ]ÛZ[—ÛÝ]]ØÛÝ[
+ÛÝ[
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÛZ[—ÛÝ]]Ý˜[YJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆZ[Ý˜[YNÂˆYˆ
+XÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+˜[YK\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y˜[YHŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]OœÙ]ÛZ[—ÛÝ]]Ý˜[YJ˜[YJNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÛY\™ÙWÙ\Ý[˜][ÛœÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]O›Y\™ÙWÙ\Ý[˜][ÛœÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ØÛÛ™š\›WØ˜XÚÛÙÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]O˜ÛÛ™š\›WØ˜XÚÛÙÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ØÛÛ™š\›WØ˜XÚÛÙ×Ý™\ÚÛ
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆZ[Ì—Ý™\ÚÛÂˆYˆ
+\Ýš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê™\ÚÛ\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[YÛÝ[ˆ]\Ý™H[ˆ[œÚYÛ™Y[YÙ\ˆŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]OœÙ]ØÛÛ™š\›WØ˜XÚÛÙ×Ý™\ÚÛ
+™\ÚÛ
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ØÛÛ™š\›WÙ^ÜÛÝ™\Üš]JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]O˜ÛÛ™š\›WÙ^ÜÛÝ™\Üš]JŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆZ[ÝZYÚÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊZYÚ\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YZYÚŠNÂˆ™]\›ˆYNÂˆBˆWÝØ[]OœÙ]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+ZYÚ
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ø]]×ÛÝ×Üš[Üš]JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]O˜]]×ÛÝ×Üš[Üš]JŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÜÙYÜ™YØ]WÜ™WÙ›Üš×ÛÝ]]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]OœÙYÜ™YØ]WÜ™WÙ›Üš×ÛÝ]]ÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÚÙ^WÜ™]\ÙWÛZ]YØ][ÛŒŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]OšÙ^WÜ™]\ÙWÛZ]YØ][ÛŒŠŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÜÝX˜Y™\Ü×ÛÛÚØZXY
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ]]ÈÛÚØZXYH\œÙWÜÝX˜Y™\Ü×ÛÛÚØZXY
+\™ÜÖÌWJNÂˆYˆ
+ÛÚØZXY
+BˆÂˆWÝØ[]OœÙ]ÜÝX˜Y™\Ü×ÛÛÚØZXY
+ÛÚØZXYO™š\œÝÛÚØZXYOœÙXÛÛ™
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÜÙYÜ™YØ][Û—ÚZYÚ
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆZ[ÝZYÚÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊZYÚ\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YZYÚŠNÂˆ™]\›ˆYNÂˆBˆWÝØ[]OœÙYÜ™YØ][Û—ÚZYÚ
+ZYÚ
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÚYÛ›Ü™WÙœ˜XÝ[Û˜[ÛÝ]]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]OšYÛ›Ü™WÙœ˜XÝ[Û˜[ÛÝ]]ÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÚYÛ›Ü™WÛÝ]]×ØX›Ý™JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆZ[Ý[[Ý[ÂˆYˆ
+XÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+[[Ý[\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y[[Ý[ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+[[Ý[OH
+Bˆ[[Ý[HSÓ‘VWÔÕTNÂˆWÝØ[]OšYÛ›Ü™WÛÝ]]×ØX›Ý™J[[Ý[
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÚYÛ›Ü™WÛÝ]]×Ø™[ÝÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆZ[Ý[[Ý[ÂˆYˆ
+XÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+[[Ý[\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y[[Ý[ŠNÂˆ™]\›ˆYNÂˆBˆWÝØ[]OšYÛ›Ü™WÛÝ]]×Ø™[ÝÊ[[Ý[
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ý˜XÚ×Ý\Ù\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]O˜XÚ×Ý\Ù\ÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]\Ø˜XÚÙÜ›Ý[™ÜÞ[˜ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜˜XÚÙÜ›Ý[™Þ[˜È›Ý[\[Y[Y›Üˆ][\ÚYÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜˜XÚÙÜ›Ý[™Þ[˜È›Ý[\[Y[Y›ÜˆØ]ÚÛ›HØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜Õ\H˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\NÂˆYˆ
+\\œÙWØ˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\J\™ÜÖÌWK˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[YÜ[ÛˆŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+\ÙØÛÛZ[™\ŠBˆ™]\›ˆYNÂ‚ˆžBˆÂˆ›ÛÜÝŽ›Ü[Û˜[\YNŽÚ\XX›WÜÝš[™Ïˆ˜XÚÙÜ›Ý[™ØØXÚWÜ\ÜÝÛÜ™H›ÛÜÝŽ››Û™NÂˆYˆ
+˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\HOHÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜ÐÝ\ÝÛT\ÜÝÛÜ™
+BˆÂˆÛÛœÝ]]È˜XÚÙÜ›Ý[™ÜÙØÛÛZ[™\ˆH˜XÚÙÜ›Ý[™ÜÞ[˜×ØØXÚWÜ\ÜÝÛÜ™Ü›Û\\ŠYJNÂˆYˆ
+X˜XÚÙÜ›Ý[™ÜÙØÛÛZ[™\ŠBˆ™]\›ˆYNÂˆ˜XÚÙÜ›Ý[™ØØXÚWÜ\ÜÝÛÜ™H˜XÚÙÜ›Ý[™ÜÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+NÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆWÝØ[]OœÙ]\Ø˜XÚÙÜ›Ý[™ÜÞ[˜Ê˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+K˜XÚÙÜ›Ý[™ØØXÚWÜ\ÜÝÛÜ™
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜˆÙ][™È˜XÚÙÜ›Ý[™Þ[˜È\NˆŠHKÚ]
+
+NÂˆB‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÜÚÝ×ÝØ[]Û˜[YWÝÚ[—ÛØÚÙY
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]OœÚÝ×ÝØ[]Û˜[YWÝÚ[—ÛØÚÙY
+ŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ú[˜XÝ]š]WÛØÚ×Ý[Y[Ý]
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÚY™YˆÕÒSŒÌ‚ˆÛÛÎŽ™˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜XÝ]š]HØÚÈ[Y[Ý]\ØX›YÛˆÚ[™ÝÜÈŠNÂˆ™]\›ˆYNÂˆÙ[™Y‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆZ[Ì—ÝŽÂˆYˆ
+\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê‹\™ÜÖÌWJJBˆÂˆWÝØ[]Oš[˜XÝ]š]WÛØÚ×Ý[Y[Ý]
+ŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ[ÙBˆÂˆÛÛÎŽ™˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y[X™\ˆÙˆÙXÛÛ™ÈŠNÂˆBˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÜÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™ÔÙ]\\HÙ]\HÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™ÓX^X™NÂˆYˆ
+\™ÜÖÌWHOHžY\Èˆ\™ÜÖÌWHOHŒHŠBˆÙ]\HÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™ÖY\ÎÂˆ[ÙHYˆ
+\™ÜÖÌWHOH››Èˆ\™ÜÖÌWHOHŒŠBˆÙ]\HÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™Ó›ÎÂˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y\™Ý[Y[ˆ]\Ý™HZ]\ˆKÞY\ÈÜˆÛ›ÈŠNÂˆ™]\›ˆYNÂˆBˆWÝØ[]OœÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™ÊÙ]\
+NÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆYˆ
+Ù]\OHÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™ÖY\ÊBˆÝ\Ø˜XÚÙÜ›Ý[™ÛZ[š[™Ê
+NÂˆ[ÙBˆÝÜØ˜XÚÙÜ›Ý[™ÛZ[š[™Ê
+NÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ù]šXÙWÛ˜[YJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]O™]šXÙWÛ˜[YJ\™ÜÖÌWJNÂˆ›ÛÛˆH˜[ÙNÂˆžHÂˆˆHWÝØ[]Oœ™XÛÛ›™XÝÙ]šXÙJ
+NÂˆYˆ
+\Š^Âˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘]šXÙH™XÛÛ›™XÝ˜Z[YŠNÂˆB‚ˆHØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	ˆJ^ÂˆUÐT“’S‘Ê‘]šXÙH™XÛÛ›™XÝ˜Z[YˆˆKÚ]
+
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘]šXÙH™XÛÛ›™XÝ˜Z[YˆŠHKÚ]
+
+NÂˆB‚ˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ù^ÜÙ›Ü›X]
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™Ê
+J‹ÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘^Ü›Ü›X]›ÝÜXÚYšYYŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+›ÛÜÝŽ˜[ÛÜš]NŽšY\]X[Ê\™ÜÖÌWK˜\ØÚZHŠJBˆÂˆWÝØ[]OœÙ]Ù^ÜÙ›Ü›X]
+ÛÛÎŽØ[]ŽŽ‘^Ü›Ü›X]Ž\ØÚZJNÂˆBˆ[ÙHYˆ
+›ÛÜÝŽ˜[ÛÜš]NŽšY\]X[Ê\™ÜÖÌWK˜š[˜\žHŠJBˆÂˆWÝØ[]OœÙ]Ù^ÜÙ›Ü›X]
+ÛÛÎŽØ[]ŽŽ‘^Ü›Ü›X]Žš[˜\žJNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘^Ü›Ü›X]›Ý™XÛÙÛš^™YˆŠNÂˆ™]\›ˆYNÂˆBˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÛØYÙ\™XØ]YÙ›Ü›X]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™Ê
+J‹ÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•˜[YH›ÝÜXÚYšYYŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆYˆ
+ŠBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•Ø\›š[™Îˆ\™XØ]Y›Ü›X]È\ÙH›ÛÜÝÙ\šX[^˜][Û‹ÚXÚ\ÈY™™\ˆÝ™\™›ÝÜÈ[™Ü˜\Ú\ËˆÝ\Ü›Üˆ[H\È™Y[ˆ\ØÛÛ[YYˆŠNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ù[˜X›WÛ][\ÚYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•˜[YH›ÝÜXÚYšYYŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆ\œÙWØ›ÛÛØ[™Ý\ÙJ\™ÜÖÌWKÉ—J›ÛÛŠHÂˆWÝØ[]O™[˜X›WÛ][\ÚYÊŠNÂˆWÝØ[]Oœ™]Üš]JWÝØ[]Ùš[KÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆJNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Žš[
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆYŠ\™ÜË™[\J
+JBˆÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆY\ÜØYÙWÝÜš]\Š
+HŠ’[\Ü[ÛÛ[X[™ÎˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—Ù[ÛÛYWˆHÚÝÈÙ[ÛÛYHY\ÜØYÙKˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—š[[ˆHÚÝÈH\ÝÙˆ[]˜Z[X›HÛÛ[X[™ËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—š[ÛÛ[X[™—ˆHÚÝÈHÛÛ[X[™	ÜÈØÝ[Y[][Û‹ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—˜\›ÜÜÈÙ^]ÛÜ™—ˆHÚÝÈÛÛ[X[™È™[]YÈHÙ^]ÛÜ™ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—Ø[]Ú[™›×ˆHÚÝÈØ[]XZ[ˆY™\ÜÈ[™Ý\ˆ[™›ËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—˜˜[[˜ÙWˆHÚÝÈ˜[[˜ÙKˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—˜Y™\ÜÈ[ˆHÚÝÈ[Y™\ÜÙ\ËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—˜Y™\ÜÈ™]×ˆHÜ™X]H™]ÈÝX˜Y™\ÜËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—˜[œÙ™\ˆY™\ÜÏˆ[[Ý[—ˆHÙ[™ÕÈ[ˆY™\ÜËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—œÚÝ×Ý˜[œÙ™\œÈÚ[ŸÝ][™[™ß˜Z[YÛÛWˆHÚÝÈ˜[œØXÝ[ÛœËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—œÝÙY\Ø[Y™\ÜÏ—ˆHÙ[™ÚÛH˜[[˜ÙHÈ[›Ý\ˆØ[]ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—œÙYYˆHÚÝÈÙXÜ™]HÛÜ™È]Ø[ˆ™H\ÙYÈ™XÛÝ™\ˆ\ÈØ[]ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—œ™Yœ™\ÚˆHÞ[˜Ú›Ûš^™HØ[]Ú]HÐSQKUSQV™]ÛÜšËˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—œÝ]\×ˆHÚXÚÈÝ\œ™[Ý]\ÈÙˆØ[]ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—™\œÚ[Û—ˆHÚXÚÈÛÙØ\™H™\œÚ[Û‹ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ—™^]ˆH^]Ø[]ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆBˆ[ÙHYˆ
+
+\™ÜËœÚ^™J
+HOHJH	‰ˆ
+\™ÜË™œ›Û
+
+HOH˜[ŠJBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÙ]ØÛÛ[X[™×ÜÝŠ
+NÂˆBˆ[ÙHYˆ
+
+\™ÜËœÚ^™J
+HOHŠH	‰ˆ
+\™ÜË™œ›Û
+
+HOH›[\ÈŠJBˆÂˆËÈ]HXÚÈÈ™HX›HÈÈš[[\ÈÝX˜ÛÛ[X[™ˆ‚ˆÝŽ™XÝÜÝŽœÝš[™Ïˆ[\×Ø\™ÜÊK\™ÜË™œ›Û
+
+H
+Èˆˆ
+È\™ÜË˜˜XÚÊ
+JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÙ]ØÛÛ[X[™Ý\ØYÙJ[\×Ø\™ÜÊNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÙ]ØÛÛ[X[™Ý\ØYÙJ\™ÜÊNÂˆBˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž˜\›ÜÜÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜË™[\J
+JBˆÂˆ’S•ÕTÐQÑJTÐQÑWÐT“ÔÔÊNÂˆ™]\›ˆYNÂˆBˆÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ï‰ˆÛÛ[X[™Û\ÝHWØÛYØš[™\‹™Ù]ØÛÛ[X[™Û\Ý
+\™ÜÊNÂˆYˆ
+ÛÛ[X[™Û\Ý™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈÛÛ[X[™È›Ý[™Y[[Ûš[™ÈÙ^]ÛÜ™
+ÊHŠNÂˆ™]\›ˆYNÂˆB‚ˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HˆŽÂˆ›ÜŠ]]ÈÛÛœÝ	ˆÛÛ[X[™˜ÛÛ[X[™Û\Ý
+BˆÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆÛYÂˆÛYœ\ÚØ˜XÚÊÛÛ[X[™
+NÂˆÝŽœZ\ÝŽœÝš[™ËÝŽœÝš[™ÏˆØÝ[Y[][ÛˆHWØÛYØš[™\‹™Ù]ÙØÝ[Y[][ÛŠÛY
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HˆˆØÝ[Y[][Û‹™š\œÝÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HˆŽÂ‚ˆ™]\›ˆYNÂŸB‚˜›ÛÛÚ[\WÝØ[]ŽœØØ[—Ý
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝØØ[ˆŠNÂˆYˆ
+\™ÜË™[\J
+JBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÐÐS—Õ
+NÂˆ™]\›ˆYNÂˆB‚ˆËÈ\œÙH[™Y\\™ÜÂˆÝŽ[›Ü™\™YÜÙ]Üž\ÎŽš\ÚˆYÎÂˆ›Üˆ
+ÛÛœÝ]]È	œÈˆ\™ÜÊHÂˆÜž\ÎŽš\ÚYÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ËY
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YYÜXÚYšYYˆŠHÎÂˆ™]\›ˆYNÂˆBˆYËš[œÙ\
+Y
+NÂˆB‚ˆYˆ
+[WÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JHÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—Ü™YYJHŠ•ÐT“’S‘Îˆ\ÈÜ\˜][ÛˆX^H™]™X[HYÈÈH™[[ÝH›ÙH[™Y™™XÝ[Ý\ˆš]˜XÞHŠNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\Ê[œ]Û[™J‘È[ÝHØ[ÈÛÛ[YOÈ‹YJJJHÂˆY\ÜØYÙWÝÜš]\Š
+HŠ–[ÝH]™HØ[˜Ù[YHÜ\˜][ÛˆŠNÂˆ™]\›ˆYNÂˆBˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™JYJNÂˆžHÂˆWÝØ[]OœØØ[—Ý
+YÊNÂˆHØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽÛÛÜ™\›ØÙ\Ü×Ü™XÙ[Ý×ÝšXWÝ[\ÝYÙY[[Ûˆ	™JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+H‹ˆZ]\ˆÛÛ›™XÝÈH\ÝYY[[ÛˆžH\ÜÚ[™ÈK]\ÝYYY[[ÛˆÚ[ˆÝ\[™ÈHØ[]Üˆ\ÙH™\ØØ[—Ø˜ÈÈ™\ØØ[ˆHÚZ[‹ˆŽÂˆHØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™J˜[ÙJNÂˆ™]\›ˆYNÂŸB‚œÚ[\WÝØ[]ŽœÚ[\WÝØ[]
+
+BˆˆWÜ™Yœ™\ÚÜ›ÙÜ™\Ü×Ü™\Ü\Š
+\ÊBˆWÚYWÜ[ŠYJBˆWØ]]×Ü™Yœ™\ÚÙ[˜X›Y
+˜[ÙJBˆWØ]]×Ü™Yœ™\ÚÜ™Yœ™\Ú[™Ê˜[ÙJBˆWÚ[—ÛX[X[Ü™Yœ™\Ú
+˜[ÙJBˆWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+
+BˆWÛ\ÝØXÝ]š]WÝ[YJ[YJ•S
+JBˆWÛØÚÙY
+˜[ÙJBˆWÚ[—ØÛÛ[X[™
+˜[ÙJBžÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝ\ÛZ[š[™È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝ\ÛZ[š[™ËÌJKˆŠTÐQÑWÔÕT•ÓRS’S‘ÊKˆŠ”Ý\Z[š[™È[ˆHY[[Ûˆ
+™×ÛZ[š[™È[™YÛ›Ü™WØ˜]\žH\™HÜ[Û˜[›ÛÛX[œÊKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝÜÛZ[š[™È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝÜÛZ[š[™ËÌJKˆŠ”ÝÜZ[š[™È[ˆHY[[Û‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙ]ÙY[[Ûˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙ]ÙY[[Û‹ÌJKˆŠTÐQÑWÔÑUÑQSSÓŠKˆŠ”Ù][›Ý\ˆY[[ÛˆÈÛÛ›™XÝËˆYˆ]	ÜÈ›Ý[Ý\œË]	Û›Ø˜X›HÜHÛˆ[ÝKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœØ]™WØ˜È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœØ]™WØ˜ËÌJKˆŠ”Ø]™HHÝ\œ™[›ØÚØÚZ[ˆ]KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ™Yœ™\Ú‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœ™Yœ™\ÚÌJKˆŠ”Þ[˜Ú›Ûš^™HH˜[œØXÝ[ÛœÈ[™˜[[˜ÙKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜˜[[˜ÙH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚÝ×Ø˜[[˜ÙKÌJKˆŠTÐQÑWÔÒÕ×ÐSSÑJKˆŠ”ÚÝÈHØ[]	ÜÈ˜[[˜ÙHÙˆHÝ\œ™[HÙ[XÝYXØÛÝ[ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš[˜ÛÛZ[™×Ý˜[œÙ™\œÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚÝ×Ú[˜ÛÛZ[™×Ý˜[œÙ™\œËÌJKˆŠTÐQÑWÒSÓÓRS‘×ÕS”Ñ‘T”ÊKˆŠ”ÚÝÈH[˜ÛÛZ[™È˜[œÙ™\œË[Üˆš[\™YžH]˜Z[Xš[]H[™Y™\ÜÈ[™^——ˆ‚ˆ“Ý]]›Ü›X]—ˆ‚ˆ[[Ý[Ü[
+•Ÿ‘—ŠK™œ›Þ™[—Ÿ›ØÚÙYŸ[›ØÚÙY‹š[™ÐÕÛØ˜[[™^˜[œØXÝ[Ûˆ\ÚY™\ÜÈ[™^ÔX›XÈÙ^KÙ^H[XYÙWHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ^[Y[È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚÝ×Ü^[Y[ËÌJKˆŠTÐQÑWÔVSQS•ÊKˆŠ”ÚÝÈH^[Y[È›ÜˆHÚ]™[ˆ^[Y[QËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜˜×ÚZYÚ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚÝ×Ø›ØÚØÚZ[—ÚZYÚÌJKˆŠ”ÚÝÈH›ØÚØÚZ[ˆZYÚˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜[œÙ™\ˆ‹›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜[œÙ™\‹ÌJKˆŠTÐQÑWÕS”Ñ‘TŠKˆŠ•˜[œÙ™\ˆY™\ÜÏˆ[[Ý[‹ˆYˆH\˜[Y]\ˆš[™^OŒO–ËŒ‹‹‹—Wˆ\ÈÜXÚYšYYHØ[]\Ù\ÈÝ]]È™XÙZ]™YžHY™\ÜÙ\ÈÙˆÜÙH[™XÙ\ËˆYˆÛZ]YHØ[]˜[™Û[HÚÛÜÙ\ÈY™\ÜÈ[™XÙ\ÈÈ™H\ÙYˆ[ˆ[žHØ\ÙK]šY\È]È™\Ý›ÝÈÛÛXš[™HÝ]]ÈXÜ›ÜÜÈ][\HY™\ÜÙ\Ëˆš[Üš]Oˆ\ÈHš[Üš]HÙˆH˜[œØXÝ[Û‹ˆHYÚ\ˆHš[Üš]KHYÚ\ˆH˜[œØXÝ[Ûˆ™YKˆ˜[Y˜[Y\È[ˆš[Üš]HÜ™\ˆ
+œ›ÛHÝÙ\ÝÈYÚ\Ý
+H\™Nˆ[š[\Ü[›Ü›X[[]˜]Yš[Üš]KˆYˆÛZ]YHY˜][˜[YH
+ÙYHHÛÛ[X[™œÙ]š[Üš]WŠH\È\ÙYˆš[™×ÜÚ^™Oˆ\ÈH[X™\ˆÙˆ[œ]ÈÈ[˜ÛYH›Üˆ[˜XÙXXš[]Kˆ][\H^[Y[ÈØ[ˆ™HXYH]Û˜ÙHžHY[™ÈT’WÌˆÜˆY™\Ü×Ìˆ[[Ý[Ìˆ]Ù]\˜H
+™Y›Ü™HH^[Y[QYˆ]	ÜÈ[˜ÛYY
+KˆHœÝX˜XÝ™YYœ›ÛOWˆ\Ý[ÝÜÈ[ÝHÈÚÛÜÙHÚXÚ\Ý[˜][ÛœÈÈ[™H™YHœ›ÛH[œÝXYÙˆHÚ[™ÙHÝ]]ˆH™YHÚ[™HÜ]XÜ›ÜÜÈHÚÜÙ[ˆ\Ý[˜][ÛœÈ›ÜÜ[Û˜[H\]X[Kˆ›Üˆ^[\KÈXZÙHÈ˜[œÙ™\œÈÚ\™HH™YH\ÈZÙ[ˆœ›ÛHHš\œÝ[™\™\Ý[˜][ÛœËÛ™HÛÝ[Îˆ˜[œÙ™\ˆYŒOˆÈYŒˆHYŒÏˆHÝX˜XÝ™YYœ›ÛOL—‹ˆ]	ÜÈØ^HH™YH\ÈŒKˆH˜[[˜ÙHÛÝ[›ÜžH^XÝHHÕ[˜ÛY[™È™Y\Ë[™YŒH	ˆYŒÈÛÝ[™XÙZ]™H‹ŽLH	ˆŽMÍHÕ™\ÜXÝ]™[Kˆ\ÙHœÝX˜XÝ™YYœ›ÛOX[ˆÈÜ™XYH™YHXÜ›ÜÜÈ[\Ý[˜][ÛœËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝÙY\Ý[›Z^X›H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝÙY\Ý[›Z^X›KÌJKˆŠ”Ù[™[[›Z^X›HÝ]]ÈÈ[Ý\œÙ[ˆÚ]š[™×ÜÚ^™HHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝÙY\Ø[‹›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝÙY\Ø[ÌJKˆŠTÐQÑWÔÕÑQTÐS
+KˆŠ”Ù[™[[›ØÚÙY˜[[˜ÙHÈ[ˆY™\ÜËˆYˆH\˜[Y]\ˆš[™^OŒO–ËŒ‹‹‹—WˆÜˆš[™^X[ˆ\ÈÜXÚYšYYHØ[]ÝÙY\ÈÝ]]È™XÙZ]™YžHÜÙHÜˆ[Y™\ÜÈ[™XÙ\Ë™\ÜXÝ]™[KˆYˆÛZ]YHØ[]˜[™Û[HÚÛÜÙ\È[ˆY™\ÜÈ[™^È™H\ÙYˆYˆH\˜[Y]\ˆ›Ý]]ÏO—ˆ\ÈÜXÚYšYY[™ˆˆØ[]Ü]ÈH˜[œØXÝ[Ûˆ[Èˆ]™[ˆÝ]]ËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝÙY\ØXØÛÝ[‹›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝÙY\ØXØÛÝ[ÌJKˆŠTÐQÑWÔÕÑQTÐPÐÓÕS•
+KˆŠ”Ù[™[[›ØÚÙY˜[[˜ÙHœ›ÛHHÚ]™[ˆXØÛÝ[È[ˆY™\ÜËˆYˆH\˜[Y]\ˆš[™^OŒO–ËŒ‹‹‹—WˆÜˆš[™^X[ˆ\ÈÜXÚYšYYHØ[]ÝÙY\ÈÝ]]È™XÙZ]™YžHÜÙHÜˆ[Y™\ÜÈ[™XÙ\Ë™\ÜXÝ]™[KˆYˆÛZ]YHØ[]˜[™Û[HÚÛÜÙ\È[ˆY™\ÜÈ[™^È™H\ÙYˆYˆH\˜[Y]\ˆ›Ý]]ÏO—ˆ\ÈÜXÚYšYY[™ˆˆØ[]Ü]ÈH˜[œØXÝ[Ûˆ[Èˆ]™[ˆÝ]]ËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝÙY\Ø™[ÝÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝÙY\Ø™[ÝËÌJKˆŠTÐQÑWÔÕÑQTÐ‘SÕÊKˆŠ”Ù[™[[›ØÚÙYÝ]]È™[ÝÈH™\ÚÛÈ[ˆY™\ÜËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝÙY\ÜÚ[™ÛH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝÙY\ÜÚ[™ÛKÌJKˆŠTÐQÑWÔÕÑQTÔÒS‘ÓJKˆŠ”Ù[™HÚ[™ÛHÝ]]ÙˆHÚ]™[ˆÙ^H[XYÙHÈ[ˆY™\ÜÈÚ]Ý]Ú[™ÙKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÚYÛ—Ý˜[œÙ™\ˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚYÛ—Ý˜[œÙ™\‹ÌJKˆŠTÐQÑWÔÒQÓ—ÕS”Ñ‘TŠKˆŠ”ÚYÛˆH˜[œØXÝ[Ûˆœ›ÛHHš[KˆYˆH\˜[Y]\ˆ™^ÜÜ˜]×ˆ\ÈÜXÚYšYY˜[œØXÝ[Ûˆ˜]È^]HÝZ]X›H›ÜˆHY[[Ûˆ”ÈÜÙ[™˜]Ý˜[œØXÝ[Ûˆ\È^ÜY—ˆ‚ˆ•\ÙHH\˜[Y]\ˆš[[˜[YOˆÈÜXÚYžHHš[HÈ™XYœ›ÛKˆYˆ›ÝÜXÚYšYYHY˜][[œÚYÛ™YÞÝÝˆÚ[™H\ÙYˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝX›Z]Ý˜[œÙ™\ˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝX›Z]Ý˜[œÙ™\‹ÌJKˆŠ”ÝX›Z]HÚYÛ™Y˜[œØXÝ[Ûˆœ›ÛHHš[KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙ]ÛÙÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙ]ÛÙËÌJKˆŠTÐQÑWÔÑUÓÑÊKˆŠÚ[™ÙHHÝ\œ™[ÙÈ]Z[
+]™[]\Ý™HMŠKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜XØÛÝ[‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜XØÛÝ[ÌJKˆŠTÐQÑWÐPÐÓÕS•
+KˆŠ’Yˆ›È\™Ý[Y[È\™HÜXÚYšYYHØ[]ÚÝÜÈ[H^\Ý[™ÈXØÛÝ[È[Û™ÈÚ]Z\ˆ˜[[˜Ù\Ë—ˆ‚ˆ’YˆH›™]×ˆ\™Ý[Y[\ÈÜXÚYšYYHØ[]Ü™X]\ÈH™]ÈXØÛÝ[Ú]]ÈX™[[š]X[^™YžHH›ÝšYYX™[^
+ÚXÚØ[ˆ™H[\JK—ˆ‚ˆ’YˆHœÝÚ]Úˆ\™Ý[Y[\ÈÜXÚYšYYHØ[]ÝÚ]Ú\ÈÈHXØÛÝ[ÜXÚYšYYžH[™^‹—ˆ‚ˆ’YˆH›X™[ˆ\™Ý[Y[\ÈÜXÚYšYYHØ[]Ù]ÈHX™[ÙˆHXØÛÝ[ÜXÚYšYYžH[™^ˆÈH›ÝšYYX™[^—ˆ‚ˆ’YˆHY×ˆ\™Ý[Y[\ÈÜXÚYšYYHYÈY×Û˜[YOˆ\È\ÜÚYÛ™YÈHÜXÚYšYYXØÛÝ[ÈXØÛÝ[Ú[™^ÌO‹XØÛÝ[Ú[™^Ì‹‹‹‹—ˆ‚ˆ’YˆH[Y×ˆ\™Ý[Y[\ÈÜXÚYšYYHYÜÈ\ÜÚYÛ™YÈHÜXÚYšYYXØÛÝ[ÈXØÛÝ[Ú[™^ÌO‹XØÛÝ[Ú[™^Ìˆ‹‹‹\™H™[[Ý™Y—ˆ‚ˆ’YˆHY×Ù\ØÜš\[Û—ˆ\™Ý[Y[\ÈÜXÚYšYYHYÈY×Û˜[YOˆ\È\ÜÚYÛ™Y[ˆ\˜š]˜\žH^\ØÜš\[Û‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜Y™\ÜÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœš[ØY™\ÜËÌJKˆŠTÐQÑWÐQ‘TÔÊKˆŠ’Yˆ›È\™Ý[Y[È\™HÜXÚYšYYÜˆ[™^ˆ\ÈÜXÚYšYYHØ[]ÚÝÜÈHY˜][ÜˆÜXÚYšYYY™\ÜËˆYˆ˜[ˆ\ÈÜXÚYšYYHØ[]ÚÝÜÈ[H^\Ý[™ÈY™\ÜÙ\È[ˆHÝ\œ™[HÙ[XÝYXØÛÝ[ˆYˆ›™]Èˆ\ÈÜXÚYšYYHØ[]Ü™X]\ÈH™]ÈY™\ÜÈÚ]H›ÝšYYX™[^
+ÚXÚØ[ˆ™H[\JKˆYˆ›[™]×ˆ\ÈÜXÚYšYYHØ[]Ü™X]\È\ÈX[žH™]ÈY™\ÜÙ\È\ÈÜXÚYšYYžHH\™Ý[Y[ÈHY˜][X™[\ÈÙ]›ÜˆH™]ÈY™\ÜÙ\ËˆYˆ›X™[ˆ\ÈÜXÚYšYYHØ[]Ù]ÈHX™[ÙˆHY™\ÜÈÜXÚYšYYžH[™^ˆÈH›ÝšYYX™[^ˆYˆ›Û™K[Ù™—ˆ\ÈÜXÚYšYYHY™\ÜÈ›ÜˆHÜXÚYšYY[™^\ÈÙ[™\˜]Y[™\Ü^YY[™™[Y[X™\™YžHHØ[]ŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœWØY™\ÜÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜[œÜ\™[ÜWØY™\ÜËÌJKˆŠœWØY™\ÜÈØÜ™X]WHŠKˆŠ”ÚÝÈÜˆÜ™X]HHÜZ[ˆS”ÔT‘S•ÜÝ\]X[[HY™\ÜËˆÜ[™[™Èœ›ÛH\ÈY™\ÜÈ™]™X[ÈH›ÝXÝYÝ]][™\È›Ýš]˜]KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœWÜÝ]\È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜[œÜ\™[ÜWÜÝ]\ËÌJKˆŠœWÜÝ]\ÈŠKˆŠ”ÚÝÈ™XY[Û›HÜÝ\]X[[HÙ^H™XY[™\ÜÈ[™YØXÞKÜ›ÝXÝY˜[[˜Ù\ËˆZYÜ˜][Ûˆ™[XZ[œÈ\ØX›YˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš[YÜ˜]YØY™\ÜÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœš[Ú[YÜ˜]YØY™\ÜËÌJKˆŠTÐQÑWÒS•QÔUQÐQ‘TÔÊKˆŠ‘[˜ÛÙHH^[Y[Q[È[ˆ[YÜ˜]YY™\ÜÈ›ÜˆHÝ\œ™[Ø[]X›XÈY™\ÜÈ
+›È\™Ý[Y[\Ù\ÈH˜[™ÛH^[Y[Q
+KÜˆXÛÙH[ˆ[YÜ˜]YY™\ÜÈÈÝ[™\™Y™\ÜÈ[™^[Y[QŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜Y™\Ü×Ø›ÛÚÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜Y™\Ü×Ø›ÛÚËÌJKˆŠTÐQÑWÐQ‘TÔ×Ð“ÓÒÊKˆŠ”š[[[šY\È[ˆHY™\ÜÈ›ÛÚËÜ[Û˜[HY[™ËÙ[][™È[ˆ[žHËÙœ›ÛH]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœØ]™H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœØ]™KÌJKˆŠ”Ø]™HHØ[]]KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœØ]™WÝØ]ÚÛÛ›H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœØ]™WÝØ]ÚÛÛ›KÌJKˆŠ”Ø]™HHØ]Ú[Û›HÙ^\Èš[KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠšY]ÚÙ^H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽšY]ÚÙ^KÌJKˆŠ‘\Ü^HHš]˜]HšY]ÈÙ^KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÜ[™Ù^H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÜ[™Ù^KÌJKˆŠ‘\Ü^HHš]˜]HÜ[™Ù^KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙYY‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙYYÌJKˆŠ‘\Ü^HH[XÝ[K\Ý[H[™[[ÛšXÈÙYYŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ™\ÝÜ™WÚZYÚ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœ™\ÝÜ™WÚZYÚÌJKˆŠ‘\Ü^HH™\ÝÜ™HZYÚŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙ]‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙ]Ý˜\šXX›KÌJKˆŠTÐQÑWÔÑUÕT’PP“JKˆŠ]˜Z[X›HÜ[ÛœÎ—ˆ‚ˆœÙYY[™ÝXYÙWˆ‚ˆˆÙ]HØ[]	ÜÈÙYY[™ÝXYÙK—ˆ‚ˆ˜[Ø^\ËXÛÛ™š\›K]˜[œÙ™\œÈ_—ˆ‚ˆˆÚ]\ˆÈÛÛ™š\›H[œÜ]\Ë—ˆ‚ˆœš[\š[™Ë[Y[X™\œÈ_—ˆ‚ˆˆÚ]\ˆÈš[]Z[Y[™›Ü›X][ÛˆX›Ý]š[™ÈY[X™\œÈ\š[™ÈÛÛ™š\›X][Û‹—ˆ‚ˆœÝÜ™K]Z[™›È_—ˆ‚ˆˆÚ]\ˆÈÝÜ™HÝ]ÛÚ[™È[™›È
+\Ý[˜][ÛˆY™\ÜË^[Y[QÙXÜ™]Ù^JH›Üˆ]\™H™Y™\™[˜ÙK—ˆ‚ˆ˜]]Ë\™Yœ™\Ú_—ˆ‚ˆˆÚ]\ˆÈ]]ÛX]XØ[HÞ[˜Ú›Ûš^™H™]È›ØÚÜÈœ›ÛHHY[[Û‹—ˆ‚ˆœ™Yœ™\Ú]\H[Ü[Z^™KXÛÚ[˜˜\Ù_›ËXÛÚ[˜˜\Ù_Y˜][—ˆ‚ˆˆÙ]HØ[]	ÜÈ™Yœ™\Ú™Z]š[Ý\‹—ˆ‚ˆœš[Üš]HÌ_ŸßWˆ‚ˆˆÙ]H™YHÈY˜][Ý[š[\Ü[Û›Ü›X[Ù[]˜]YÜš[Üš]K—ˆ‚ˆ˜ÛÛ™š\›K[Z\ÜÚ[™Ë\^[Y[ZY_ˆ
+ØœÛÛ]JWˆ‚ˆ˜\ÚË\\ÜÝÛÜ™_ˆ
+Üˆ™]™\ŸXÝ[ÛŸXÜž\
+O—ˆ‚ˆˆXÝ[ÛŽˆ\ÚÈH\ÜÝÛÜ™™Y›Ü™HX[žHXÝ[ÛœÈÝXÚ\È˜[œÙ™\‹]×ˆ‚ˆˆXÜž\ˆØ[YH\ÈXÝ[Û‹]ÙY\ÈHÜ[™Ù^H[˜Üž\Y[ˆY[[ÜžHÚ[ˆ›Ý™YYYˆ‚ˆ[š]ÕVÕVÕ–Õ]ÛZXÏ—ˆ‚ˆˆÙ]HY˜][Õ
+ÝX‹J][š]—ˆ‚ˆ›X^\™[Ü™ËY\[œÚYÛ™Y[—ˆ‚ˆˆÙ]HX^[][H[[Ý[Ùˆ›ØÚÜÈÈXØÙ\[ˆH™[Ü™Ë—ˆ‚ˆ›Z[‹[Ý]]ËXÛÝ[Û—Wˆ‚ˆˆžHÈÙY\]X\Ý]X[žHÝ]]ÈÙˆ˜[YH]X\ÝZ[‹[Ý]]Ë]˜[YK—ˆ‚ˆ›Z[‹[Ý]]Ë]˜[YHÛ—Wˆ‚ˆˆžHÈÙY\]X\ÝZ[‹[Ý]]ËXÛÝ[Ý]]ÈÙˆ]X\Ý]˜[YK—ˆ‚ˆ›Y\™ÙKY\Ý[˜][ÛœÈ_—ˆ‚ˆˆÚ]\ˆÈY\™ÙH][\H^[Y[ÈÈHØ[YH\Ý[˜][ÛˆY™\ÜË—ˆ‚ˆ˜ÛÛ™š\›KX˜XÚÛÙÈ_—ˆ‚ˆˆÚ]\ˆÈØ\›ˆYˆ\™H\È˜[œØXÝ[Ûˆ˜XÚÛÙË—ˆ‚ˆ˜ÛÛ™š\›KX˜XÚÛÙË]™\ÚÛÛ—Wˆ‚ˆˆÙ]H™\ÚÛ›ÜˆÛÛ™š\›KX˜XÚÛÙÈÈÛ›HØ\›ˆYˆH˜[œØXÝ[Ûˆ˜XÚÛÙÈ\ÈÜ™X]\ˆ[ˆˆ›ØÚÜË—ˆ‚ˆ˜ÛÛ™š\›KY^Ü[Ý™\Üš]H_—ˆ‚ˆˆÚ]\ˆÈØ\›ˆYˆHš[HÈ™H^ÜY[™XYH^\ÝË—ˆ‚ˆœ™Yœ™\ÚYœ›ÛKX›ØÚËZZYÚÛ—Wˆ‚ˆˆÙ]HZYÚ™Y›Ü™HÚXÚÈYÛ›Ü™H›ØÚÜË—ˆ‚ˆ˜]]Ë[ÝË\š[Üš]H_—ˆ‚ˆˆÚ]\ˆÈ]]ÛX]XØ[H\ÙHHÝÈš[Üš]H™YH]™[Ú[ˆ]	ÜÈØY™HÈÈÛË—ˆ‚ˆœÙYÜ™YØ]K\™KY›ÜšË[Ý]]È_—ˆ‚ˆˆÙ]\ÈYˆ[ÝH[[™ÈÜ[™Ý]]ÈÛˆ›ÝÕS‘HÙ^H™]\Ú[™È›ÜšË—ˆ‚ˆšÙ^K\™]\ÙK[Z]YØ][ÛŒˆ_—ˆ‚ˆˆÙ]\ÈYˆ[ÝH\™H›ÝÝ\™HÚ]\ˆ[ÝHÚ[Ü[™ÛˆHÙ^H™]\Ú[™ÈÕ›ÜšÈ]\‹—ˆ‚ˆœÝX˜Y™\ÜË[ÛÚØZXYXZ›ÜŽZ[›Ü—ˆ‚ˆˆÙ]HÛÚØZXYÚ^™\È›ÜˆHÝX˜Y™\ÜÈ\ÚX›K—ˆ‚ˆœÙYÜ™YØ][Û‹ZZYÚ—ˆ‚ˆˆÙ]ÈHZYÚÙˆHÙ^H™]\Ú[™È›ÜšÈ[ÝHØ[È\ÙKÈ\ÙHY˜][—ˆ‚ˆšYÛ›Ü™KYœ˜XÝ[Û˜[[Ý]]È_—ˆ‚ˆˆÚ]\ˆÈYÛ›Ü™Hœ˜XÝ[Û˜[Ý]]È]™\Ý[[ˆ™]ÜÜÈÚ[ˆÜ[™[™ÈYHÈ™YK—ˆ‚ˆšYÛ›Ü™K[Ý]]ËXX›Ý™H[[Ý[—ˆ‚ˆˆYÛ›Ü™HÝ]]ÈÙˆ[[Ý[X›Ý™H\È™\ÚÛÚ[ˆÜ[™[™Ëˆ˜[YH\È˜[œÛ]YÈHX^[][H˜[YH
+NZ[[ÛŠHÚXÚ\ØX›\È\Èš[\‹—ˆ‚ˆšYÛ›Ü™K[Ý]]ËX™[ÝÈ[[Ý[—ˆ‚ˆˆYÛ›Ü™HÝ]]ÈÙˆ[[Ý[™[ÝÈ\È™\ÚÛÚ[ˆÜ[™[™Ë—ˆ‚ˆ˜XÚË]\Ù\È_—ˆ‚ˆˆÚ]\ˆÈÙY\˜XÚÈÙˆÝÛ™YÝ]]È\Ù\Ë—ˆ‚ˆ˜˜XÚÙÜ›Ý[™\Þ[˜ÈÙ™Ÿ™]\ÙK]Ø[]\\ÜÝÛÜ™Ý\ÝÛKX˜XÚÙÜ›Ý[™\\ÜÝÛÜ™—ˆ‚ˆˆÙ]\ÈÈ[˜X›HØØ[›š[™È[ˆH˜XÚÙÜ›Ý[™Ú]\ÝHšY]ÈÙ^HÚ[HHØ[]\ÈØÚÙY—ˆ‚ˆœÙ]\X˜XÚÙÜ›Ý[™[Z[š[™È_—ˆ‚ˆˆÚ]\ˆÈ[˜X›H˜XÚÙÜ›Ý[™Z[š[™ËˆÙ]\ÈÈÝ\ÜH™]ÛÜšÈ[™ÈÙ]HÚ[˜ÙHÈ™XÙZ]™H™]ÈÕ—ˆ‚ˆ™]šXÙK[˜[YH]šXÙWÛ˜[YVÎ™]šXÙWÜÜX×O—ˆ‚ˆˆ]šXÙH˜[YH›Üˆ\™Ø\™HØ[]—ˆ‚ˆ™^ÜY›Ü›X]˜š[˜\žWŸ˜\ØÚZW—ˆ‚ˆˆØ]™H[^ÜYš[\È\Èš[˜\žH
+Ø[››Ý™HÛÜYY[™\ÝY
+HÜˆ\ØÚZH
+Ø[ˆ™JK—ˆ‚ˆ›ØYY\™XØ]YY›Ü›X]È_—ˆ‚ˆˆÚ]\ˆÈ[˜X›H[\Ü[™È]H[ˆ\™XØ]Y›Ü›X]Ë—ˆ‚ˆœÚÝË]Ø[][˜[YK]Ú[‹[ØÚÙY_—ˆ‚ˆˆÙ]\ÈYˆ[ÝHÛÝ[ZÙHÈ\Ü^HHØ[]˜[YHÚ[ˆØÚÙY—ˆ‚ˆ™[˜X›K[][\ÚYËY^\š[Y[[_—ˆ‚ˆˆÙ]\ÈÈ[ÝÈ][\ÚYÈÛÛ[X[™Ëˆ][\ÚYÈX^HÝ\œ™[H™H^Ú]X›HYˆ\Y\ÈÈ›Ý\ÝXXÚÝ\‹—ˆ‚ˆš[˜XÝ]š]K[ØÚË][Y[Ý][œÚYÛ™Y[—ˆ‚ˆˆÝÈX[žHÙXÛÛ™ÈÈØZ]™Y›Ü™HØÚÚ[™ÈHØ[]
+È\ØX›JKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™[˜Üž\YÜÙYY‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™[˜Üž\YÜÙYYÌJKˆŠ‘\Ü^HH[˜Üž\Y[XÝ[K\Ý[H[™[[ÛšXÈÙYYˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ™\ØØ[—ÜÜ[‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœ™\ØØ[—ÜÜ[ÌJKˆŠ”™\ØØ[ˆH›ØÚØÚZ[ˆ›ÜˆÜ[Ý]]ËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™Ù]ÝÚÙ^H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™Ù]ÝÚÙ^KÌJKˆŠTÐQÑWÑÑUÕÒÑVJKˆŠ‘Ù]H˜[œØXÝ[ÛˆÙ^H
+ŠH›ÜˆHÚ]™[ˆY‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙ]ÝÚÙ^H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙ]ÝÚÙ^KÌJKˆŠTÐQÑWÔÑUÕÒÑVJKˆŠ”Ù]H˜[œØXÝ[ÛˆÙ^H
+ŠH›ÜˆHÚ]™[ˆYˆ[ˆØ\ÙHHØ\ÈXYHžHÛÛYHÝ\ˆ]šXÙHÜˆÜ™\HØ[]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜ÚXÚ×ÝÚÙ^H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜ÚXÚ×ÝÚÙ^KÌJKˆŠTÐQÑWÐÒPÒ×ÕÒÑVJKˆŠÚXÚÈH[[Ý[ÛÚ[™ÈÈY™\ÜÏˆ[ˆY‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™Ù]ÝÜ›ÛÙˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™Ù]ÝÜ›ÛÙ‹ÌJKˆŠTÐQÑWÑÑUÕÔ“ÓÑŠKˆŠ‘Ù[™\˜]HHÚYÛ˜]\™H›Ýš[™È[™ÈÙ[ÈY™\ÜÏˆ[ˆY‹Ü[Û˜[HÚ]HÚ[[™ÙHÝš[™ÈY\ÜØYÙO‹\Ú[™ÈZ]\ˆH˜[œØXÝ[ÛˆÙXÜ™]Ù^H
+Ú[ˆY™\ÜÏˆ\È›Ý[Ý\ˆØ[]	ÜÈY™\ÜÊHÜˆHšY]ÈÙXÜ™]Ù^H
+Ý\Ú\ÙJKÚXÚÙ\È›Ý\ØÛÜÙHHÙXÜ™]Ù^KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜ÚXÚ×ÝÜ›ÛÙˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜ÚXÚ×ÝÜ›ÛÙ‹ÌJKˆŠTÐQÑWÐÒPÒ×ÕÔ“ÓÑŠKˆŠÚXÚÈH›ÛÙˆ›Üˆ[™ÈÛÚ[™ÈÈY™\ÜÏˆ[ˆYˆÚ]HÚ[[™ÙHÝš[™ÈY\ÜØYÙOˆYˆ[žKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™Ù]ÜÜ[™Ü›ÛÙˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™Ù]ÜÜ[™Ü›ÛÙ‹ÌJKˆŠTÐQÑWÑÑUÔÔS‘Ô“ÓÑŠKˆŠ‘Ù[™\˜]HHÚYÛ˜]\™H›Ýš[™È][ÝHÙ[™\˜]YYˆ\Ú[™ÈHÜ[™ÙXÜ™]Ù^KÜ[Û˜[HÚ]HÚ[[™ÙHÝš[™ÈY\ÜØYÙO‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜ÚXÚ×ÜÜ[™Ü›ÛÙˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜ÚXÚ×ÜÜ[™Ü›ÛÙ‹ÌJKˆŠTÐQÑWÐÒPÒ×ÔÔS‘Ô“ÓÑŠKˆŠÚXÚÈHÚYÛ˜]\™H›Ýš[™È]HÚYÛ™\ˆÙ[™\˜]YY‹Ü[Û˜[HÚ]HÚ[[™ÙHÝš[™ÈY\ÜØYÙO‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™Ù]Ü™\Ù\™WÜ›ÛÙˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™Ù]Ü™\Ù\™WÜ›ÛÙ‹ÌJKˆŠTÐQÑWÑÑUÔ‘TÑT•‘WÔ“ÓÑŠKˆŠ‘Ù[™\˜]HHÚYÛ˜]\™H›Ýš[™È][ÝHÝÛˆ]X\Ý\È]XÚÜ[Û˜[HÚ]HÚ[[™ÙHÝš[™ÈY\ÜØYÙO‹—ˆ‚ˆ’Yˆ	Ø[	È\ÈÜXÚYšYY[ÝH›Ý™HH[\™HÝ[HÙˆ[Ùˆ[Ý\ˆ^\Ý[™ÈXØÛÝ[ÉÈ˜[[˜Ù\Ë—ˆ‚ˆ“Ý\Ú\ÙK[ÝH›Ý™HH™\Ù\™HÙˆHÛX[\ÝÜÜÚX›H[[Ý[X›Ý™H[[Ý[ˆ]˜Z[X›H[ˆ[Ý\ˆÝ\œ™[XØÛÝ[ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜ÚXÚ×Ü™\Ù\™WÜ›ÛÙˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜ÚXÚ×Ü™\Ù\™WÜ›ÛÙ‹ÌJKˆŠTÐQÑWÐÒPÒ×Ô‘TÑT•‘WÔ“ÓÑŠKˆŠÚXÚÈHÚYÛ˜]\™H›Ýš[™È]HÝÛ™\ˆÙˆY™\ÜÏˆÛÈ]X\Ý\È]XÚÜ[Û˜[HÚ]HÚ[[™ÙHÝš[™ÈY\ÜØYÙO‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÚÝ×Ý˜[œÙ™\œÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚÝ×Ý˜[œÙ™\œËÌJKˆŠTÐQÑWÔÒÕ×ÕS”Ñ‘T”ÊKˆËÈÙY[Z[™ÛHœ›ÚÙ[ˆ›Ü›X][™ÈÈÛÛ\[œØ]H›ÜˆH˜XÚÜÛ\Ú™Y›Ü™HH][Ý\Ë‚ˆŠ”ÚÝÈH[˜ÛÛZ[™ËÛÝ]ÛÚ[™È˜[œÙ™\œÈÚ][ˆ[ˆÜ[Û˜[ZYÚ˜[™ÙK——ˆ‚ˆ“Ý]]›Ü›X]—ˆ‚ˆ’[ˆÜˆÛÚ[˜˜\ÙNˆ›ØÚÈ[X™\‹˜›ØÚ×Ÿš[—‹[YK[[Ý[˜[œØXÝ[Ûˆ\Ú^[Y[QÝX˜Y™\ÜÈ[™^‹W‹›ÝWˆ‚ˆ“Ý]ˆ›ØÚÈ[X™\‹›Ý]‹[YK[[Ý[
+‹˜[œØXÝ[Ûˆ\Ú^[Y[Q™YK\Ý[˜][ÛœË[œ]Y™\ÜÙ\ÊŠ‹‹W‹›ÝWˆ‚ˆ”ÛÛˆœÛÛ‹š[—‹[YK[[Ý[˜[œØXÝ[Ûˆ\Ú^[Y[YÝX˜Y™\ÜÈ[™^‹W‹›ÝKÝX›HÜ[™›ÝWˆ‚ˆ”[™[™ÈÜˆ˜Z[Yˆ™˜Z[YŸœ[™[™×‹›Ý]‹[YK[[Ý[
+‹˜[œØXÝ[Ûˆ\Ú^[Y[Q™YK[œ]Y™\ÜÙ\ÊŠ‹‹W‹›ÝW—ˆ‚ˆŠˆ^ÛY[™ÈÚ[™ÙH[™™YK—ˆ‚ˆŠŠˆÙ]ÙˆY™\ÜÈ[™XÙ\È\ÙY\È[œ]È[ˆ\È˜[œÙ™\‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™^ÜÝ˜[œÙ™\œÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™^ÜÝ˜[œÙ™\œËÌJKˆŠ™^ÜÝ˜[œÙ™\œÈÚ[ŸÝ][[™[™ß˜Z[YÛÛÛÚ[˜˜\ÙWHÚ[™^OŒO–ËŒ‹‹‹—WHÏZ[—ÚZYÚˆÏX^ÚZYÚ—WHÛÝ]]Oš[\]—HÛÜ[ÛOÚ]ÚÙ^\Ï—HŠKˆŠ‘^ÜÈÔÕˆH[˜ÛÛZ[™ËÛÝ]ÛÚ[™È˜[œÙ™\œÈÚ][ˆ[ˆÜ[Û˜[ZYÚ˜[™ÙKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š[œÜ[ÛÝ]]È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž[œÜ[ÛÝ]]ËÌJKˆŠTÐQÑWÕS”ÔS•ÓÕUUÊKˆŠ”ÚÝÈH[œÜ[Ý]]ÈÙˆHÜXÚYšYYY™\ÜÈÚ][ˆ[ˆÜ[Û˜[[[Ý[˜[™ÙKˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ™\ØØ[—Ø˜È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœ™\ØØ[—Ø›ØÚØÚZ[‹ÌJKˆŠTÐQÑWÔ‘TÐÐS—ÐÊKˆŠ”™\ØØ[ˆH›ØÚØÚZ[ˆœ›ÛHØÜ˜]ÚˆYˆš\™ˆ\ÈÜXÚYšYY[ÝHÚ[ÜÙH[žH[™›Ü›X][ÛˆÚXÚØ[ˆ›Ý™H™XÛÝ™\™Yœ›ÛHH›ØÚØÚZ[ˆ]Ù[‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙ]ÝÛ›ÝH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙ]ÝÛ›ÝKÌJKˆŠTÐQÑWÔÑUÕÓ“ÕJKˆŠ”Ù][ˆ\˜š]˜\žHÝš[™È›ÝH›ÜˆHY‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™Ù]ÝÛ›ÝH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™Ù]ÝÛ›ÝKÌJKˆŠTÐQÑWÑÑUÕÓ“ÕJKˆŠ‘Ù]HÝš[™È›ÝH›ÜˆHYˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙ]Ù\ØÜš\[Ûˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙ]Ù\ØÜš\[Û‹ÌJKˆŠTÐQÑWÔÑUÑTÐÔ’TSÓŠKˆŠ”Ù][ˆ\˜š]˜\žH\ØÜš\[Ûˆ›ÜˆHØ[]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™Ù]Ù\ØÜš\[Ûˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™Ù]Ù\ØÜš\[Û‹ÌJKˆŠTÐQÑWÑÑUÑTÐÔ’TSÓŠKˆŠ‘Ù]H\ØÜš\[ÛˆÙˆHØ[]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝ]\È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝ]\ËÌJKˆŠ”ÚÝÈHØ[]	ÜÈÝ]\ËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠØ[]Ú[™›È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽØ[]Ú[™›ËÌJKˆŠ”ÚÝÈHØ[]	ÜÈ[™›Ü›X][Û‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÚYÛˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚYÛ‹ÌJKˆŠTÐQÑWÔÒQÓŠKˆŠ”ÚYÛˆHÛÛ[ÈÙˆHš[HÚ]HÚ]™[ˆÝX˜Y™\ÜÈ
+ÜˆHXZ[ˆY™\ÜÈYˆ›ÝÜXÚYšYY
+HŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™\šYžH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™\šYžKÌJKˆŠTÐQÑWÕ‘T’Q–JKˆŠ•™\šYžHHÚYÛ˜]\™HÛˆHÛÛ[ÈÙˆHš[KˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™^ÜÚÙ^WÚ[XYÙ\È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™^ÜÚÙ^WÚ[XYÙ\ËÌJKˆŠTÐQÑWÑVÔ•ÒÑVWÒSPQÑTÊKˆŠ‘^ÜHÚYÛ™YÙ]ÙˆÙ^H[XYÙ\ÈÈHš[[˜[YO‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš[\ÜÚÙ^WÚ[XYÙ\È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žš[\ÜÚÙ^WÚ[XYÙ\ËÌJKˆŠTÐQÑWÒSTÔ•ÒÑVWÒSPQÑTÊKˆŠ’[\ÜHÚYÛ™YÙ^H[XYÙ\È\Ý[™™\šYžHZ\ˆÜ[Ý]\ËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš×ÚÙ^WÚ[XYÙ\×ÜÞ[˜È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žš×ÚÙ^WÚ[XYÙ\×ÜÞ[˜ËÌJKˆŠTÐQÑWÒ×ÒÑVWÒSPQÑT×ÔÖSÊKˆŠ”Þ[˜Ú›Ûš^™\ÈÙ^H[XYÙ\ÈÚ]HÈØ[]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš×Ü™XÛÛ›™XÝ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žš×Ü™XÛÛ›™XÝÌJKˆŠTÐQÑWÒ×Ô‘PÓÓ“‘PÕ
+KˆŠ][\ÈÈ™XÛÛ›™XÝÈØ[]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™^ÜÛÝ]]È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™^ÜÛÝ]]ËÌJKˆŠTÐQÑWÑVÔ•ÓÕUUÊKˆŠ‘^ÜHÙ]ÙˆÝ]]ÈÝÛ™YžH\ÈØ[]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš[\ÜÛÝ]]È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žš[\ÜÛÝ]]ËÌJKˆŠTÐQÑWÒSTÔ•ÓÕUUÊKˆŠ’[\ÜHÙ]ÙˆÝ]]ÈÝÛ™YžH\ÈØ[]ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÚÝ×Ý˜[œÙ™\ˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚÝ×Ý˜[œÙ™\‹ÌJKˆŠTÐQÑWÔÒÕ×ÕS”Ñ‘TŠKˆŠ”ÚÝÈ[™›Ü›X][ÛˆX›Ý]H˜[œÙ™\ˆËÙœ›ÛH\ÈY™\ÜËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ\ÜÝÛÜ™‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜Ú[™ÙWÜ\ÜÝÛÜ™ÌJKˆŠÚ[™ÙHHØ[]	ÜÈ\ÜÝÛÜ™ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ^[Y[ÚY‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœ^[Y[ÚYÌJKˆŠTÐQÑWÔVSQS•ÒQ
+KˆŠ‘Ù[™\˜]HH™]È˜[™ÛH[Ú^™H^[Y[Y
+ØœÛÛ]JKˆ\ÙHÚ[™H[™[˜Üž\YÛˆH›ØÚØÚZ[‹ÙYH[YÜ˜]YØY™\ÜÈ›Üˆ[˜Üž\YÚÜ^[Y[YËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™™YH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœš[Ù™YWÚ[™›ËÌJKˆŠ”š[H[™›Ü›X][ÛˆX›Ý]HÝ\œ™[™YH[™˜[œØXÝ[Ûˆ˜XÚÛÙËˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœ™\\™WÛ][\ÚYÈ‹›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœ™\\™WÛ][\ÚYËÌJKˆŠ‘^Ü]H™YYYÈÜ™X]HH][\ÚYÈØ[]ŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›XZÙWÛ][\ÚYÈ‹›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›XZÙWÛ][\ÚYËÌJKˆŠTÐQÑWÓPRÑWÓUSTÒQÊKˆŠ•\›ˆ\ÈØ[][ÈH][\ÚYÈØ[]ŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™^Ú[™ÙWÛ][\ÚY×ÚÙ^\È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™^Ú[™ÙWÛ][\ÚY×ÚÙ^\ËÌJKˆŠTÐQÑWÑVÒS‘ÑWÓUSTÒQ×ÒÑVTÊKˆŠ”\™›Ü›\È^˜H][\ÚYÈÙ^\È^Ú[™ÙH›Ý[™Ëˆ™YYY›Üˆ\˜š]˜\žHKÓˆ][\ÚYÈØ[]ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™^ÜÛ][\ÚY×Ú[™›È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™^ÜÛ][\ÚYËÌJKˆŠTÐQÑWÑVÔ•ÓUSTÒQ×ÒS‘“ÊKˆŠ‘^Ü][\ÚYÈ[™›È›ÜˆÝ\ˆ\XÚ\[ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš[\ÜÛ][\ÚY×Ú[™›È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žš[\ÜÛ][\ÚYËÌJKˆŠTÐQÑWÒSTÔ•ÓUSTÒQ×ÒS‘“ÊKˆŠ’[\Ü][\ÚYÈ[™›Èœ›ÛHÝ\ˆ\XÚ\[ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÚYÛ—Û][\ÚYÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚYÛ—Û][\ÚYËÌJKˆŠTÐQÑWÔÒQÓ—ÓUSTÒQÊKˆŠ”ÚYÛˆH][\ÚYÈ˜[œØXÝ[Ûˆœ›ÛHHš[HŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÝX›Z]Û][\ÚYÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÝX›Z]Û][\ÚYËÌJKˆŠTÐQÑWÔÕP“RUÓUSTÒQÊKˆŠ”ÝX›Z]HÚYÛ™Y][\ÚYÈ˜[œØXÝ[Ûˆœ›ÛHHš[HŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™^ÜÜ˜]×Û][\ÚY×Ý‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™^ÜÜ˜]×Û][\ÚYËÌJKˆŠTÐQÑWÑVÔ•ÔU×ÓUSTÒQ×Õ
+KˆŠ‘^ÜHÚYÛ™Y][\ÚYÈ˜[œØXÝ[ÛˆÈHš[HŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓSTÊKˆŠ’[\™˜XÙHÚ]HSTÈ
+][\ÚYÈY\ÜØYÚ[™ÈÞ\Ý[JWˆ‚ˆÝX˜ÛÛ[X[™ˆ\ÈÛ™HÙŽ—ˆ‚ˆˆ[š][™›ËÚYÛ™\‹\Ý™^Þ[˜Ë˜[œÙ™\‹[]KÙ[™™XÙZ]™K^Ü›ÝKÚÝËÙ][ˆ‚ˆˆÙ[™ÜÚYÛ™\—ØÛÛ™šYËÝ\Ø]]×ØÛÛ™šYËÝÜØ]]×ØÛÛ™šYË]]×ØÛÛ™šYËÛÛ™šY×ØÚXÚÜÝ[Wˆ‚ˆ‘Ù][X›Ý]HÝX˜ÛÛ[X[™Ú]ˆ[[\ÈÝX˜ÛÛ[X[™‹Üˆ[[\ÈÝX˜ÛÛ[X[™ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È[š]‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÒS’U
+KˆŠ’[š]X[^™H[™ÛÛ™šYÝ\™HHSTÈ›ÜˆKÓˆH[X™\ˆÙˆ™\]Z\™YÚYÛ™\œËÛ[X™\ˆÙˆ]]Üš^™YÚYÛ™\œÈ][\ÚYÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È[™›È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÒS‘“ÊKˆŠ‘\Ü^HÝ\œ™[STÈÛÛ™šYÝ\˜][ÛˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÚYÛ™\ˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÒQÓ‘TŠKˆŠ”Ù]Üˆ[ÙYžH]]Üš^™YÚYÛ™\ˆ[™›È
+Ú[™ÛK]ÛÜ™X™[˜[œÜÜY™\ÜËÕY™\ÜÊKÜˆ\Ý[ÚYÛ™\œÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È\Ý‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÓTÕ
+KˆŠ“\Ý[Y\ÜØYÙ\ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È™^‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×Ó‘V
+KˆŠ‘]˜[X]HH™^ÜÜÚX›H][\ÚYË\™[]YXÝ[ÛŠÊHXØÛÜ™[™ÈÈØ[]Ý]K[™^XÝ]HÜˆÙ™™\ˆ›ÜˆÚÚXÙWˆ‚ˆžH\Ú[™È	ÜÞ[˜ÉÈ›ØÙ\ÜÚ[™ÈÙˆØZ][™ÈY\ÜØYÙ\ÈÚ]][\ÚYÈÞ[˜È[™›ÈØ[ˆ™H›Ü˜ÙY™YØ\™\ÜÈÙˆØ[]Ý]HŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÞ[˜È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÖSÊKˆŠ‘›Ü˜ÙHÙ[™\˜][ÛˆÙˆ][\ÚYÈÞ[˜È[™›È™YØ\™\ÜÈÙˆØ[]Ý]KÈ™XÛÝ™\ˆœ›ÛHÜXÚX[Ú]X][ÛœÈZÙHœÝ[H]Wˆ\œ›ÜœÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È˜[œÙ™\ˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÕS”Ñ‘TŠKˆŠ’[š]X]H˜[œÙ™\ˆÚ]STÈÝ\ÜÈ\™Ý[Y[ÈY[XØ[È›Ü›X[	Ý˜[œÙ™\‰ÈÛÛ[X[™\™Ý[Y[Ë›Üˆ[™›ÈÙYH\™HŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È[]H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÑSUJKˆŠ‘[]HHÚ[™ÛHY\ÜØYÙHžHÚ]š[™È]ÈYÜˆ[]H[Y\ÜØYÙ\ÈžH\Ú[™È	Ø[	ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÙ[™‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÑS‘
+KˆŠ”Ù[™HÚ[™ÛHY\ÜØYÙHžHÚ]š[™È]ÈYÜˆÙ[™[ØZ][™ÈY\ÜØYÙ\ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È™XÙZ]™H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×Ô‘PÑRU‘JKˆŠÚXÚÈšYÚ]Ø^H›Üˆ™]ÈY\ÜØYÙ\ÈÈ™XÙZ]™HŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È^Ü‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÑVÔ•
+KˆŠ•Üš]HHÛÛ[ÙˆHY\ÜØYÙHÈHš[H›[\×ÛY\ÜØYÙWØÛÛ[ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È›ÝH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×Ó“ÕJKˆŠ”Ù[™HÛ™K[[™HY\ÜØYÙHÈ[ˆ]]Üš^™YÚYÛ™\‹Y[YšYYžH]ÈX™[ÜˆÚÝÈ[žHØZ][™È[œ™XY›Ý\ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÚÝÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÒÕÊKˆŠ”ÚÝÈ]Z[Y[™›ÈX›Ý]HÚ[™ÛHY\ÜØYÙHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÙ]‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÑU
+KˆŠ]˜Z[X›HÜ[ÛœÎ—ˆ‚ˆ˜]]Ë\Ù[™_—ˆ‚ˆˆÚ]\ˆÈ]]ÛX]XØ[HÙ[™™]ÛHÙ[™\˜]YY\ÜØYÙ\ÈšYÚ]Ø^K—ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÙ[™ÜÚYÛ™\—ØÛÛ™šYÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÑS‘ÔÒQÓ‘T—ÐÓÓ‘’QÊKˆŠ”Ù[™ÛÛ\]YÚYÛ™\ˆÛÛ™šYÈÈ[Ý\ˆ]]Üš^™YÚYÛ™\œÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÝ\Ø]]×ØÛÛ™šYÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÕT•ÐUU×ÐÓÓ‘’QÊKˆŠ”Ý\]]ËXÛÛ™šYÈ]H]]ËXÛÛ™šYÈX[˜YÙ\‰ÜÈØ[]žH\ÜÝZ[™È]]ËXÛÛ™šYÈÚÙ[œÈ[™Ü[Û˜[HÙ]Ý\œÉÈX™[ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÛÛ™šY×ØÚXÚÜÝ[H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÐÓÓ‘’Q×ÐÒPÒÔÕSJKˆŠ‘Ù]HÚXÚÜÝ[H][ÝÜÈÚYÛ™\œÈÈX\Ú[HÚXÚÈ›ÜˆY[XØ[STÈÛÛ™šYÝ\˜][ÛˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\ÈÝÜØ]]×ØÛÛ™šYÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÔÕÔÐUU×ÐÓÓ‘’QÊKˆŠ‘[]H[žH]]ËXÛÛ™šYÈÚÙ[œÈ[™X›ÜH]]ËXÛÛ™šYÈ›ØÙ\ÜÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›[\È]]×ØÛÛ™šYÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›[\ËÌJKˆŠTÐQÑWÓST×ÐUU×ÐÓÓ‘’QÊKˆŠ”Ý\]]ËXÛÛ™šYÈžH\Ú[™ÈHÚÙ[ˆ™XÙZ]™Yœ›ÛHH]]ËXÛÛ™šYÈX[˜YÙ\ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šœš[Üš[™È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žœš[Üš[™ËÌJKˆŠTÐQÑWÔ’S•Ô’S‘ÊKˆŠ”š[Hš[™ÊÊH\ÙYÈÜ[™HÚ]™[ˆÙ^H[XYÙHÜˆ˜[œØXÝ[Ûˆ
+YˆHš[™ÈÚ^™H\ÈˆJW—ˆ‚ˆ“Ý]]›Ü›X]—ˆ‚ˆ’Ù^H[XYÙK˜XœÛÛ]W‹\ÝÙˆš[™ÜÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÙ]Üš[™È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÙ]Üš[™ËÌJKˆŠTÐQÑWÔÑUÔ’S‘ÊKˆŠ”Ù]Hš[™È\ÙY›ÜˆHÚ]™[ˆÙ^H[XYÙKÛÈ]Ø[ˆ™H™]\ÙY[ˆH›ÜšÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š[œÙ]Üš[™È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž[œÙ]Üš[™ËÌJKˆŠTÐQÑWÕS”ÑUÔ’S‘ÊKˆŠ•[œÙ]ÈHš[™È\ÙY›ÜˆHÚ]™[ˆÙ^H[XYÙHÜˆ˜[œØXÝ[ÛˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœØ]™WÚÛ›ÝÛ—Üš[™ÜÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœØ]™WÚÛ›ÝÛ—Üš[™ÜËÌJKˆŠTÐQÑWÔÐU‘WÒÓ“ÕÓ—Ô’S‘ÔÊKˆŠ”Ø]™HÛ›ÝÛˆš[™ÜÈÈHÚ\™Yš[™ÜÈ]X˜\ÙHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™œ™Y^™H‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™œ™Y^™KÌJKˆŠTÐQÑWÑ”‘QV‘JKˆŠ‘œ™Y^™HHÚ[™ÛHÝ]]žHÙ^H[XYÙHÛÈ]Ú[›Ý™H\ÙYŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š]È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž]ËÌJKˆŠTÐQÑWÕUÊKˆŠ•]ÈHÚ[™ÛHÝ]]žHÙ^H[XYÙHÛÈ]X^H™H\ÙYYØZ[ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™œ›Þ™[ˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™œ›Þ™[‹ÌJKˆŠTÐQÑWÑ”“Ö‘SŠKˆŠÚXÚÜÈÚ]\ˆHÚ]™[ˆÝ]]\ÈÝ\œ™[Hœ›Þ™[ˆžHÙ^H[XYÙHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›ØÚÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›ØÚËÌJKˆŠTÐQÑWÓÐÒÊKˆŠ“ØÚÈHØ[]ÛÛœÛÛK™\]Z\š[™ÈHØ[]\ÜÝÛÜ™ÈÛÛ[YHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š›™]ÜÝ]È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›™]ÜÝ]ËÌJKˆŠTÐQÑWÓ‘UÔÕUÊKˆŠ”š[ÈÚ[\H™]ÛÜšÈÝ]ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœX›X×Û›Ù\È‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœX›X×Û›Ù\ËÌJKˆŠTÐQÑWÔP“P×Ó“ÑTÊKˆŠ“\ÝÈÛ›ÝÛˆX›XÈ›Ù\ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠÙ[ÛÛYH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽÙ[ÛÛYKÌJKˆŠTÐQÑWÕÑSÓÓQJKˆŠ”š[È˜\ÚXÈ[™›ÈX›Ý]ÐSQKUSQV›Üˆš\œÝ[YH\Ù\œÈŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š™\œÚ[Ûˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž™\œÚ[Û‹ÌJKˆŠTÐQÑWÕ‘T”ÒSÓŠKˆŠ”™]\›œÈ™\œÚ[Ûˆ[™›Ü›X][ÛˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜ÛX\ˆ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜ÛX\‹ÌJKˆŠTÐQÑWÐÓPTŠKˆŠÛX\ˆHÛÛœÛÛHØÜ™Y[ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœÚÝ×Ü\—ØÛÙH‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœÚÝ×Ü\—ØÛÙKÌJKˆŠTÐQÑWÔÒÕ×ÔT—ÐÓÑJKˆŠ”ÚÝÈY™\ÜÈ\ÈTˆÛÙHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Šš[‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Žš[ÌJKˆŠTÐQÑWÒS
+KˆŠ”ÚÝÈH[ÙXÝ[ÛˆÜˆHØÝ[Y[][ÛˆX›Ý]HÛÛ[X[™‹ˆŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\Š˜\›ÜÜÈ‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž˜\›ÜÜËÌJKˆŠTÐQÑWÐT“ÔÔÊKˆŠ”ÙX\˜Ú[ÛÛ[X[™\ØÜš\[ÛœÈ›ÜˆÙ^]ÛÜ™
+ÊHŠJNÂˆWØÛYØš[™\‹œÙ]Ú[™\ŠœØØ[—Ý‹ˆ›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]ŽœØØ[—ÝÌJKˆŠTÐQÑWÔÐÐS—Õ
+KˆŠ”ØØ[ˆH˜[œØXÝ[ÛœÈÚ]™[ˆžHYŠÊK›ØÙ\ÜÚ[™È[H[™ÛÚÚ[™È›ÜˆÝ]]ÈŠJNÂˆWØÛYØš[™\‹œÙ]Ý[šÛ›ÝÛ—ØÛÛ[X[™Ú[™\Š›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™\Ë	œÚ[\WÝØ[]Ž›Û—Ý[šÛ›ÝÛ—ØÛÛ[X[™ÌJJNÂˆWØÛYØš[™\‹œÙ]Ù[\WØÛÛ[X[™Ú[™\Š›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—Ù[\WØÛÛ[X[™\ÊJNÂˆWØÛYØš[™\‹œÙ]ØØ[˜Ù[Ú[™\Š›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž›Û—ØØ[˜Ù[YØÛÛ[X[™\ÊJNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ý˜\šXX›JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜË™[\J
+JBˆÂˆÝŽœÝš[™ÈÙYYÛ[™ÝXYÙHHWÝØ[]O™Ù]ÜÙYYÛ[™ÝXYÙJ
+NÂˆYˆ
+WÝ\ÙWÙ[™Û\ÚÛ[™ÝXYÙWÛ˜[Y\ÊBˆÙYYÛ[™ÝXYÙHHÜž\ÎŽ‘[XÝ[UÛÜ™ÎŽ™Ù]Ù[™Û\ÚÛ˜[YWÙ›ÜŠÙYYÛ[™ÝXYÙJNÂˆÝŽœÝš[™Èš[Üš]WÜÝš[™ÈHš[˜[YŽÂˆÛÛœÝ™YWÜš[Üš]Hš[Üš]HHWÝØ[]O™Ù]ÙY˜][Üš[Üš]J
+NÂˆš[Üš]WÜÝš[™ÈHÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ×ÜÝš[™Êš[Üš]JNÂˆÛÛœÝ]]Èš[Üš]WÚ[™^HÛÛÎŽ™™YWÜš[Üš]WÝ][]Y\ÎŽ˜\×Ú[YÜ˜[
+š[Üš]JNÂˆÝŽœÝš[™È\Ú×Ü\ÜÝÛÜ™ÜÝš[™ÈHš[˜[YŽÂˆÝÚ]Ú
+WÝØ[]O˜\Ú×Ü\ÜÝÛÜ™
+
+JBˆÂˆØ\ÙHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™™]™\Žˆ\Ú×Ü\ÜÝÛÜ™ÜÝš[™ÈH›™]™\ˆŽÈœ™XZÎÂˆØ\ÙHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÛXÝ[ÛŽˆ\Ú×Ü\ÜÝÛÜ™ÜÝš[™ÈH˜XÝ[ÛˆŽÈœ™XZÎÂˆØ\ÙHÛÛÎŽØ[]ŽŽ\ÚÔ\ÜÝÛÜ™ÑXÜž\ˆ\Ú×Ü\ÜÝÛÜ™ÜÝš[™ÈH™XÜž\ŽÈœ™XZÎÂˆBˆÝŽœÝš[™ÈÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™×ÜÝš[™ÈHš[˜[YŽÂˆÝÚ]Ú
+WÝØ[]OœÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™Ê
+JBˆÂˆØ\ÙHÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™ÓX^X™NˆÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™×ÜÝš[™ÈH›X^X™HŽÈœ™XZÎÂˆØ\ÙHÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™ÖY\ÎˆÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™×ÜÝš[™ÈHžY\ÈŽÈœ™XZÎÂˆØ\ÙHÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Z[š[™Ó›ÎˆÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™×ÜÝš[™ÈH››ÈŽÈœ™XZÎÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HœÙYYHˆÙYYÛ[™ÝXYÙNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜[Ø^\ËXÛÛ™š\›K]˜[œÙ™\œÈHˆWÝØ[]O˜[Ø^\×ØÛÛ™š\›WÝ˜[œÙ™\œÊ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+Hœš[\š[™Ë[Y[X™\œÈHˆWÝØ[]Oœš[Üš[™×ÛY[X™\œÊ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HœÝÜ™K]Z[™›ÈHˆWÝØ[]OœÝÜ™WÝÚ[™›Ê
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H™Y˜][\š[™Ë\Ú^™HHˆ
+WÝØ[]O™Y˜][ÛZ^[Š
+HÈWÝØ[]O™Y˜][ÛZ^[Š
+H
+ÈHˆ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜]]Ë\™Yœ™\ÚHˆWÝØ[]O˜]]×Ü™Yœ™\Ú
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+Hœ™Yœ™\Ú]\HHˆÙ]Ü™Yœ™\ÚÝ\WÛ˜[YJWÝØ[]O™Ù]Ü™Yœ™\ÚÝ\J
+JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+Hœš[Üš]HHˆš[Üš]WÚ[™^ˆ
+ˆš[Üš]WÜÝš[™ÈŠHŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜\ÚË\\ÜÝÛÜ™HˆWÝØ[]O˜\Ú×Ü\ÜÝÛÜ™
+
+Hˆ
+ˆ\Ú×Ü\ÜÝÛÜ™ÜÝš[™ÈŠHŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H[š]HˆÜž\Û›ÝNŽ™Ù]Ý[š]
+Üž\Û›ÝNŽ™Ù]ÙY˜][ÙXÚ[X[ÜÚ[
+
+JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›X^\™[Ü™ËY\HˆWÝØ[]O›X^Ü™[Ü™×Ù\
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›Z[‹[Ý]]ËXÛÝ[HˆWÝØ[]O™Ù]ÛZ[—ÛÝ]]ØÛÝ[
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›Z[‹[Ý]]Ë]˜[YHHˆÜž\Û›ÝNŽœš[Û[Û™^JWÝØ[]O™Ù]ÛZ[—ÛÝ]]Ý˜[YJ
+JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›Y\™ÙKY\Ý[˜][ÛœÈHˆWÝØ[]O›Y\™ÙWÙ\Ý[˜][ÛœÊ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜ÛÛ™š\›KX˜XÚÛÙÈHˆWÝØ[]O˜ÛÛ™š\›WØ˜XÚÛÙÊ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜ÛÛ™š\›KX˜XÚÛÙË]™\ÚÛHˆWÝØ[]O™Ù]ØÛÛ™š\›WØ˜XÚÛÙ×Ý™\ÚÛ
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜ÛÛ™š\›KY^Ü[Ý™\Üš]HHˆWÝØ[]O˜ÛÛ™š\›WÙ^ÜÛÝ™\Üš]J
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+Hœ™Yœ™\ÚYœ›ÛKX›ØÚËZZYÚHˆWÝØ[]O™Ù]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜]]Ë[ÝË\š[Üš]HHˆWÝØ[]O˜]]×ÛÝ×Üš[Üš]J
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HœÙYÜ™YØ]K\™KY›ÜšË[Ý]]ÈHˆWÝØ[]OœÙYÜ™YØ]WÜ™WÙ›Üš×ÛÝ]]Ê
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HšÙ^K\™]\ÙK[Z]YØ][ÛŒˆHˆWÝØ[]OšÙ^WÜ™]\ÙWÛZ]YØ][ÛŒŠ
+NÂˆÛÛœÝÝŽœZ\Ú^™WÝÚ^™WÝˆÛÚØZXYHWÝØ[]O™Ù]ÜÝX˜Y™\Ü×ÛÛÚØZXY
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HœÝX˜Y™\ÜË[ÛÚØZXYHˆÛÚØZXY™š\œÝŽˆˆÛÚØZXYœÙXÛÛ™ÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HœÙYÜ™YØ][Û‹ZZYÚHˆWÝØ[]OœÙYÜ™YØ][Û—ÚZYÚ
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HšYÛ›Ü™KYœ˜XÝ[Û˜[[Ý]]ÈHˆWÝØ[]OšYÛ›Ü™WÙœ˜XÝ[Û˜[ÛÝ]]Ê
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HšYÛ›Ü™K[Ý]]ËXX›Ý™HHˆÜž\Û›ÝNŽœš[Û[Û™^JWÝØ[]OšYÛ›Ü™WÛÝ]]×ØX›Ý™J
+JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HšYÛ›Ü™K[Ý]]ËX™[ÝÈHˆÜž\Û›ÝNŽœš[Û[Û™^JWÝØ[]OšYÛ›Ü™WÛÝ]]×Ø™[ÝÊ
+JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜XÚË]\Ù\ÈHˆWÝØ[]O˜XÚ×Ý\Ù\Ê
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H˜˜XÚÙÜ›Ý[™\Þ[˜ÈHˆÙ]Ø˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\WÛ˜[YJWÝØ[]O˜˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\J
+JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HœÙ]\X˜XÚÙÜ›Ý[™[Z[š[™ÈHˆÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™×ÜÝš[™ÎÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H™]šXÙK[˜[YHHˆWÝØ[]O™]šXÙWÛ˜[YJ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H™^ÜY›Ü›X]Hˆ
+WÝØ[]O™^ÜÙ›Ü›X]
+
+HOHÛÛÎŽØ[]ŽŽ‘^Ü›Ü›X]Ž\ØÚZHÈ˜\ØÚZHˆˆ˜š[˜\žHŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HœÚÝË]Ø[][˜[YK]Ú[‹[ØÚÙYHˆWÝØ[]OœÚÝ×ÝØ[]Û˜[YWÝÚ[—ÛØÚÙY
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+Hš[˜XÝ]š]K[ØÚË][Y[Ý]HˆWÝØ[]Oš[˜XÝ]š]WÛØÚ×Ý[Y[Ý]
+
+BˆÚY™YˆÕÒSŒÌ‚ˆˆ
+\ØX›YÛˆÚ[™ÝÜÊH‚ˆÙ[™Y‚ˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H™[˜X›K[][\ÚYËY^\š[Y[[HˆWÝØ[]Oš\×Û][\ÚY×Ù[˜X›Y
+
+NÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÚ[™ÙHØ[]Ù][™ÜÈŠNÂ‚ˆÙYš[™HÒPÒ×ÔÒSTWÕT’PP“J˜[YK‹[
+HÈˆYˆ
+\™ÜÖÌHOH˜[YJHÈˆYˆ
+\™ÜËœÚ^™J
+HHJHˆÈˆ˜Z[Û\Ù×ÝÜš]\Š
+HœÙ]ˆÛ˜[YHŽˆˆŠ›™YYÈ[ˆ\™Ý[Y[ŠHˆ
+ˆ[ŠHŽÈˆ™]\›ˆYNÈˆHˆ[ÙHˆÈˆŠ\™ÜÊNÈˆ™]\›ˆYNÈˆHˆHÚ[J
+B‚ˆYˆ
+\™ÜÖÌHOHœÙYYŠBˆÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÙ]ÙYYˆ™YYÈ[ˆ\™Ý[Y[ˆ]˜Z[X›HÜ[ÛœÎˆ[™ÝXYÙHŠNÂˆ™]\›ˆYNÂˆBˆ[ÙHYˆ
+\™ÜÖÌWHOH›[™ÝXYÙHŠBˆÂˆÙYYÜÙ]Û[™ÝXYÙJ\™ÜÊNÂˆ™]\›ˆYNÂˆBˆBˆÒPÒ×ÔÒSTWÕT’PP“J˜[Ø^\ËXÛÛ™š\›K]˜[œÙ™\œÈ‹Ù]Ø[Ø^\×ØÛÛ™š\›WÝ˜[œÙ™\œËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“Jœš[\š[™Ë[Y[X™\œÈ‹Ù]Üš[Üš[™×ÛY[X™\œËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JœÝÜ™K]Z[™›È‹Ù]ÜÝÜ™WÝÚ[™›ËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜]]Ë\™Yœ™\Ú‹Ù]Ø]]×Ü™Yœ™\ÚŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“Jœ™Yœ™\Ú]\H‹Ù]Ü™Yœ™\ÚÝ\KŠ™[
+ÛÝÙ\Ý›È\ÜÝ[\[ÛœÊNÈÜ[Z^™KXÛÚ[˜˜\ÙH
+˜\Ý\ÜÝ[Y\ÈHÚÛHÛÚ[˜˜\ÙH\ÈZYÈHÚ[™ÛHY™\ÜÊNÈ›ËXÛÚ[˜˜\ÙH
+˜\Ý\Ý\ÜÝ[Y\ÈÙH™XÙZ]™H›ÈÛÚ[˜˜\ÙH˜[œØXÝ[ÛŠKY˜][
+Ø[YH\ÈÜ[Z^™KXÛÚ[˜˜\ÙJHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“Jœš[Üš]H‹Ù]ÙY˜][Üš[Üš]KŠŒK‹ËÜˆÜˆÛ™HÙˆŠH›Ú[—Üš[Üš]WÜÝš[™ÜÊ‹ŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜\ÚË\\ÜÝÛÜ™‹Ù]Ø\Ú×Ü\ÜÝÛÜ™ŠŒ_ˆ
+Üˆ™]™\ŸXÝ[ÛŸXÜž\
+HŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J[š]‹Ù]Ý[š]Š–ÕVÕVÕ–Õ]ÛZXÈŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J›X^\™[Ü™ËY\‹Ù]ÛX^Ü™[Ü™×Ù\Š[œÚYÛ™Y[YÙ\ˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J›Z[‹[Ý]]ËXÛÝ[‹Ù]ÛZ[—ÛÝ]]ØÛÝ[Š[œÚYÛ™Y[YÙ\ˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J›Z[‹[Ý]]Ë]˜[YH‹Ù]ÛZ[—ÛÝ]]Ý˜[YKŠ˜[[Ý[ŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J›Y\™ÙKY\Ý[˜][ÛœÈ‹Ù]ÛY\™ÙWÙ\Ý[˜][ÛœËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜ÛÛ™š\›KX˜XÚÛÙÈ‹Ù]ØÛÛ™š\›WØ˜XÚÛÙËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜ÛÛ™š\›KX˜XÚÛÙË]™\ÚÛ‹Ù]ØÛÛ™š\›WØ˜XÚÛÙ×Ý™\ÚÛŠ[œÚYÛ™Y[YÙ\ˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜ÛÛ™š\›KY^Ü[Ý™\Üš]H‹Ù]ØÛÛ™š\›WÙ^ÜÛÝ™\Üš]KŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“Jœ™Yœ™\ÚYœ›ÛKX›ØÚËZZYÚ‹Ù]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚŠ˜›ØÚÈZYÚŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜]]Ë[ÝË\š[Üš]H‹Ù]Ø]]×ÛÝ×Üš[Üš]KŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JœÙYÜ™YØ]K\™KY›ÜšË[Ý]]È‹Ù]ÜÙYÜ™YØ]WÜ™WÙ›Üš×ÛÝ]]ËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JšÙ^K\™]\ÙK[Z]YØ][ÛŒˆ‹Ù]ÚÙ^WÜ™]\ÙWÛZ]YØ][ÛŒ‹ŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JœÝX˜Y™\ÜË[ÛÚØZXY‹Ù]ÜÝX˜Y™\Ü×ÛÛÚØZXYŠXZ›ÜŽZ[›ÜˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JœÙYÜ™YØ][Û‹ZZYÚ‹Ù]ÜÙYÜ™YØ][Û—ÚZYÚŠ[œÚYÛ™Y[YÙ\ˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JšYÛ›Ü™KYœ˜XÝ[Û˜[[Ý]]È‹Ù]ÚYÛ›Ü™WÙœ˜XÝ[Û˜[ÛÝ]]ËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JšYÛ›Ü™K[Ý]]ËXX›Ý™H‹Ù]ÚYÛ›Ü™WÛÝ]]×ØX›Ý™KŠ˜[[Ý[ŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JšYÛ›Ü™K[Ý]]ËX™[ÝÈ‹Ù]ÚYÛ›Ü™WÛÝ]]×Ø™[ÝËŠ˜[[Ý[ŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜XÚË]\Ù\È‹Ù]Ý˜XÚ×Ý\Ù\ËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J˜˜XÚÙÜ›Ý[™\Þ[˜È‹Ù]\Ø˜XÚÙÜ›Ý[™ÜÞ[˜ËŠ›Ù™ˆ
+Y˜][
+NÈ™]\ÙK]Ø[]\\ÜÝÛÜ™
+™]\ÙHHØ[]\ÜÝÛÜ™È[˜Üž\H˜XÚÙÜ›Ý[™ØXÚJNÈÝ\ÝÛKX˜XÚÙÜ›Ý[™\\ÜÝÛÜ™
+\ÙHHÝ\ÝÛH˜XÚÙÜ›Ý[™\ÜÝÛÜ™È[˜Üž\H˜XÚÙÜ›Ý[™ØXÚJHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JœÚÝË]Ø[][˜[YK]Ú[‹[ØÚÙY‹Ù]ÜÚÝ×ÝØ[]Û˜[YWÝÚ[—ÛØÚÙYŠŒHÜˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“Jš[˜XÝ]š]K[ØÚË][Y[Ý]‹Ù]Ú[˜XÝ]š]WÛØÚ×Ý[Y[Ý]Š[œÚYÛ™Y[YÙ\ˆ
+ÙXÛÛ™ËÈ\ØX›JHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“JœÙ]\X˜XÚÙÜ›Ý[™[Z[š[™È‹Ù]ÜÙ]\Ø˜XÚÙÜ›Ý[™ÛZ[š[™ËŠŒKÞY\ÈÜˆÛ›ÈŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J™]šXÙK[˜[YH‹Ù]Ù]šXÙWÛ˜[YKŠ]šXÙWÛ˜[YVÎ™]šXÙWÜÜX×OˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J™^ÜY›Ü›X]‹Ù]Ù^ÜÙ›Ü›X]Š—˜š[˜\žWˆÜˆ˜\ØÚZWˆŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J›ØYY\™XØ]YY›Ü›X]È‹Ù]ÛØYÙ\™XØ]YÙ›Ü›X]ËŠŒÜˆHŠJNÂˆÒPÒ×ÔÒSTWÕT’PP“J™[˜X›K[][\ÚYËY^\š[Y[[‹Ù]Ù[˜X›WÛ][\ÚYËŠŒÜˆHŠJNÂˆBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÙ]ˆ[œ™XÛÙÛš^™Y\™Ý[Y[
+ÊHŠNÂˆ™]\›ˆYNÂŸB‚‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÛÙÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYŠ\™ÜËœÚ^™J
+HˆJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÑUÓÑÊNÂˆ™]\›ˆYNÂˆBˆYŠX\™ÜË™[\J
+JBˆÂˆZ[M—Ý]™[HÂˆYŠ\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê]™[\™ÜÖÌJJBˆÂˆYŠ]™[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+ŠÜ›Û™È[X™\ˆ˜[™ÙK\ÙNˆ	\ÈŠJH	HTÐQÑWÔÑUÓÑÎÂˆ™]\›ˆYNÂˆBˆ[Ù×ÜÙ]ÛÙ×Û]™[
+]™[
+NÂˆBˆ[ÙBˆÂˆ[Ù×ÜÙ]ÛÙÊ\™ÜÖÌK˜×ÜÝŠ
+JNÂˆBˆBˆˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H“™]ÈÙÈØ]YÛÜšY\Îˆˆ[Ù×ÙÙ]ØØ]YÛÜšY\Ê
+NÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜\Ú×ÝØ[]ØÜ™X]WÚY—Û™YYY
+ÛÛœÝÝŽœÝš[™È	Ø[]Ù\ŠBžÂˆÑ×Ô’S•ÓÊœÚ[\WÝØ[]Ž˜\Ú×ÝØ[]ØÜ™X]WÚY—Û™YYY
+
+HÝ\YŠNÂˆÝŽœÝš[™ÈØ[]Ü]ÂˆÝŽœÝš[™ÈÛÛ™š\›WØÜ™X][ÛŽÂˆ›ÛÛØ[]Û˜[YWÝ˜[YH˜[ÙNÂˆ›ÛÛÙ^\×Ùš[WÙ^\ÝÎÂˆ›ÛÛØ[]Ùš[WÙ^\ÝÎÂ‚ˆÞÂˆÑ×Ô’S•ÓÊ•\Ù\ˆ\ÚÙYÈÜXÚYžHØ[]š[H˜[YKˆŠNÂˆØ[]Ü]H[œ]Û[™JˆŠWÜ™\ÝÜš[™ÈÈ”ÜXÚYžHH™]ÈØ[]š[H˜[YH›Üˆ[Ý\ˆ™\ÝÜ™YØ[]
+K™Ë‹^UØ[]
+K—ˆ‚ˆ•Ø[]š[H˜[YH
+ÜˆÝ›PÈÈ]Z]
+Hˆ‚ˆ”ÜXÚYžHØ[]š[H˜[YH
+K™Ë‹^UØ[]
+KˆYˆHØ[]Ù\Û‰Ý^\Ý]Ú[™HÜ™X]Y—ˆ‚ˆ•Ø[]š[H˜[YH
+ÜˆÝ›PÈÈ]Z]
+HŠBˆ
+NÂˆYŠÝŽ˜Ú[‹™[ÙŠ
+JBˆÂˆÑ×ÑT”“ÔŠ•[™^XÝYÝŽ˜Ú[‹™[ÙŠ
+HH^]YÚ[\WÝØ[]Ž˜\Ú×ÝØ[]ØÜ™X]WÚY—Û™YYY
+
+HŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆØ[]Ü]H™\ÛÛ™WÝØ[]Ü]
+Ø[]Ü]Ø[]Ù\ŠNÂ‚ˆYŠ]ÛÛÎŽØ[]ŽŽØ[]Ý˜[YÜ]Ù›Ü›X]
+Ø[]Ü]
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•Ø[]˜[YH›Ý˜[YˆX\ÙHžHYØZ[ˆÜˆ\ÙHÝ›PÈÈ]Z]ˆŠNÂˆØ[]Û˜[YWÝ˜[YH˜[ÙNÂˆBˆ[ÙBˆÂˆÛÛÎŽØ[]ŽŽØ[]Ù^\ÝÊØ[]Ü]Ù^\×Ùš[WÙ^\ÝËØ[]Ùš[WÙ^\ÝÊNÂˆÑ×Ô’S•ÓÊØ[]Ü]ˆˆØ[]Ü]ˆŠNÂˆÑ×Ô’S•ÓÊšÙ^\×Ùš[WÙ^\ÝÎˆˆÝŽ˜›ÛÛ[HÙ^\×Ùš[WÙ^\ÝÈÝŽ››Ø›ÛÛ[BˆˆØ[]Ùš[WÙ^\ÝÎˆˆÝŽ˜›ÛÛ[HØ[]Ùš[WÙ^\ÝÈÝŽ››Ø›ÛÛ[JNÂ‚ˆYŠ
+Ù^\×Ùš[WÙ^\ÝÈØ[]Ùš[WÙ^\ÝÊH	‰ˆ
+[WÙÙ[™\˜]WÛ™]Ë™[\J
+HWÜ™\ÝÜš[™ÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ][\[™ÈÈÙ[™\˜]HÜˆ™\ÝÜ™HØ[]]ÜXÚYšYYš[JÊH^\Ýˆ^][™ÈÈ›Ýš\ÚÈÝ™\Üš][™ËˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYŠØ[]Ùš[WÙ^\ÝÈ	‰ˆÙ^\×Ùš[WÙ^\ÝÊHËÖY\ÈØ[]Y\ÈÙ^\ÂˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•Ø[][™Ù^Hš[\È›Ý[™ØY[™Ë‹‹ˆŠNÂˆWÝØ[]Ùš[HHØ[]Ü]Âˆ™]\›ˆYNÂˆBˆ[ÙHYŠ]Ø[]Ùš[WÙ^\ÝÈ	‰ˆÙ^\×Ùš[WÙ^\ÝÊHËÓ›ÈØ[]Y\ÈÙ^\ÂˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ’Ù^Hš[H›Ý[™]›ÝØ[]š[Kˆ™YÙ[™\˜][™Ë‹‹ˆŠNÂˆWÝØ[]Ùš[HHØ[]Ü]Âˆ™]\›ˆYNÂˆBˆ[ÙHYŠØ[]Ùš[WÙ^\ÝÈ	‰ˆZÙ^\×Ùš[WÙ^\ÝÊHËÖY\ÈØ[]›ÈÙ^\ÂˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’Ù^Hš[H›Ý›Ý[™ˆ˜Z[YÈÜ[ˆØ[]ˆŠH—ˆˆØ[]Ü]—‹ˆ^][™ËˆŽÂˆ™]\›ˆ˜[ÙNÂˆBˆ[ÙHYŠ]Ø[]Ùš[WÙ^\ÝÈ	‰ˆZÙ^\×Ùš[WÙ^\ÝÊHËÓ›ÈØ[]›ÈÙ^\ÂˆÂˆ›ÛÛÚÈHYNÂˆYˆ
+[WÜ™\ÝÜš[™ÊBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ“ÛÚÚ[™È›Üˆš[[˜[YNˆŠH›ÛÜÝŽ™š[\Þ\Ý[NŽ˜XœÛÛ]JØ[]Ü]
+NÂˆY\ÜØYÙWÝÜš]\Š
+HŠ“›ÈØ[]›Ý[™Ú]]˜[YKˆÛÛ™š\›HÜ™X][ÛˆÙˆ™]ÈØ[]˜[YYˆŠHØ[]Ü]ÂˆÛÛ™š\›WØÜ™X][ÛˆH[œ]Û[™Jˆ‹YJNÂˆYŠÝŽ˜Ú[‹™[ÙŠ
+JBˆÂˆÑ×ÑT”“ÔŠ•[™^XÝYÝŽ˜Ú[‹™[ÙŠ
+HH^]YÚ[\WÝØ[]Ž˜\Ú×ÝØ[]ØÜ™X]WÚY—Û™YYY
+
+HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÚÈHÛÛ[X[™Û[™NŽš\×ÞY\ÊÛÛ™š\›WØÜ™X][ÛŠNÂˆBˆYˆ
+ÚÊBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ‘Ù[™\˜][™È™]ÈØ[]‹‹ˆŠNÂˆWÙÙ[™\˜]WÛ™]ÈHØ[]Ü]Âˆ™]\›ˆYNÂˆBˆBˆBˆHÚ[J]Ø[]Û˜[YWÝ˜[Y
+NÂ‚ˆÑ×ÑT”“ÔŠ‘˜Z[YÝ]ÙˆË]Ú[HÛÜ[ˆ\Ú×ÝØ[]ØÜ™X]WÚY—Û™YYY
+
+HŠNÂˆ™]\›ˆ˜[ÙNÂŸB‚‹ÊˆBˆ
+ˆœšYYˆš[ÈHÙYYÚ]HšXÙHY\ÜØYÙBˆ
+ˆ\˜[HÙYYÙYYÈš[ˆ
+‹Â›ÚYÚ[\WÝØ[]Žœš[ÜÙYY
+ÛÛœÝ\YNŽÚ\XX›WÜÝš[™È	œÙYY
+BžÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJH—ˆˆ›ÛÜÝŽ™›Ü›X]
+Š““ÕNˆH›ÛÝÚ[™È	\ÈØ[ˆ™H\ÙYÈ™XÛÝ™\ˆXØÙ\ÜÈÈ[Ý\ˆØ[]ˆ‚ˆ•Üš]H[HÝÛˆ[™ÝÜ™H[HÛÛY]Ú\™HØY™H[™ÙXÝ\™KˆX\ÙHÈ›ÝÝÜ™H[H[ˆ‚ˆž[Ý\ˆ[XZ[ÜˆÛˆš[HÝÜ˜YÙHÙ\šXÙ\ÈÝ]ÚYHÙˆ[Ý\ˆ[[YYX]HÛÛ›Û—ˆŠJH	H
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™HÈŠœÝš[™ÈŠHˆŠŒHÛÜ™ÈŠJNÂˆËÈÛ‰ÝÙÂˆ[ÜXÙWÚ[™^HÂˆÚ^™WÝ[ˆHÙYYœÚ^™J
+NÂˆ›Üˆ
+ÛÛœÝÚ\ˆ
+œˆHÙYY™]J
+NÈ[‹KNÈ
+ÊÜŠBˆÂˆYˆ
+
+œˆOH	È	ÊBˆÂˆYˆ
+ÜXÙWÚ[™^OHMHÜXÙWÚ[™^OHÊBˆ]Ú\Š	×‰ÊNÂˆ[ÙBˆ]Ú\Š
+œŠNÂˆ
+ÊÜÜXÙWÚ[™^ÂˆBˆ[ÙBˆ]Ú\Š
+œŠNÂˆBˆ]Ú\Š	×‰ÊNÂˆ™›\Ú
+ÝÝ]
+NÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKBœÝ]XÈ›ÛÛZYÚØ™WÜ\X[ÜÙYY
+ÛÛœÝ\YNŽÚ\XX›WÜÝš[™È	ÛÜ™ÊBžÂˆÝŽ™XÝÜ\YNŽÚ\XX›WÜÝš[™ÏˆÙYYÂ‚ˆÛÜ™ËœÜ]
+ÙYY
+NÂˆ™]\›ˆÙYYœÚ^™J
+HÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKBœÝ]XÈ›ÛÛ]\Ý—Ý×Ú[
+ÛÛœÝÝŽœÝš[™È	šZYÚÝ‹Z[M—Ý	žYX\‹Z[Ý	›[ÛZ[Ý	™^JBžÂˆYˆ
+ZYÚÝ‹œÚ^™J
+HOHLZYÚÝ–ÍHOH	ËIÈZYÚÝ–Í×HOH	ËIÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™]H›Ü›X]]\Ý™HVVVKSSKQŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆžBˆÂˆYX\ˆH›ÛÜÝŽ›^XØ[ØØ\ÝZ[M—ÝŠZYÚÝ‹œÝXœÝŠ
+JNÂˆËÈ^XØ[ØØ\ÝZ[ÝˆÛÛ‰ÝÛÜšÈ™XØ]\ÙHZ[Ý\È™X]Y\ÈÚ\˜XÝ\ˆ\Bˆ[ÛH›ÛÜÝŽ›^XØ[ØØ\ÝZ[M—ÝŠZYÚÝ‹œÝXœÝŠKŠJNÂˆ^HH›ÛÜÝŽ›^XØ[ØØ\ÝZ[M—ÝŠZYÚÝ‹œÝXœÝŠŠJNÂˆBˆØ]Ú
+ÛÛœÝ›ÛÜÝŽ˜˜YÛ^XØ[ØØ\Ý	ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜˜YZYÚ\˜[Y]\ŽˆŠHZYÚÝŽÂˆ™]\›ˆ˜[ÙNÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žš[š]
+ÛÛœÝ›ÛÜÝŽœ›ÙÜ˜[WÛÜ[ÛœÎŽ˜\šXX›\×ÛX\	ˆ›JBžÂˆÛÛœÝ\YNŽœØÛÜWÙÝX\™ØÛÜWÙ^]Ú[™\ŠÉ—J
+^ÂˆWÙ[XÝ[WÜÙYYÚ\J
+NÂˆJNÂ‚ˆÛÛœÝÝŽœÝš[™ÈØ[]Ù\ˆHÛÛ[X[™Û[™NŽ™Ù]Ø\™Ê›K\™×ÝØ[]Ù\ŠNÂˆÛÛœÝ›ÛÛ\Ý™]HÛÛÎŽØ[]ŽŽš\×Ý\Ý™]ÛÜ[ÛŠ›JNÂˆÛÛœÝ›ÛÛÝYÙ[™]HÛÛÎŽØ[]ŽŽš\×ÜÝYÙ[™]ÛÜ[ÛŠ›JNÂˆYˆ
+\Ý™]	‰ˆÝYÙ[™]
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[‰ÝÜXÚYžH[Ü™H[ˆÛ™HÙˆK]\Ý™][™K\ÝYÙ[™]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÛÛœÝ™]ÛÜš×Ý\H™]\HH\Ý™]ÈTÕ‘UˆÝYÙ[™]ÈÕQÑS‘UˆPRS“‘UÂ‚ˆ\YNŽÚ\XX›WÜÝš[™È][\ÚY×ÚÙ^\ÎÂˆ\YNŽÚ\XX›WÜÝš[™È\ÜÝÛÜ™Âˆ\YNŽÚ\XX›WÜÝš[™ÈÙYYÜ\ÜÎÂ‚ˆYˆ
+Z[™WØÛÛ[X[™Û[™J›JJBˆ™]\›ˆ˜[ÙNÂ‚ˆ›ÛÛÙ[ÛÛYHH˜[ÙNÂ‚ˆYŠ
+[WÙÙ[™\˜]WÛ™]Ë™[\J
+JH
+È
+[WÝØ[]Ùš[K™[\J
+JH
+È
+[WÙÙ[™\˜]WÙœ›ÛWÙ]šXÙK™[\J
+JH
+È
+[WÙÙ[™\˜]WÙœ›ÛWÝšY]×ÚÙ^K™[\J
+JH
+È
+[WÙÙ[™\˜]WÙœ›ÛWÜÜ[™ÚÙ^K™[\J
+JH
+È
+[WÙÙ[™\˜]WÙœ›ÛWÚÙ^\Ë™[\J
+JH
+È
+[WÙÙ[™\˜]WÙœ›ÛWÛ][\ÚY×ÚÙ^\Ë™[\J
+JH
+È
+[WÙÙ[™\˜]WÙœ›ÛWÚœÛÛ‹™[\J
+JHˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜Ø[‰ÝÜXÚYžH[Ü™H[ˆÛ™HÙˆKYÙ[™\˜]K[™]Ë]Ø[]WØ[]Û˜[YW‹K]Ø[]Yš[OWØ[]Û˜[YW‹KYÙ[™\˜]KYœ›ÛK]šY]ËZÙ^OWØ[]Û˜[YW‹KYÙ[™\˜]KYœ›ÛK\Ü[™ZÙ^OWØ[]Û˜[YW‹KYÙ[™\˜]KYœ›ÛKZÙ^\ÏWØ[]Û˜[YW‹KYÙ[™\˜]KYœ›ÛK[][\ÚYËZÙ^\ÏWØ[]Û˜[YW‹KYÙ[™\˜]KYœ›ÛKZœÛÛWšœÛÛ™š[[˜[YWˆ[™KYÙ[™\˜]KYœ›ÛKY]šXÙOWØ[]Û˜[YWˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ[ÙHYˆ
+WÙÙ[™\˜]WÛ™]Ë™[\J
+H	‰ˆWÝØ[]Ùš[K™[\J
+H	‰ˆWÙÙ[™\˜]WÙœ›ÛWÙ]šXÙK™[\J
+H	‰ˆWÙÙ[™\˜]WÙœ›ÛWÝšY]×ÚÙ^K™[\J
+H	‰ˆWÙÙ[™\˜]WÙœ›ÛWÜÜ[™ÚÙ^K™[\J
+H	‰ˆWÙÙ[™\˜]WÙœ›ÛWÚÙ^\Ë™[\J
+H	‰ˆWÙÙ[™\˜]WÙœ›ÛWÛ][\ÚY×ÚÙ^\Ë™[\J
+H	‰ˆWÙÙ[™\˜]WÙœ›ÛWÚœÛÛ‹™[\J
+JBˆÂˆYŠX\Ú×ÝØ[]ØÜ™X]WÚY—Û™YYY
+Ø[]Ù\ŠJH™]\›ˆ˜[ÙNÂˆB‚ˆ›ÛÛ[˜X›WÛ][\ÚYÈH˜[ÙNÂˆYˆ
+WÜ™\ÝÜ™WÛ][\ÚY×ÝØ[]
+HÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈ\È\ØX›YˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈ\È[ˆ^\š[Y[[™X]\™H[™X^H]™HYÜËˆ[™ÜÈ]ÛÝ[ÛÈÜ›Û™È[˜ÛYNˆ[™ÈÙ[ÈH][\ÚYÈØ[]Ø[‰Ý™HÜ[][Ø[ˆÛ›H™HÜ[Ú]H\XÚ\][ÛˆÙˆHX[XÚ[Ý\ÈÜ›Ý\Y[X™\‹ÜˆØ[ˆ™HÝÛ[ˆžHHX[XÚ[Ý\ÈÜ›Ý\Y[X™\‹ˆŠNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\Ê[œ]Û[™J‘È[ÝHØ[ÈÛÛ[YH™\ÝÜš[™ÈH][\ÚYÈØ[]È‹YJJJHÂˆY\ÜØYÙWÝÜš]\Š
+HŠ–[ÝH]™HØ[˜Ù[Y™\ÝÜš[™ÈH][\ÚYÈØ[]ˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ[˜X›WÛ][\ÚYÈHYNÂˆB‚ˆYˆ
+[WÙÙ[™\˜]WÛ™]Ë™[\J
+HWÜ™\ÝÜš[™ÊBˆÂˆYˆ
+[WÜÝX˜Y™\Ü×ÛÛÚØZXY™[\J
+H	‰ˆ\\œÙWÜÝX˜Y™\Ü×ÛÛÚØZXY
+WÜÝX˜Y™\Ü×ÛÛÚØZXY
+JBˆ™]\›ˆ˜[ÙNÂ‚ˆÝŽœÝš[™ÈÛÛ[™ÝXYÙNÂˆËÈÚXÚÈ›Üˆ™XÛÝ™\ˆ›YËˆYˆ™\Ù[™\]Z\™H[XÝ[HÛÜ™\Ý
+Û›H™XÛÝ™\žHÜ[Ûˆ›Üˆ›ÝÊK‚ˆYˆ
+WÜ™\ÝÜ™WÙ]\›Z[š\ÝX×ÝØ[]WÜ™\ÝÜ™WÛ][\ÚY×ÝØ[]
+BˆÂˆYˆ
+WÛ›Û—Ù]\›Z[š\ÝXÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜Ø[‰ÝÜXÚYžH›ÝK\™\ÝÜ™KY]\›Z[š\ÝXË]Ø[]ÜˆK\™\ÝÜ™K[][\ÚYË]Ø[][™K[›Û‹Y]\›Z[š\ÝXÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[WÝØ[]Ùš[K™[\J
+JBˆÂˆYˆ
+WÜ™\ÝÜ™WÛ][\ÚY×ÝØ[]
+Bˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‹K\™\ÝÜ™K[][\ÚYË]Ø[]\Ù\ÈKYÙ[™\˜]K[™]Ë]Ø[]›ÝK]Ø[]Yš[HŠNÂˆ[ÙBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‹K\™\ÝÜ™KY]\›Z[š\ÝXË]Ø[]\Ù\ÈKYÙ[™\˜]K[™]Ë]Ø[]›ÝK]Ø[]Yš[HŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆYˆ
+WÙ[XÝ[WÜÙYY™[\J
+JBˆÂˆYˆ
+WÜ™\ÝÜ™WÛ][\ÚY×ÝØ[]
+BˆÂˆÛÛœÝÚ\ˆ
+œ›Û\H”ÜXÚYžH][\ÚYÈÙYYŽÂˆWÙ[XÝ[WÜÙYYH[œ]ÜÙXÝ\™WÛ[™J›Û\
+NÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+WÙ[XÝ[WÜÙYY™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÜXÚYžHH™XÛÝ™\žH\˜[Y]\ˆÚ]HKY[XÝ[K\ÙYYW›][\ÚYÈÙYY\™WˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ[ÙBˆÂˆWÙ[XÝ[WÜÙYYHˆŽÂˆÂˆÂˆÛÛœÝÚ\ˆ
+œ›Û\HWÙ[XÝ[WÜÙYY™[\J
+HÈ”ÜXÚYžH[XÝ[HÙYYˆˆ‘[XÝ[HÙYYÛÛ[YYŽÂˆ\YNŽÚ\XX›WÜÝš[™È[XÝ[WÜÙYYH[œ]ÜÙXÝ\™WÛ[™J›Û\
+NÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+[XÝ[WÜÙYY™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÜXÚYžHH™XÛÝ™\žH\˜[Y]\ˆÚ]HKY[XÝ[K\ÙYYWÛÜ™È\Ý\™WˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆWÙ[XÝ[WÜÙYY
+ÏH[XÝ[WÜÙYYÂˆWÙ[XÝ[WÜÙYY
+ÏH	È	ÎÂˆHÚ[H
+ZYÚØ™WÜ\X[ÜÙYY
+WÙ[XÝ[WÜÙYY
+JNÂˆBˆB‚ˆYˆ
+WÜ™\ÝÜ™WÛ][\ÚY×ÝØ[]
+BˆÂˆÛÛœÝ›ÛÜÝŽ›Ü[Û˜[\YNŽÚ\XX›WÜÝš[™Ïˆ\œÙYHWÙ[XÝ[WÜÙYYœ\œÙWÚ^ÝŠ
+NÂˆYˆ
+\\œÙY
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“][\ÚYÈÙYY˜Z[Y™\šYšXØ][ÛˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ][\ÚY×ÚÙ^\ÈH
+œ\œÙYÂˆBˆ[ÙBˆÂˆYˆ
+XÜž\ÎŽ‘[XÝ[UÛÜ™ÎŽÛÜ™×Ý×Øž]\ÊWÙ[XÝ[WÜÙYYWÜ™XÛÝ™\žWÚÙ^KÛÛ[™ÝXYÙJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘[XÝ[K\Ý[HÛÜ™\Ý˜Z[Y™\šYšXØ][ÛˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆB‚ˆ]]ÈÙØÛÛZ[™\ˆH\ÜÝÛÜ™Ü›Û\\ŠŠ‘[\ˆÙYYÙ™œÙ]\ÜÜ˜\ÙK[\HYˆ›Û™HŠK˜[ÙJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+H\ÙØÛÛZ[™\ŠBˆ™]\›ˆ˜[ÙNÂˆÙYYÜ\ÜÈHÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+NÂˆYˆ
+\ÙYYÜ\ÜË™[\J
+H	‰ˆ[WÜ™\ÝÜ™WÛ][\ÚY×ÝØ[]
+BˆWÜ™XÛÝ™\žWÚÙ^HHÜž\Û›ÝNŽ™XÜž\ÚÙ^JWÜ™XÛÝ™\žWÚÙ^KÙYYÜ\ÜÊNÂˆBˆYˆ
+[WÙÙ[™\˜]WÙœ›ÛWÝšY]×ÚÙ^K™[\J
+JBˆÂˆWÝØ[]Ùš[HH™\ÛÛ™WÝØ[]Ü]
+WÙÙ[™\˜]WÙœ›ÛWÝšY]×ÚÙ^KØ[]Ù\ŠNÂˆËÈ\œÙHY™\ÜÂˆÝŽœÝš[™ÈY™\Ü×ÜÝš[™ÈH[œ]Û[™J”Ý[™\™Y™\ÜÈŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+Y™\Ü×ÜÝš[™Ë™[\J
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠYÙ]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝŠ[™›Ë™]\KY™\Ü×ÜÝš[™ÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[™›Ëš\×ÜÝX˜Y™\ÜÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈY™\ÜÈ\ÈHÝX˜Y™\ÜÈÚXÚØ[››Ý™H\ÙY\™KˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈ\œÙHšY]ÈÙXÜ™]Ù^Bˆ\YNŽÚ\XX›WÜÝš[™ÈšY]ÚÙ^WÜÝš[™ÈH[œ]ÜÙXÝ\™WÛ[™J”ÙXÜ™]šY]ÈÙ^HŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+šY]ÚÙ^WÜÝš[™Ë™[\J
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÜž\ÎŽœÙXÜ™]ÚÙ^HšY]ÚÙ^NÂˆYˆ
+]šY]ÚÙ^WÜÝš[™Ëš^Ý×ÜÙ
+[Ü˜\
+[Ü˜\
+šY]ÚÙ^JJJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHšY]ÈÙ^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈÚXÚÈHšY]ÈÙ^HX]Ú\ÈHÚ]™[ˆY™\ÜÂˆÜž\ÎŽœX›X×ÚÙ^HÙ^NÂˆYˆ
+XÜž\ÎŽœÙXÜ™]ÚÙ^WÝ×ÜX›X×ÚÙ^JšY]ÚÙ^KÙ^JJHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™\šYžHšY]ÈÙ^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[™›Ë˜Y™\ÜË›WÝšY]×ÜX›X×ÚÙ^HOHÙ^JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠšY]ÈÙ^HÙ\È›ÝX]ÚÝ[™\™Y™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆ]]ÈˆH™]×ÝØ[]
+›K[™›Ë˜Y™\ÜË›ÛÜÝŽ››Û™KšY]ÚÙ^JNÂˆÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ‹˜[ÙKŠ˜XØÛÝ[Ü™X][Ûˆ˜Z[YŠJNÂˆ\ÜÝÛÜ™H
+œŽÂˆÙ[ÛÛYHHYNÂˆBˆ[ÙHYˆ
+[WÙÙ[™\˜]WÙœ›ÛWÜÜ[™ÚÙ^K™[\J
+JBˆÂˆWÝØ[]Ùš[HH™\ÛÛ™WÝØ[]Ü]
+WÙÙ[™\˜]WÙœ›ÛWÜÜ[™ÚÙ^KØ[]Ù\ŠNÂˆËÈ\œÙHÜ[™ÙXÜ™]Ù^Bˆ\YNŽÚ\XX›WÜÝš[™ÈÜ[™Ù^WÜÝš[™ÈH[œ]ÜÙXÝ\™WÛ[™J”ÙXÜ™]Ü[™Ù^HŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+Ü[™Ù^WÜÝš[™Ë™[\J
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+\Ü[™Ù^WÜÝš[™Ëš^Ý×ÜÙ
+[Ü˜\
+[Ü˜\
+WÜ™XÛÝ™\žWÚÙ^JJJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÜ[™Ù^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ]]ÈˆH™]×ÝØ[]
+›KWÜ™XÛÝ™\žWÚÙ^KYK˜[ÙKˆŠNÂˆÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ‹˜[ÙKŠ˜XØÛÝ[Ü™X][Ûˆ˜Z[YŠJNÂˆ\ÜÝÛÜ™H
+œŽÂˆÙ[ÛÛYHHYNÂˆBˆ[ÙHYˆ
+[WÙÙ[™\˜]WÙœ›ÛWÚÙ^\Ë™[\J
+JBˆÂˆWÝØ[]Ùš[HH™\ÛÛ™WÝØ[]Ü]
+WÙÙ[™\˜]WÙœ›ÛWÚÙ^\ËØ[]Ù\ŠNÂˆËÈ\œÙHY™\ÜÂˆÝŽœÝš[™ÈY™\Ü×ÜÝš[™ÈH[œ]Û[™J”Ý[™\™Y™\ÜÈŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+Y™\Ü×ÜÝš[™Ë™[\J
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠYÙ]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝŠ[™›Ë™]\KY™\Ü×ÜÝš[™ÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[™›Ëš\×ÜÝX˜Y™\ÜÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈY™\ÜÈ\ÈHÝX˜Y™\ÜÈÚXÚØ[››Ý™H\ÙY\™KˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈ\œÙHÜ[™ÙXÜ™]Ù^Bˆ\YNŽÚ\XX›WÜÝš[™ÈÜ[™Ù^WÜÝš[™ÈH[œ]ÜÙXÝ\™WÛ[™J”ÙXÜ™]Ü[™Ù^HŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+Ü[™Ù^WÜÝš[™Ë™[\J
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÜž\ÎŽœÙXÜ™]ÚÙ^HÜ[™Ù^NÂˆYˆ
+\Ü[™Ù^WÜÝš[™Ëš^Ý×ÜÙ
+[Ü˜\
+[Ü˜\
+Ü[™Ù^JJJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÜ[™Ù^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈ\œÙHšY]ÈÙXÜ™]Ù^Bˆ\YNŽÚ\XX›WÜÝš[™ÈšY]ÚÙ^WÜÝš[™ÈH[œ]ÜÙXÝ\™WÛ[™J”ÙXÜ™]šY]ÈÙ^HŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+šY]ÚÙ^WÜÝš[™Ë™[\J
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÜž\ÎŽœÙXÜ™]ÚÙ^HšY]ÚÙ^NÂˆYŠ]šY]ÚÙ^WÜÝš[™Ëš^Ý×ÜÙ
+[Ü˜\
+[Ü˜\
+šY]ÚÙ^JJJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHšY]ÈÙ^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈÚXÚÈHÜ[™[™šY]ÈÙ^\ÈX]ÚHÚ]™[ˆY™\ÜÂˆÜž\ÎŽœX›X×ÚÙ^HÙ^NÂˆYˆ
+XÜž\ÎŽœÙXÜ™]ÚÙ^WÝ×ÜX›X×ÚÙ^JÜ[™Ù^KÙ^JJHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™\šYžHÜ[™Ù^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[™›Ë˜Y™\ÜË›WÜÜ[™ÜX›X×ÚÙ^HOHÙ^JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÜ[™Ù^HÙ\È›ÝX]ÚÝ[™\™Y™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+XÜž\ÎŽœÙXÜ™]ÚÙ^WÝ×ÜX›X×ÚÙ^JšY]ÚÙ^KÙ^JJHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™\šYžHšY]ÈÙ^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[™›Ë˜Y™\ÜË›WÝšY]×ÜX›X×ÚÙ^HOHÙ^JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠšY]ÈÙ^HÙ\È›ÝX]ÚÝ[™\™Y™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ]]ÈˆH™]×ÝØ[]
+›K[™›Ë˜Y™\ÜËÜ[™Ù^KšY]ÚÙ^JNÂˆÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ‹˜[ÙKŠ˜XØÛÝ[Ü™X][Ûˆ˜Z[YŠJNÂˆ\ÜÝÛÜ™H
+œŽÂˆÙ[ÛÛYHHYNÂˆBˆˆËÈ\ÚÜÈ\Ù\ˆ›Üˆ[H]H™\]Z\™YÈY\™ÙHÙXÜ™]Ù^\Èœ›ÛH][\ÚYÈØ[]È[ÈÛ™HX\Ý\ˆØ[]ÚXÚ[ˆÙ]È[ÛÛ›ÛÙˆH][\ÚYÈØ[]ˆH™\Ý[[™ÈØ[]Ú[™HHØ[YH\È[žHÝ\ˆ™YÝ[\ˆØ[]‚ˆ[ÙHYˆ
+[WÙÙ[™\˜]WÙœ›ÛWÛ][\ÚY×ÚÙ^\Ë™[\J
+JBˆÂˆWÝØ[]Ùš[HH™\ÛÛ™WÝØ[]Ü]
+WÙÙ[™\˜]WÙœ›ÛWÛ][\ÚY×ÚÙ^\ËØ[]Ù\ŠNÂˆ[œÚYÛ™Y[][\ÚY×ÛNÂˆ[œÚYÛ™Y[][\ÚY×ÛŽÂˆˆËÈ\œÙH][\ÚYÈ\BˆÝŽœÝš[™È][\ÚY×Ý\WÜÝš[™ÈH[œ]Û[™J“][\ÚYÈ\H
+[œ]\ÈKÓˆÚ]HHˆ[™HˆJHŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+][\ÚY×Ý\WÜÝš[™Ë™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+ÜØØ[™Š][\ÚY×Ý\WÜÝš[™Ë˜×ÜÝŠ
+K‰]KÉ]H‹	›][\ÚY×ÛK	›][\ÚY×ÛŠHOHŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜŽˆ^XÝYKÓ‹]ÛÝˆŠH][\ÚY×Ý\WÜÝš[™ÎÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+][\ÚY×ÛHHH][\ÚY×ÛHˆ][\ÚY×ÛŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜŽˆ^XÝYHˆH[™HH‹]ÛÝˆŠH][\ÚY×Ý\WÜÝš[™ÎÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+][\ÚY×ÛHOH][\ÚY×ÛŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜŽˆKÓˆ\ÈÝ\œ™[H[œÝ\ÜYˆŠNÂˆ™]\›ˆ˜[ÙNÂˆHˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š‘Ù[™\˜][™ÈX\Ý\ˆØ[]œ›ÛH	]HÙˆ	]H][\ÚYÈØ[]Ù^\ÈŠJH	H][\ÚY×ÛH	H][\ÚY×ÛŽÂˆˆËÈ\œÙH][\ÚYÈY™\ÜÂˆÝŽœÝš[™ÈY™\Ü×ÜÝš[™ÈH[œ]Û[™J“][\ÚYÈØ[]Y™\ÜÈŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+Y™\Ü×ÜÝš[™Ë™[\J
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠYÙ]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝŠ[™›Ë™]\KY™\Ü×ÜÝš[™ÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆˆËÈ\œÙHÙXÜ™]šY]ÈÙ^Bˆ\YNŽÚ\XX›WÜÝš[™ÈšY]ÚÙ^WÜÝš[™ÈH[œ]ÜÙXÝ\™WÛ[™J”ÙXÜ™]šY]ÈÙ^HŠNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+šY]ÚÙ^WÜÝš[™Ë™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÜž\ÎŽœÙXÜ™]ÚÙ^HšY]ÚÙ^NÂˆYŠ]šY]ÚÙ^WÜÝš[™Ëš^Ý×ÜÙ
+[Ü˜\
+[Ü˜\
+šY]ÚÙ^JJJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÙXÜ™]šY]ÈÙ^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆˆËÈÚXÚÈ]HšY]ÈÙ^HX]Ú\ÈHÚ]™[ˆY™\ÜÂˆÜž\ÎŽœX›X×ÚÙ^HÙ^NÂˆYˆ
+XÜž\ÎŽœÙXÜ™]ÚÙ^WÝ×ÜX›X×ÚÙ^JšY]ÚÙ^KÙ^JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™\šYžHÙXÜ™]šY]ÈÙ^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[™›Ë˜Y™\ÜË›WÝšY]×ÜX›X×ÚÙ^HOHÙ^JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠšY]ÈÙ^HÙ\È›ÝX]ÚÝ[™\™Y™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆˆËÈ\œÙH][\ÚYÈÜ[™Ù^\ÂˆÜž\ÎŽœÙXÜ™]ÚÙ^HÜ[™Ù^NÂˆËÈ\œÚ[™È‹Ó‚ˆYŠ][\ÚY×ÛHOH][\ÚY×ÛŠBˆÂˆÝŽ™XÝÜÜž\ÎŽœÙXÜ™]ÚÙ^Oˆ][\ÚY×ÜÙXÜ™]ÜÜ[™Ù^\Ê][\ÚY×ÛŠNÂˆ\YNŽÚ\XX›WÜÝš[™ÈÜ[™Ù^WÜÝš[™ÎÂˆÜž\Û›ÝNŽ˜›Ø™]HÜ[™Ù^WÙ]NÂˆËÈÙ]ˆÙXÜ™]Ü[™Ù^\Èœ›ÛH\Ù\‚ˆ›ÜŠ[œÚYÛ™Y[OLÈO][\ÚY×ÛŽÈ
+ÊÚJBˆÂˆÜ[™Ù^WÜÝš[™ÈH[œ]ÜÙXÝ\™WÛ[™JŠ
+›ÛÜÝŽ™›Ü›X]
+Š”ÙXÜ™]Ü[™Ù^H
+	]HÙˆ	]JHŠJH	H
+JÌJH	H][\ÚY×ÛJKœÝŠ
+K˜×ÜÝŠ
+JJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+Ü[™Ù^WÜÝš[™Ë™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È]HÝ\YYØ[˜Ù[YŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYŠ\Ü[™Ù^WÜÝš[™Ëš^Ý×ÜÙ
+[Ü˜\
+[Ü˜\
+][\ÚY×ÜÙXÜ™]ÜÜ[™Ù^\ÖÚWJJJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÜ[™Ù^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆˆËÈÝ[HHÜ[™Ù^\ÈÙÙ]\ˆÈÙ]HX\Ý\ˆÜ[™Ù^BˆÜ[™Ù^HH][\ÚY×ÜÙXÜ™]ÜÜ[™Ù^\ÖÌNÂˆ›ÜŠ[œÚYÛ™Y[OLNÈO][\ÚY×ÛŽÈ
+ÊÚJBˆØ×ØY
+™Z[\œ™]ØØ\Ý[œÚYÛ™YÚ\ŠŠ	œÜ[™Ù^JK™Z[\œ™]ØØ\Ý[œÚYÛ™YÚ\ŠŠ	œÜ[™Ù^JK™Z[\œ™]ØØ\Ý[œÚYÛ™YÚ\ŠŠ	›][\ÚY×ÜÙXÜ™]ÜÜ[™Ù^\ÖÚWJJNÂˆBˆËÈ\œÚ[™ÈKÓ‚ˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›ÜŽˆKÓˆ\ÈÝ\œ™[H[œÝ\ÜYŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆˆËÈÚXÚÈ]HÜ[™Ù^HX]Ú\ÈHÚ]™[ˆY™\ÜÂˆYˆ
+XÜž\ÎŽœÙXÜ™]ÚÙ^WÝ×ÜX›X×ÚÙ^JÜ[™Ù^KÙ^JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™\šYžHÜ[™Ù^HÙXÜ™]Ù^HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+[™›Ë˜Y™\ÜË›WÜÜ[™ÜX›X×ÚÙ^HOHÙ^JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÜ[™Ù^HÙ\È›ÝX]ÚÝ[™\™Y™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆˆËÈÜ™X]HØ[]ˆ]]ÈˆH™]×ÝØ[]
+›K[™›Ë˜Y™\ÜËÜ[™Ù^KšY]ÚÙ^JNÂˆÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ‹˜[ÙKŠ˜XØÛÝ[Ü™X][Ûˆ˜Z[YŠJNÂˆ\ÜÝÛÜ™H
+œŽÂˆÙ[ÛÛYHHYNÂˆBˆˆ[ÙHYˆ
+[WÙÙ[™\˜]WÙœ›ÛWÚœÛÛ‹™[\J
+JBˆÂˆžBˆÂˆ]]È˜ÈHÛÛÎŽØ[]ŽŽ›XZÙWÙœ›ÛWÚœÛÛŠ›K˜[ÙKWÙÙ[™\˜]WÙœ›ÛWÚœÛÛ‹\ÜÝÛÜ™Ü›Û\\ŠNÂˆWÝØ[]HÝŽ›[Ý™J˜Ë™š\œÝ
+NÂˆ\ÜÝÛÜ™H˜ËœÙXÛÛ™œ\ÜÝÛÜ™
+
+NÂˆYˆ
+[WÝØ[]
+H™]\›ˆ˜[ÙNÂˆWÝØ[]Ùš[HHWÝØ[]Oœ]
+
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ[ÙHYˆ
+[WÙÙ[™\˜]WÙœ›ÛWÙ]šXÙK™[\J
+JBˆÂˆWÝØ[]Ùš[HH™\ÛÛ™WÝØ[]Ü]
+WÙÙ[™\˜]WÙœ›ÛWÙ]šXÙKØ[]Ù\ŠNÂˆËÈÜ™X]HØ[]ˆ]]ÈˆH™]×ÝØ[]
+›JNÂˆÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ‹˜[ÙKŠ˜XØÛÝ[Ü™X][Ûˆ˜Z[YŠJNÂˆ\ÜÝÛÜ™H
+œŽÂˆÙ[ÛÛYHHYNÂˆËÈYˆ›È›ØÚ×ÚZYÚÜˆ]H\ÈÜXÚYšYY\ÜÝ[YH]	ÜÈH™]ÈXØÛÝ[[™Ý\]››ÝÈ‚ˆYˆ
+ÛÛ[X[™Û[™NŽš\×Ø\™×ÙY˜][Y
+›K\™×Ü™\ÝÜ™WÚZYÚ
+H	‰ˆÛÛ[X[™Û[™NŽš\×Ø\™×ÙY˜][Y
+›K\™×Ü™\ÝÜ™WÙ]JJHÂˆÂˆÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\ˆÜHÛÛÎŽ›\Ù×ÝÜš]\Š
+NÂˆÜŠ“›È™\ÝÜ™HZYÚ\ÈÜXÚYšYYˆŠHˆŽÂˆÜŠ\ÜÝ[YY[ÝH\™HÜ™X][™ÈH™]ÈXØÛÝ[™\ÝÜ™HÚ[™HÛ™Hœ›ÛHÝ\œ™[\Ý[X]Y›ØÚØÚZ[ˆZYÚˆŠHˆŽÂˆÜŠ•\ÙHK\™\ÝÜ™KZZYÚÜˆK\™\ÝÜ™KY]HYˆ[ÝHØ[È™\ÝÜ™H[ˆ[™XYHÙ]\XØÛÝ[œ›ÛHHÜXÚYšXÈZYÚˆŠNÂˆBˆÝŽœÝš[™ÈÛÛ™š\›HH[œ]Û[™JŠ’\È\ÈÚØ^OÈŠKYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JHÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ˜[ÙK˜[ÙKŠ˜XØÛÝ[Ü™X][ÛˆX›ÜYŠJNÂ‚ˆYˆ
+ÛÛ[X[™Û[™NŽš\×ÞY\ÊÛÛ™š\›JJBˆÂˆWÝØ[]OœÙ]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+WÝØ[]O™\Ý[X]WØ›ØÚØÚZ[—ÚZYÚ
+
+HˆÈWÝØ[]O™\Ý[X]WØ›ØÚØÚZ[—ÚZYÚ
+
+HHHˆ
+NÂˆWÝØ[]O™^XÚ]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+YJNÂˆWÜ™\ÝÜ™WÚZYÚHWÝØ[]O™Ù]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+
+NÂˆBˆ[ÙBˆÂˆWÝØ[]O™^XÚ]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+˜[ÙJNÂˆBˆBˆ[ÙHYˆ
+ÛÛ[X[™Û[™NŽš\×Ø\™×ÙY˜][Y
+›K\™×Ü™\ÝÜ™WÚZYÚ
+H	‰ˆXÛÛ[X[™Û[™NŽš\×Ø\™×ÙY˜][Y
+›K\™×Ü™\ÝÜ™WÙ]JJBˆÂˆZ[M—ÝYX\ŽÂˆZ[Ý[Û^NÂˆYˆ
+Y]\Ý—Ý×Ú[
+WÜ™\ÝÜ™WÙ]KYX\‹[Û^JJH™]\›ˆ˜[ÙNÂˆžBˆÂˆWÜ™\ÝÜ™WÚZYÚHWÝØ[]O™Ù]Ø›ØÚØÚZ[—ÚZYÚØžWÙ]JYX\‹[Û^JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”™\ÝÜ™HZYÚ\ÎˆŠHWÜ™\ÝÜ™WÚZYÚÂˆWÝØ[]O™^XÚ]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+YJNÂˆBˆØ]Ú
+ÛÛœÝÝŽœ[[YWÙ\œ›Ü‰ˆJBˆÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÞY[ÝËYJHŠÛÝ[›ÝÛÛ›™XÝÈY[[ÛˆÈÛÛ™\K\™\ÝÜ™KY]H[ÈH™\ÝÜ™HZYÚˆŠHKÚ]
+
+NÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÞY[ÝËYJHŠ”™\ÝÜ™HZYÚ\ÎˆŠH6Ûžù¶‰žËkºwµçBˆYˆ
+\ÜŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈš[™ÛÛœÝXÝ[Ûˆ]H›Üˆ[œ]ŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆÛÛœÝÜž\Û›ÝNŽÜÛÝ\˜ÙWÙ[žIˆÛÝ\˜ÙHH
+œÜŽÂ‚ˆYˆ
+™\˜›ÜÙJBˆÜÝˆ›ÛÜÝŽ™›Ü›X]
+Š—’[œ]	[KÉ[H
+	\ÊNˆ[[Ý[I\ÈŠJH	H
+H
+ÈJH	Hš[‹œÚ^™J
+H	H\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+[—ÚÙ^Kš×Ú[XYÙJH	Hš[Û[Û™^JÛÝ\˜ÙK˜[[Ý[
+NÂˆËÈÛÛ™\™[]]™HÙ™œÙ]ÈÙˆš[™ÈY[X™\ˆÙ^\È[ÈXœÛÛ]HÙ™œÙ]È
+[™XÙ\ÊH\ÜÛØÚX]YÚ]H[[Ý[ˆÝŽ™XÝÜZ[ÝˆXœÛÛ]WÛÙ™œÙ]ÈHÜž\Û›ÝNŽœ™[]]™WÛÝ]]ÛÙ™œÙ]×Ý×ØXœÛÛ]J[—ÚÙ^KšÙ^WÛÙ™œÙ]ÊNÂˆËÈÙ]›ØÚÈZYÚÈœ›ÛHÚXÚÜÙHš[™ÈY[X™\ˆÙ^\ÈÜšYÚ[˜]YˆÓÓSPS‘Ô”×ÑÑUÓÕUU×Ð’SŽŽœ™\]Y\Ý™\HHUU×ÕSÒS’U
+™\JNÂˆ™\K›Ý]]Ëœ™\Ú^™JXœÛÛ]WÛÙ™œÙ]ËœÚ^™J
+JNÂˆ›Üˆ
+Ú^™WÝˆHÈˆXœÛÛ]WÛÙ™œÙ]ËœÚ^™J
+NÈ
+ÊÚŠBˆÂˆ™\K›Ý]]ÖÚ—K˜[[Ý[H[—ÚÙ^K˜[[Ý[Âˆ™\K›Ý]]ÖÚ—Kš[™^HXœÛÛ]WÛÙ™œÙ]ÖÚ—NÂˆBˆÓÓSPS‘Ô”×ÑÑUÓÕUU×Ð’SŽŽœ™\ÜÛœÙH™\ÈHUU×ÕSÒS’U
+™\ÊNÂˆ™\K™Ù]ÝYHYNÂˆ›ÛÛˆHWÝØ[]Oš[›ÚÙWÚØš[Š‹ÙÙ]ÛÝ]Ë˜š[ˆ‹™\K™\ÊNÂˆ\œˆH[\œ™]Üœ×Ü™\ÜÛœÙJ‹™\ËœÝ]\ÊNÂˆYˆ
+Y\œ‹™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈÙ]Ý]]ˆŠH\œŽÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+™\Ë›Ý]ËœÚ^™J
+HOH™\K›Ý]]ËœÚ^™J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™Y[[Ûˆ™]\›™Y[ˆ[˜[Y[X™\ˆÙˆÝ]]ÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆËÈXZÙHÝ\™H]™]\›™Y›ØÚÈZYÚÈ\™H\ÜÈ[ˆ›ØÚØÚZ[ˆZYÚˆ›Üˆ
+]]Éˆ™\×ÛÝ]ˆ™\Ë›Ý]ÊBˆÂˆYˆ
+™\×ÛÝ]šZYÚH›ØÚØÚZ[—ÚZYÚ
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ›Ý]]Ù^IÜÈÜšYÚ[˜][™È›ØÚÈZYÚÚÝ[‰Ý™HYÚ\ˆ[ˆH›ØÚØÚZ[ˆZYÚŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆYˆ
+™\˜›ÜÙJBˆÜÝˆŠ—“ÜšYÚ[˜][™È›ØÚÈZYÚÎˆŠNÂˆÜ[ÚÙ^WÚZYÚÚWHH™\Ë›Ý]ÖÜÛÝ\˜ÙKœ™X[ÛÝ]]KšZYÚÂˆÜ[ÚÙ^WÝYÚWHH™\Ë›Ý]ÖÜÛÝ\˜ÙKœ™X[ÛÝ]]KYÂˆÝŽ™XÝÜZ[ÝˆZYÚÊXœÛÛ]WÛÙ™œÙ]ËœÚ^™J
+K
+NÂˆ›Üˆ
+Ú^™WÝˆHÈˆXœÛÛ]WÛÙ™œÙ]ËœÚ^™J
+NÈ
+ÊÚŠBˆÂˆZYÚÖÚ—HH™\Ë›Ý]ÖÚ—KšZYÚÂˆBˆÝŽœZ\ÝŽœÝš[™ËÝŽœÝš[™Ïˆš[™×ÜÝˆHÚÝ×ÛÝ]]×Û[™JZYÚË›ØÚØÚZ[—ÚZYÚÛÝ\˜ÙKœ™X[ÛÝ]]
+NÂˆYˆ
+™\˜›ÜÙJBˆÜÝˆš[™×ÜÝ‹™š\œÝŠ—ŸŠHš[™×ÜÝ‹œÙXÛÛ™ŠŸˆŠNÂˆBˆËÈØ\›ˆYˆš[™ÜÈÛÛZ[ˆÙ^\ÈÜšYÚ[˜][™Èœ›ÛHHØ[YHÜˆ[\Ü˜[H™\žHÛÜÙH›ØÚÈZYÚÂˆ›ÛÛ\™WÚÙ^\×Ùœ›ÛWÜØ[YWÝH˜[ÙNÂˆ›ÛÛ\™WÚÙ^\×Ùœ›ÛWØÛÜÙWÚZYÚH˜[ÙNÂˆ›Üˆ
+Ú^™WÝHHÈHš[‹œÚ^™J
+NÈ
+ÊÚJHÂˆ›Üˆ
+Ú^™WÝˆHH
+ÈNÈˆš[‹œÚ^™J
+NÈ
+ÊÚŠBˆÂˆYˆ
+Ü[ÚÙ^WÝYÚWHOHÜ[ÚÙ^WÝYÚ—JBˆ\™WÚÙ^\×Ùœ›ÛWÜØ[YWÝHYNÂˆYˆ
+ÝŽ˜XœÊ
+[Ý
+JÜ[ÚÙ^WÚZYÚÚWHHÜ[ÚÙ^WÚZYÚÚ—JJH
+[Ý
+MJBˆ\™WÚÙ^\×Ùœ›ÛWØÛÜÙWÚZYÚHYNÂˆBˆBˆYˆ
+\™WÚÙ^\×Ùœ›ÛWÜØ[YWÝ\™WÚÙ^\×Ùœ›ÛWØÛÜÙWÚZYÚ
+BˆÂˆÜÝ‚ˆŠ—•Ø\›š[™ÎˆÛÛYH[œ]Ù^\È™Z[™ÈÜ[\™Hœ›ÛHŠBˆ
+\™WÚÙ^\×Ùœ›ÛWÜØ[YWÝÈŠHØ[YH˜[œØXÝ[ÛˆŠHˆŠ˜›ØÚÜÈ]\™H[\Ü˜[H™\žHÛÜÙHŠJBˆŠ‹ÚXÚØ[ˆœ™XZÈH[›Ûž[Z]HÙˆš[™ÈÚYÛ˜]\™\ËˆXZÙHÝ\™H\È\È[[[Û˜[HŠNÂˆBˆÜÝˆS‘ÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žœ›Û\ÚY—ÛÛ
+ÛÛœÝÝŽ™XÝÜÛÛÎŽØ[]ŽŽœ[™[™×Ýˆ	œÝ™XÝÜŠBžÂˆËÈÛÝ[H[X™\ˆÙˆÛÝ]]ÂˆÝŽœÝš[™È\œŽÂˆZ[Ý˜×ÚZYÚHÙ]ÙY[[Û—Ø›ØÚØÚZ[—ÚZYÚ
+\œŠNÂˆYˆ
+Y\œ‹™[\J
+JBˆ™]\›ˆYNÂ‚ˆ[X^Û—ÛÛHÂˆ›Üˆ
+ÛÛœÝ]]È	œˆÝ™XÝÜŠBˆÂˆ[—ÛÛHÂˆ›Üˆ
+ÛÛœÝ]]ÈNˆœÙ[XÝYÝ˜[œÙ™\œÊBˆÂˆÛÛœÝÛÛÎŽØ[]ŽŽ˜[œÙ™\—Ù]Z[È	HWÝØ[]O™Ù]Ý˜[œÙ™\—Ù]Z[ÊJNÂˆZ[ÝYÙHH˜×ÚZYÚH›WØ›ØÚ×ÚZYÚÂˆYˆ
+YÙHˆÓÐQÑWÕÐT“—Õ‘TÒÓ
+Bˆ
+ÊÛ—ÛÛÂˆBˆX^Û—ÛÛHÝŽ›X^
+X^Û—ÛÛ—ÛÛ
+NÂˆBˆYˆ
+X^Û—ÛÛˆJBˆÂˆÝŽœÝš[™ÜÝ™X[H›Û\Âˆ›Û\Š•˜[œØXÝ[ÛˆÜ[™È[Ü™H[ˆÛ™H™\žHÛÝ]]ˆš]˜XÞHÛÝ[™H™]\ˆYˆ^HÙ\™HÙ[Ù\\˜][KˆŠNÂˆ›Û\S‘Š”Ü[™[H›ÝÈ[ž]Ø^OÈŠNÂˆÝŽœÝš[™ÈXØÙ\YH[œ]Û[™J›Û\œÝŠ
+KYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊXØÙ\Y
+JBˆÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]Ž˜ÚXÚ×Ù›Ü—Ú[˜XÝ]š]WÛØÚÊ›ÛÛ\Ù\ŠBžÂˆ›ÛÛÛÜÙWÝØ[]H˜[ÙNÂˆYˆ
+WÛØÚÙY
+BˆÂˆÚY™YˆU‘WÔ‘PQS‘BˆUTÑWÔ‘PQS‘J
+NÂˆ™ŽŽ˜ÛX\—ÜØÜ™Y[Š
+NÂˆÙ[™Y‚ˆÛÛÎŽ˜ÛX\—ÜØÜ™Y[Š
+NÂˆWÚ[—ØÛÛ[X[™HYNÂˆYˆ
+]\Ù\ŠBˆÂˆÛÛœÝÝŽœÝš[™ÈÜYXÚHŠ’HØÚÙY[Ý\ˆÕØ[]È›ÝXÝ[ÝHÚ[H[ÝHÙ\™H]Ø^WœÙYHš[Ù]ˆÈÛÛ™šYÝ\™KÙ\ØX›HŠNÂˆÝŽ™XÝÜÝŽœZ\ÝŽœÝš[™ËÚ^™WÝˆ[™\ÈHÛÛÎŽœÜ]ÜÝš[™×ØžWÝÚY
+ÜYXÚJNÂ‚ˆÚ^™WÝX^Û[ˆHÂˆ›Üˆ
+ÛÛœÝ]]È	šNˆ[™\ÊBˆX^Û[ˆHÝŽ›X^
+X^Û[‹KœÙXÛÛ™
+NÂˆÛÛœÝÚ^™WÝ—ÝHHX^Û[ˆ
+ÈŽÂˆÛÛÎŽ›\Ù×ÝÜš]\Š
+HˆˆÝŽœÝš[™Ê—ÝK	×ÉÊNÂˆ›Üˆ
+Ú^™WÝHHÈH[™\ËœÚ^™J
+NÈ
+ÊÚJBˆÛÛÎŽ›\Ù×ÝÜš]\Š
+H
+HOHÈ‹ÈˆˆHOH[™\ËœÚ^™J
+HHHÈ—ˆˆŸŠHˆˆ[™\ÖÚWK™š\œÝÝŽœÝš[™ÊX^Û[ˆH[™\ÖÚWKœÙXÛÛ™	È	ÊHˆˆ
+HOHÈ—ˆˆHOH[™\ËœÚ^™J
+HHHÈ‹ÈˆˆŸŠNÂˆÛÛÎŽ›\Ù×ÝÜš]\Š
+HˆˆÝŽœÝš[™Ê—ÝK	ËIÊHÝŽ™[™ˆˆ
+×ÊHˆÝŽ™[™ˆˆ
+ÛÊW××××××ÈˆÝŽ™[™ˆˆ
+×ÊW
+W×ˆÝŽ™[™ˆˆKKK]ÈˆÝŽ™[™ˆˆˆÝŽ™[™ˆˆˆÝŽ™[™ÂˆB‚ˆ›ÛÛÝ\YØ˜XÚÙÜ›Ý[™ÜÞ[˜ÈH˜[ÙNÂˆYˆ
+[WÝØ[]Oš\×Ø˜XÚÙÜ›Ý[™ÝØ[]
+
+H	‰‚ˆWÝØ[]O˜˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\J
+HOHÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜ÓÙ™ŠBˆÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆWÝØ[]OœÝ\Ø˜XÚÙÜ›Ý[™ÜÞ[˜Ê
+NÂˆÝ\YØ˜XÚÙÜ›Ý[™ÜÞ[˜ÈHYNÂˆB‚ˆÚ[H
+JBˆÂˆÛÛœÝÚ\ˆ
+š[˜XÝ]š]WÛ\ÙÈH\Ù\ˆÈˆˆˆŠ“ØÚÙYYHÈ[˜XÝ]š]KˆŠNÂˆÛÛÎŽ›\Ù×ÝÜš]\Š
+H[˜XÝ]š]WÛ\ÙÈ
+[˜XÝ]š]WÛ\ÙÖÌHÈˆˆˆˆŠH
+ˆ
+WÝØ[]Oš\×Ø˜XÚÙÜ›Ý[™ÝØ[]
+
+H	‰ˆWÝØ[]O˜˜XÚÙÜ›Ý[™ÜÞ[˜×Ý\J
+HOHÛÛÎŽØ[]ŽŽ˜XÚÙÜ›Ý[™Þ[˜ÐÝ\ÝÛT\ÜÝÛÜ™
+BˆÈŠ•H˜XÚÙÜ›Ý[™\ÜÝÛÜ™\È™\]Z\™YÈ[›ØÚÈHÛÛœÛÛKˆŠBˆˆŠ•HØ[]\ÜÝÛÜ™\È™\]Z\™YÈ[›ØÚÈHÛÛœÛÛKˆŠBˆ
+NÂ‚ˆYˆ
+WÝØ[]Oš\×Ø˜XÚÙÜ›Ý[™ÜÞ[˜Ú[™Ê
+JBˆÛÛÎŽ›\Ù×ÝÜš]\Š
+HŠ—”Þ[˜Ú[™È[ˆH˜XÚÙÜ›Ý[™Ú[HØÚÙY‹‹ˆŠHÝŽ™[™Â‚ˆÛÛœÝ›ÛÛÚÝ×ÝØ[]Û˜[YHHWÝØ[]OœÚÝ×ÝØ[]Û˜[YWÝÚ[—ÛØÚÙY
+
+NÂˆYˆ
+ÚÝ×ÝØ[]Û˜[YJBˆÂˆÛÛÎŽ›\Ù×ÝÜš]\Š
+HŠ‘š[[˜[YNˆŠHWÝØ[]O™Ù]ÝØ[]Ùš[J
+NÂˆÛÛÎŽ›\Ù×ÝÜš]\Š
+HŠ“™]ÛÜšÈ\NˆŠH
+ˆWÝØ[]O›™]\J
+HOHÜž\Û›ÝNŽ•TÕ‘UÈŠ•\Ý™]ŠH‚ˆWÝØ[]O›™]\J
+HOHÜž\Û›ÝNŽ”ÕQÑS‘UÈŠ”ÝYÙ[™]ŠHˆŠ“XZ[›™]ŠBˆ
+NÂˆBˆžBˆÂˆ›ÛÛ™XYÙ˜Z[YH˜[ÙNÂˆÛÛœÝ]]ÈÙØÛÛZ[™\ˆHÙ]Ø[™Ý™\šYžWÜ\ÜÝÛÜ™
+	œ™XYÙ˜Z[Y
+NÂˆYˆ
+ÙØÛÛZ[™\ŠBˆÂˆYˆ
+Ý\YØ˜XÚÙÜ›Ý[™ÜÞ[˜ÊBˆÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆWÝØ[]OœÝÜØ˜XÚÙÜ›Ý[™ÜÞ[˜ÊÙØÛÛZ[™\‹Oœ\ÜÝÛÜ™
+
+JNÂˆBˆœ™XZÎÂˆBˆYˆ
+™XYÙ˜Z[Y
+BˆÂˆËÈ\ÜÝÛÜ™™XYØ\È[\œ\YÈÛÜÙHHØ[][œÝXYÙˆÛÜ[™È˜XÚÈÈH›Û\ˆÛÜÙWÝØ[]HYNÂˆœ™XZÎÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆËÈ™\ÜÚH[›ØÚÚ[™È˜Z[Y˜]\ˆ[ˆ\ÝÛÜ[™È˜XÚÈÈH\ÜÝÛÜ™›Û\ˆ]]ÈÜš]\ˆH˜Z[Û\Ù×ÝÜš]\Š
+NÂˆYˆ
+ÚÝ×ÝØ[]Û˜[YJBˆÜš]\ˆŠ‘˜Z[YÈ[›ØÚÈØ[]ˆŠHKÚ]
+
+NÂˆ[ÙBˆÜš]\ˆŠ‘˜Z[YÈ[›ØÚÈØ[]ˆŠNÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÜš]\ˆ—ˆˆŠ”X\ÙH[œÝ\™HHÈØ[]\ÈÛÛ›™XÝY[™[›ØÚÙYˆŠNÂˆBˆØ]Ú
+‹‹ŠHÈÊˆÈ›Ý[™Ë\Ý]HÛÜÛÜ
+‹ÈBˆBˆWÛ\ÝØXÝ]š]WÝ[YHH[YJ•S
+NÂˆWÚ[—ØÛÛ[X[™H˜[ÙNÂˆWÛØÚÙYH˜[ÙNÂˆBˆYˆ
+ÛÜÙWÝØ[]
+HÝÜ
+
+NÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž›Û—ØÛÛ[X[™
+›ÛÛ
+Ú[\WÝØ[]ŽŠ˜ÛY
+JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ï‰ŠKÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆWÛ\ÝØXÝ]š]WÝ[YHH[YJ•S
+NÂ‚ˆWÚ[—ØÛÛ[X[™HYNÂˆÛÛœÝ\YNŽœØÛÜWÙÝX\™ØÛÜWÙ^]Ú[™\ŠÉ—J
+^ÂˆWÛ\ÝØXÝ]š]WÝ[YHH[YJ•S
+NÂˆWÚ[—ØÛÛ[X[™H˜[ÙNÂˆJNÂ‚ˆÚXÚ×Ù›Ü—Ú[˜XÝ]š]WÛØÚÊ˜[ÙJNÂˆ™]\›ˆ
+\ËOŠ˜ÛY
+J\™ÜÊNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜[œÙ™\—ÛXZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×Ë›ÛÛØ[YØžWÛ[\ÊBžÂˆYˆ
+[WÝØ[]
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\È[ŠNÂˆ™]\›ˆYNÂˆB‚‹ËÈ˜[œÙ™\ˆÚ[™^OŒO–ËŒ‹‹‹—WHÏš[Üš]O—HÏš[™×ÜÚ^™O—HY™\ÜÏˆ[[Ý[ˆÏ^[Y[ÚY—H‚ˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý˜[œÙ™\ˆŠNÂˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆ˜[ÙNÂ‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆÝŽœÙ]Z[Ì—ÝˆÝX˜Y—Ú[™XÙ\ÎÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌKœÝXœÝŠŠHOHš[™^HŠBˆÂˆYˆ
+\\œÙWÜÝX˜Y™\Ü×Ú[™XÙ\ÊØØ[Ø\™ÜÖÌKÝX˜Y—Ú[™XÙ\ÊJBˆ™]\›ˆ˜[ÙNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆ™YWÜš[Üš]Hš[Üš]HHWÝØ[]O™Ù]ÙY˜][Üš[Üš]J
+NÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆ\œÙWÜš[Üš]JØØ[Ø\™ÜÖÌKš[Üš]JJBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂ‚ˆš[Üš]HHWÝØ[]O˜Y\ÝÜš[Üš]Jš[Üš]JNÂ‚ˆÚ^™WÝ˜ZÙWÛÝ]×ØÛÝ[HÝŽ›X^Z[ÝŠWÝØ[]O™Ù]ÛZ[—Üš[™×ÜÚ^™J
+KJHHNÂˆYŠØØ[Ø\™ÜËœÚ^™J
+Hˆ
+HÂˆÚ^™WÝš[™×ÜÚ^™NÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Êš[™×ÜÚ^™KØØ[Ø\™ÜÖÌJJBˆÂˆBˆ[ÙHYˆ
+š[™×ÜÚ^™HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ”š[™ÈÚ^™H]\Ý›Ý™HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ[ÙBˆÂˆ˜ZÙWÛÝ]×ØÛÝ[Hš[™×ÜÚ^™HHNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆBˆZ[ÝY\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[HWÝØ[]O˜Y\ÝÛZ^[Š˜ZÙWÛÝ]×ØÛÝ[
+NÂˆYˆ
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[ˆ˜ZÙWÛÝ]×ØÛÝ[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Šœš[™ÈÚ^™H	]H\ÈÛÈÛX[Z[š[][H\È	]HŠJH	H
+˜ZÙWÛÝ]×ØÛÝ[
+ÌJH	H
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[
+ÌJJKœÝŠ
+NÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[˜ZÙWÛÝ]×ØÛÝ[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Šœš[™ÈÚ^™H	]H\ÈÛÈ\™ÙKX^[][H\È	]HŠJH	H
+˜ZÙWÛÝ]×ØÛÝ[
+ÌJH	H
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[
+ÌJJKœÝŠ
+NÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÛÛœÝÚ^™WÝZ[—Ø\™ÜÈHNÂˆYŠØØ[Ø\™ÜËœÚ^™J
+HZ[—Ø\™ÜÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠÜ›Û™È[X™\ˆÙˆ\™Ý[Y[ÈŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÝŽ™XÝÜZ[Ýˆ^˜NÂˆ›ÛÛ^[Y[ÚYÜÙY[ˆH˜[ÙNÂˆYˆ
+[ØØ[Ø\™ÜË™[\J
+JBˆÂˆÝŽœÝš[™È^[Y[ÚYÜÝˆHØØ[Ø\™ÜË˜˜XÚÊ
+NÂˆÜž\ÎŽš\Ú^[Y[ÚYÂˆ›ÛÛˆHYNÂˆYˆ
+ÛÛÎŽØ[]ŽŽœ\œÙWÛÛ™×Ü^[Y[ÚY
+^[Y[ÚYÜÝ‹^[Y[ÚY
+JBˆÂˆÓ‘×ÔVSQS•ÒQÔÕTÔ•ÐÒPÒÊ
+NÂˆBˆYŠ\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœ^[Y[Y˜Z[YÈ[˜ÛÙHŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆB‚ˆËÈ\œÙHÝX˜XÝ™YYœ›ÛH\Ý[˜][Ûˆ\ÝˆÛÛÎŽØ[]ŽŽ[š\]YWÚ[™^ØÛÛZ[™\ˆÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]ÎÂˆ›ÛÛÝX˜XÝÙ™YWÙœ›ÛWØ[H˜[ÙNÂˆ›Üˆ
+]]È]HØØ[Ø\™ÜË˜™YÚ[Š
+NÈ]ØØ[Ø\™ÜË™[™
+
+NÊBˆÂˆ›ÛÛX]Ú\ÈH˜[ÙNÂˆYˆ
+\\œÙWÜÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]Ê
+š]ÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]ËÝX˜XÝÙ™YWÙœ›ÛWØ[X]Ú\ÊJBˆÂˆ™]\›ˆ˜[ÙNÂˆBˆ[ÙHYˆ
+X]Ú\ÊBˆÂˆ]HØØ[Ø\™ÜË™\˜\ÙJ]
+NÂˆœ™XZÎÂˆBˆ[ÙBˆÂˆ
+ÊÚ]ÂˆBˆB‚ˆ™XÝÜÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›ÏˆÝ×Ú[™›ÎÂˆ™XÝÜÜž\Û›ÝNŽÙ\Ý[˜][Û—Ù[žOˆÝÎÂˆ›Üˆ
+Ú^™WÝHHÈHØØ[Ø\™ÜËœÚ^™J
+NÈ
+BˆÂˆÝ×Ú[™›Ë™[\XÙWØ˜XÚÊ
+NÂˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È	ˆ[™›ÈHÝ×Ú[™›Ë˜˜XÚÊ
+NÂˆÜž\Û›ÝNŽÙ\Ý[˜][Û—Ù[žHNÂˆ›ÛÛˆHYNÂ‚ˆËÈÚXÚÈ›ÜˆHT’BˆÝŽœÝš[™ÈY™\Ü×Ý\šK^[Y[ÚYÝ\šKÙ\ØÜš\[Û‹™XÚ\Y[Û˜[YK\œ›ÜŽÂˆÝŽ™XÝÜÝŽœÝš[™Ïˆ[šÛ›ÝÛ—Ü\˜[Y]\œÎÂˆZ[Ý[[Ý[HÂˆ›ÛÛ\×Ý\šHHWÝØ[]Oœ\œÙWÝ\šJØØ[Ø\™ÜÖÚWKY™\Ü×Ý\šK^[Y[ÚYÝ\šK[[Ý[Ù\ØÜš\[Û‹™XÚ\Y[Û˜[YK[šÛ›ÝÛ—Ü\˜[Y]\œË\œ›ÜŠNÂˆYˆ
+\×Ý\šJBˆÂˆˆHÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+KY™\Ü×Ý\šKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠNÂˆYˆ
+^[Y[ÚYÝ\šKœÚ^™J
+HOHMŠBˆÂˆYˆ
+]ÛÛÎŽØ[]ŽŽœ\œÙWÜÚÜÜ^[Y[ÚY
+^[Y[ÚYÝ\šK[™›Ëœ^[Y[ÚY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÚÜ^[Y[Qœ›ÛHT’HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ[™›Ëš\×Ü^[Y[ÚYHYNÂˆBˆK˜[[Ý[H[[Ý[ÂˆK›ÜšYÚ[˜[HØØ[Ø\™ÜÖÚWNÂˆ
+ÊÚNÂˆBˆ[ÙHYˆ
+H
+ÈHØØ[Ø\™ÜËœÚ^™J
+JBˆÂˆˆHÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+KØØ[Ø\™ÜÖÚWKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠNÂˆ›ÛÛÚÈHÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+K˜[[Ý[ØØ[Ø\™ÜÖÚH
+ÈWJNÂˆYŠ[ÚÈOHK˜[[Ý[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[[Ý[\ÈÜ›Û™ÎˆŠHØØ[Ø\™ÜÖÚWH	È	ÈØØ[Ø\™ÜÖÚH
+ÈWHˆ‹ˆŠ™^XÝY[X™\ˆœ›ÛHÈŠHš[Û[Û™^JÝŽ›[Y\šX×Û[Z]ÏZ[ÝŽŽ›X^
+
+JNÂˆ™]\›ˆ˜[ÙNÂˆBˆK›ÜšYÚ[˜[HØØ[Ø\™ÜÖÚWNÂˆH
+ÏHŽÂˆBˆ[ÙBˆÂˆYˆ
+›ÛÜÝŽœÝ\×ÝÚ]
+ØØ[Ø\™ÜÖÚWKžÝˆŠJBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y\Ý\™Ý[Y[ˆŠHØØ[Ø\™ÜË˜˜XÚÊ
+HŽˆˆ\œ›ÜŽÂˆ[ÙBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y\Ý\™Ý[Y[ˆŠHØØ[Ø\™ÜË˜˜XÚÊ
+NÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆK˜YˆH[™›Ë˜Y™\ÜÎÂˆKš\×ÜÝX˜Y™\ÜÈH[™›Ëš\×ÜÝX˜Y™\ÜÎÂˆKš\×Ú[YÜ˜]YH[™›Ëš\×Ü^[Y[ÚYÂ‚ˆYˆ
+[™›Ëš\×Ü^[Y[ÚY\^[Y[ÚYÝ\šK™[\J
+JBˆÂˆYˆ
+^[Y[ÚYÜÙY[ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜HÚ[™ÛH˜[œØXÝ[ÛˆØ[››Ý\ÙH[Ü™H[ˆÛ™H^[Y[YŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÜž\ÎŽš\Ú^[Y[ÚYÂˆÝŽœÝš[™È^˜WÛ›Û˜ÙNÂˆYˆ
+[™›Ëš\×Ü^[Y[ÚY
+BˆÂˆÙ]Ù[˜Üž\YÜ^[Y[ÚYÝ×ÝÙ^˜WÛ›Û˜ÙJ^˜WÛ›Û˜ÙK[™›Ëœ^[Y[ÚY
+NÂˆBˆ[ÙHYˆ
+ÛÛÎŽØ[]ŽŽœ\œÙWÜ^[Y[ÚY
+^[Y[ÚYÝ\šK^[Y[ÚY
+JBˆÂˆÓ‘×ÔVSQS•ÒQÔÕTÔ•ÐÒPÒÊ
+NÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH^[Y[YÝYÚ]Ø\È]XÝYŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ›ÛÛˆHYÙ^˜WÛ›Û˜ÙWÝ×ÝÙ^˜J^˜K^˜WÛ›Û˜ÙJNÂˆYŠ\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈÙ]\^[Y[YÝYÚ]Ø\ÈXÛÙYÛÜœ™XÝHŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ^[Y[ÚYÜÙY[ˆHYNÂˆB‚ˆÝËœ\ÚØ˜XÚÊJNÂˆB‚ˆYˆ
+ÝX˜XÝÙ™YWÙœ›ÛWØ[
+BˆÂˆÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]Ë˜ÛX\Š
+NÂˆ›Üˆ
+XÛ\JÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]ÊNŽ˜[YWÝ\HHHÈHÝËœÚ^™J
+NÈ
+ÊÚJBˆÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]Ëš[œÙ\
+JNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒ×ÓÓ—ÐQÔTÔÕÓÔ‘
+™]\›ˆ˜[ÙNÊNÂ‚ˆžBˆÂˆËÈšYÝ\™HÝ]Ú]Ú[™H™XÙ\ÜØ\žBˆ]]ÈÝ™XÝÜˆHWÝØ[]O˜Ü™X]WÝ˜[œØXÝ[Ûœ×ÌŠÝË˜ZÙWÛÝ]×ØÛÝ[š[Üš]K^˜KˆWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ÝX˜Y—Ú[™XÙ\ËÝX˜XÝÙ™YWÙœ›ÛWÛÝ]]ÊNÂ‚ˆYˆ
+Ý™XÝÜ‹™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈÝ]]È›Ý[™ÜˆY[[Ûˆ\È›Ý™XYHŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈYˆÙH™YYÈÚXÚÈ›Üˆ˜XÚÛÙËÚXÚÈHÛÜœÝØ\ÙHˆYˆ
+WÝØ[]O˜ÛÛ™š\›WØ˜XÚÛÙÊ
+JBˆÂˆÝŽœÝš[™ÜÝ™X[H›Û\ÂˆÝX›HÛÜœÝÙ™YWÜ\—Øž]HHÝŽ›[Y\šX×Û[Z]ÏÝX›OŽŽ›X^
+
+NÂˆ›Üˆ
+Ú^™WÝˆHÈˆÝ™XÝÜ‹œÚ^™J
+NÈ
+ÊÛŠBˆÂˆÛÛœÝZ[Ý›Ø—ÜÚ^™HHÜž\Û›ÝNŽÝ×Ø›ØŠÝ™XÝÜ–Û—K
+KœÚ^™J
+NÂˆÛÛœÝÝX›H™YWÜ\—Øž]HHÝ™XÝÜ–Û—K™™YHÈ
+ÝX›JX›Ø—ÜÚ^™NÂˆYˆ
+™YWÜ\—Øž]HÛÜœÝÙ™YWÜ\—Øž]JBˆÂˆÛÜœÝÙ™YWÜ\—Øž]HH™YWÜ\—Øž]NÂˆBˆBˆžBˆÂˆÝŽ™XÝÜÝŽœZ\Z[ÝZ[Ýˆ˜›ØÚÜÈHWÝØ[]O™\Ý[X]WØ˜XÚÛÙÊÜÝŽ›XZÙWÜZ\ŠÛÜœÝÙ™YWÜ\—Øž]KÛÜœÝÙ™YWÜ\—Øž]J_JNÂˆYˆ
+˜›ØÚÜËœÚ^™J
+HOHJBˆÂˆ›Û\’[\›˜[\œ›ÜˆÚXÚÚ[™È›Üˆ˜XÚÛÙËˆˆŠ’\È\ÈÚØ^H[ž]Ø^OÈŠNÂˆBˆ[ÙBˆÂˆYˆ
+˜›ØÚÜÖÌK™š\œÝˆWÝØ[]O™Ù]ØÛÛ™š\›WØ˜XÚÛÙ×Ý™\ÚÛ
+
+JBˆ›Û\
+›ÛÜÝŽ™›Ü›X]
+Š•\™H\ÈÝ\œ™[HH	]H›ØÚÈ˜XÚÛÙÈ]]™YH]™[ˆ\È\ÈÚØ^OÈŠJH	H˜›ØÚÜÖÌK™š\œÝ
+KœÝŠ
+NÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ›Û\Š‘˜Z[YÈÚXÚÈ›Üˆ˜XÚÛÙÎˆŠHKÚ]
+
+HS‘Š’\È\ÈÚØ^H[ž]Ø^OÈŠNÂˆB‚ˆÝŽœÝš[™È›Û\ÜÝˆH›Û\œÝŠ
+NÂˆYˆ
+\›Û\ÜÝ‹™[\J
+JBˆÂˆÝŽœÝš[™ÈXØÙ\YH[œ]Û[™J›Û\ÜÝ‹YJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊXØÙ\Y
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[œØXÝ[ÛˆØ[˜Ù[YˆŠNÂ‚ˆ™]\›ˆ˜[ÙNÈˆBˆBˆB‚ˆYˆ
+\›Û\ÚY—ÛÛ
+Ý™XÝÜŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[œØXÝ[ÛˆØ[˜Ù[YˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈYˆ[Ü™H[ˆÛ™H™XÙ\ÜØ\žK›Û\\Ù\ˆÈÛÛ™š\›BˆYˆ
+WÝØ[]O˜[Ø^\×ØÛÛ™š\›WÝ˜[œÙ™\œÊ
+HÝ™XÝÜ‹œÚ^™J
+HˆJBˆÂˆZ[ÝÝ[ÜÙ[HÂˆZ[ÝÝ[Ù™YHHÂˆZ[Ý\ÝÛ›ÝÚ[—Ù™YHHÂˆZ[Ý\ÝÚ[—Ù™YHHÂˆ›Üˆ
+Ú^™WÝˆHÈˆÝ™XÝÜ‹œÚ^™J
+NÈ
+ÊÛŠBˆÂˆÝ[Ù™YH
+ÏHÝ™XÝÜ–Û—K™™YNÂˆ›Üˆ
+]]ÈNˆÝ™XÝÜ–Û—KœÙ[XÝYÝ˜[œÙ™\œÊBˆÝ[ÜÙ[
+ÏHWÝØ[]O™Ù]Ý˜[œÙ™\—Ù]Z[ÊJK˜[[Ý[
+
+NÂˆÝ[ÜÙ[OHÝ™XÝÜ–Û—K˜Ú[™ÙWÙË˜[[Ý[
+ÈÝ™XÝÜ–Û—K™™YNÂ‚ˆYˆ
+Ý™XÝÜ–Û—K™\ÝØYYÝ×Ù™YJBˆ\ÝÚ[—Ù™YH
+ÏHÝ™XÝÜ–Û—K™\ÝÂˆ[ÙBˆ\ÝÛ›ÝÚ[—Ù™YH
+ÏHÝ™XÝÜ–Û—K™\ÝÂˆB‚ˆÝŽœÝš[™ÜÝ™X[H›Û\Âˆ›Üˆ
+Ú^™WÝˆHÈˆÝ™XÝÜ‹œÚ^™J
+NÈ
+ÊÛŠBˆÂˆ›Û\Š—•˜[œØXÝ[ÛˆŠH
+ˆ
+ÈJH‹ÈˆÝ™XÝÜ‹œÚ^™J
+HŽ—ˆŽÂˆÝX˜Y—Ú[™XÙ\Ë˜ÛX\Š
+NÂˆ›Üˆ
+Z[Ì—ÝHˆÝ™XÝÜ–Û—K˜ÛÛœÝXÝ[Û—Ù]KœÝX˜Y—Ú[™XÙ\ÊBˆÝX˜Y—Ú[™XÙ\Ëš[œÙ\
+JNÂˆ›Üˆ
+Z[Ì—ÝHˆÝX˜Y—Ú[™XÙ\ÊBˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š”Ü[™[™Èœ›ÛHY™\ÜÈ[™^	YˆŠJH	HNÂˆYˆ
+ÝX˜Y—Ú[™XÙ\ËœÚ^™J
+HˆJBˆ›Û\Š•ÐT“’S‘ÎˆÝ]]ÈÙˆ][\HY™\ÜÙ\È\™H™Z[™È\ÙYÙÙ]\‹ÚXÚZYÚÝ[X[HÛÛ\›ÛZ\ÙH[Ý\ˆš]˜XÞK—ˆŠNÂˆBˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š”Ù[™[™È	\ËˆŠJH	Hš[Û[Û™^JÝ[ÜÙ[
+NÂˆYˆ
+Ý™XÝÜ‹œÚ^™J
+HˆJBˆÂˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š–[Ý\ˆ˜[œØXÝ[Ûˆ™YYÈÈ™HÜ][È	[H˜[œØXÝ[ÛœËˆ‚ˆ•\ÈÚ[™\Ý[[ˆH˜[œØXÝ[Ûˆ™YH™Z[™È\YYÈXXÚ˜[œØXÝ[Û‹›ÜˆHÝ[™YHÙˆ	\ÈŠJH	Bˆ
+
+[œÚYÛ™YÛ™ÈÛ™Ê\Ý™XÝÜ‹œÚ^™J
+JH	Hš[Û[Û™^JÝ[Ù™YJNÂˆBˆ[ÙBˆÂˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š•H˜[œØXÝ[Ûˆ™YH\È	\ÈŠJH	Bˆš[Û[Û™^JÝ[Ù™YJNÂˆBˆYˆ
+\ÝÚ[—Ù™YHOH
+H›Û\›ÛÜÝŽ™›Ü›X]
+Š‹ÙˆÚXÚ	\È\È\Ýœ›ÛHÚ[™ÙHŠJH	Hš[Û[Û™^J\ÝÚ[—Ù™YJNÂˆYˆ
+\ÝÛ›ÝÚ[—Ù™YHOH
+H›Û\Š‹ˆŠHS‘›ÛÜÝŽ™›Ü›X]
+ŠHÝ[Ùˆ	\Èœ›ÛH\ÝÚ[™ÙHÚ[™HÙ[È\ÝY™\ÜÈŠJHˆ	Hš[Û[Û™^J\ÝÛ›ÝÚ[—Ù™YJNÂˆYˆ
+\›ØÙ\Ü×Üš[™×ÛY[X™\œÊÝ™XÝÜ‹›Û\WÝØ[]Oœš[Üš[™×ÛY[X™\œÊ
+JJBˆ™]\›ˆ˜[ÙNÂ‚ˆ›Û\S‘Š’\È\ÈÚØ^OÈŠNÂˆˆÝŽœÝš[™ÈXØÙ\YH[œ]Û[™J›Û\œÝŠ
+KYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆ˜[ÙNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊXØÙ\Y
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[œØXÝ[ÛˆØ[˜Ù[YˆŠNÂ‚ˆ™]\›ˆ˜[ÙNÂˆBˆB‚ˆËÈXÝX[HÛÛ[Z]H˜[œØXÝ[ÛœÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂˆYˆ
+\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™H	‰ˆØ[YØžWÛ[\ÊBˆÂˆÝŽœÝš[™ÈÚ\\^HWÝØ[]OœØ]™WÛ][\ÚY×Ý
+Ý™XÝÜŠNÂˆYˆ
+XÚ\\^™[\J
+JBˆÂˆÙ]ÛY\ÜØYÙWÜÝÜ™J
+Kœ›ØÙ\Ü×ÝØ[]ØÜ™X]YÙ]JÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K[\ÎŽ›Y\ÜØYÙWÝ\NŽœ\X[WÜÚYÛ™YÝÚ\\^
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈSTÈŠNÂˆBˆBˆ[ÙHYˆ
+\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ›ÛÛˆHWÝØ[]OœØ]™WÛ][\ÚY×Ý
+Ý™XÝÜ‹›][\ÚY×ÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH›][\ÚY×ÞÝÝŽÂˆBˆBˆ[ÙHYˆ
+WÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]Ù]šXÙJ
+Kš\×ÝØÛÛÜÚYÛŠ
+JBˆÂˆžBˆÂˆÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]ÚYÛ™YÝÂˆYˆ
+XÛÛÜÚYÛ—Ý
+Ý™XÝÜ‹ÚYÛ™YÝÝ×Ú[™›ËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJJ^Âˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÛÛÚYÛˆ˜[œØXÝ[ÛˆÚ]ÈØ[]ŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆÛÛ[Z]ÛÜ—ÜØ]™JÚYÛ™YÝœWÙ×Û›ÝÜ™[^JNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆ™]\›ˆ˜[ÙNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ•[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆ[ÙHYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ›ÛÛˆHWÝØ[]OœØ]™WÝ
+Ý™XÝÜ‹[œÚYÛ™YÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH[œÚYÛ™YÞÝÝŽÂˆBˆBˆ[ÙBˆÂˆÛÛ[Z]ÛÜ—ÜØ]™JÝ™XÝÜ‹WÙ×Û›ÝÜ™[^JNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆ™]\›ˆ˜[ÙNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜[œÙ™\ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý˜[œÙ™\ˆŠNÂˆYˆ
+\™Ü×ËœÚ^™J
+HJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÕS”Ñ‘TŠNÂˆ™]\›ˆYNÂˆBˆ˜[œÙ™\—ÛXZ[Š\™Ü×Ë˜[ÙJNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB‚˜›ÛÛÚ[\WÝØ[]ŽœÝÙY\Ý[›Z^X›JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÝÙY\ŠNÂˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆËÈšYÝ\™HÝ]Ú]Ú[™H™XÙ\ÜØ\žBˆ]]ÈÝ™XÝÜˆHWÝØ[]O˜Ü™X]WÝ[›Z^X›WÜÝÙY\Ý˜[œØXÝ[ÛœÊ
+NÂ‚ˆYˆ
+Ý™XÝÜ‹™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È[›Z^X›HÝ]]È›Ý[™ŠNÂˆ™]\›ˆYNÂˆB‚ˆËÈÚ]™H\Ù\ˆÝ[[™™YK[™›Û\ÈÛÛ™š\›BˆZ[ÝÝ[Ù™YHHÝ[Ý[›Z^X›HHÂˆ›Üˆ
+Ú^™WÝˆHÈˆÝ™XÝÜ‹œÚ^™J
+NÈ
+ÊÛŠBˆÂˆÝ[Ù™YH
+ÏHÝ™XÝÜ–Û—K™™YNÂˆ›Üˆ
+]]ÈNˆÝ™XÝÜ–Û—KœÙ[XÝYÝ˜[œÙ™\œÊBˆÝ[Ý[›Z^X›H
+ÏHWÝØ[]O™Ù]Ý˜[œÙ™\—Ù]Z[ÊJK˜[[Ý[
+
+NÂˆB‚ˆÝŽœÝš[™È›Û\ÜÝˆHŠ”ÝÙY\[™ÈŠH
+Èš[Û[Û™^JÝ[Ý[›Z^X›JNÂˆYˆ
+Ý™XÝÜ‹œÚ^™J
+HˆJHÂˆ›Û\ÜÝˆH
+›ÛÜÝŽ™›Ü›X]
+Š”ÝÙY\[™È	\È[ˆ	[H˜[œØXÝ[ÛœÈ›ÜˆHÝ[™YHÙˆ	\Ëˆ\È\ÈÚØ^OÈŠJH	Bˆš[Û[Û™^JÝ[Ý[›Z^X›JH	Bˆ
+
+[œÚYÛ™YÛ™ÈÛ™Ê\Ý™XÝÜ‹œÚ^™J
+JH	Bˆš[Û[Û™^JÝ[Ù™YJJKœÝŠ
+NÂˆBˆ[ÙHÂˆ›Û\ÜÝˆH
+›ÛÜÝŽ™›Ü›X]
+Š”ÝÙY\[™È	\È›ÜˆHÝ[™YHÙˆ	\Ëˆ\È\ÈÚØ^OÈŠJH	Bˆš[Û[Û™^JÝ[Ý[›Z^X›JH	Bˆš[Û[Û™^JÝ[Ù™YJJKœÝŠ
+NÂˆBˆÝŽœÝš[™ÈXØÙ\YH[œ]Û[™J›Û\ÜÝ‹YJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆYNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊXØÙ\Y
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[œØXÝ[ÛˆØ[˜Ù[YˆŠNÂ‚ˆ™]\›ˆYNÂˆB‚ˆËÈXÝX[HÛÛ[Z]H˜[œØXÝ[ÛœÂˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆ›ÛÛˆHWÝØ[]OœØ]™WÛ][\ÚY×Ý
+Ý™XÝÜ‹›][\ÚY×ÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH›][\ÚY×ÞÝÝŽÂˆBˆBˆ[ÙHYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ›ÛÛˆHWÝØ[]OœØ]™WÝ
+Ý™XÝÜ‹[œÚYÛ™YÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH[œÚYÛ™YÞÝÝŽÂˆBˆBˆ[ÙBˆÂˆÛÛ[Z]ÛÜ—ÜØ]™JÝ™XÝÜ‹WÙ×Û›ÝÜ™[^JNÂˆBˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ››ÝÙ[›ÝYÚÝ[›ØÚÙYÛ[Û™^IˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›Ý[›ÝYÚ[Û™^H[ˆ[›ØÚÙY˜[[˜ÙHŠNÂˆÝŽœÝš[™ÈXØÙ\YH[œ]Û[™J
+›ÛÜÝŽ™›Ü›X]
+Š‘\ØØ\™[™È	\ÈÙˆ[›Z^X›HÝ]]È]Ø[››Ý™HÜ[ÚXÚØ[ˆ™H[™Û™HžHœ™\ØØ[—ÜÜ[‹ˆ\È\ÈÚØ^OÈŠJH	Hš[Û[Û™^JK˜]˜Z[X›J
+JJKœÝŠ
+KYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆYNÂˆYˆ
+ÛÛ[X[™Û[™NŽš\×ÞY\ÊXØÙ\Y
+JBˆÂˆžBˆÂˆWÝØ[]O™\ØØ\™Ý[›Z^X›WÛÝ]]Ê
+NÂˆHØ]Ú
+‹‹ŠHßBˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÝÙY\ÛXZ[ŠZ[Ì—ÝXØÛÝ[Z[Ý™[ÝËÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÝÙY\ŠNÂˆ]]Èš[Ý\ØYÙHHÝ\ËXØÛÝ[™[Ý×J
+BˆÂˆYˆ
+™[ÝÊBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÕÑQTÐ‘SÕÊNÂˆBˆ[ÙHYˆ
+XØÛÝ[OHWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+BˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÕÑQTÐS
+NÂˆBˆ[ÙBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÕÑQTÐPÐÓÕS•
+NÂˆBˆNÂˆYˆ
+\™Ü×ËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈY™\ÜÈÚ]™[ˆŠNÂˆš[Ý\ØYÙJ
+NÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆÝŽœÙ]Z[Ì—ÝˆÝX˜Y—Ú[™XÙ\ÎÂˆ›Üˆ
+]]È]HØØ[Ø\™ÜË˜™YÚ[Š
+NÈ]OHØØ[Ø\™ÜË™[™
+
+NÈ
+ÊÚ]
+BˆÂˆYˆ
+]OœÝXœÝŠŠHOHš[™^HŠBˆÛÛ[YNÂˆYˆ
+
+š]OHš[™^X[ŠBˆÂˆ›Üˆ
+Z[Ì—ÝHHÈHWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊXØÛÝ[
+NÈ
+ÊÚJBˆÝX˜Y—Ú[™XÙ\Ëš[œÙ\
+JNÂˆBˆ[ÙHYˆ
+\\œÙWÜÝX˜Y™\Ü×Ú[™XÙ\Ê
+š]ÝX˜Y—Ú[™XÙ\ÊJBˆÂˆš[Ý\ØYÙJ
+NÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJ]
+NÂˆœ™XZÎÂˆB‚ˆ™YWÜš[Üš]Hš[Üš]HH™YWÜš[Üš]NŽ‘Y˜][ÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆ\œÙWÜš[Üš]JØØ[Ø\™ÜÖÌKš[Üš]JJBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂ‚ˆš[Üš]HHWÝØ[]O˜Y\ÝÜš[Üš]Jš[Üš]JNÂ‚ˆÚ^™WÝ˜ZÙWÛÝ]×ØÛÝ[HÝŽ›X^Z[ÝŠWÝØ[]O™Ù]ÛZ[—Üš[™×ÜÚ^™J
+KJHHNÂˆYŠØØ[Ø\™ÜËœÚ^™J
+Hˆ
+HÂˆÚ^™WÝš[™×ÜÚ^™NÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Êš[™×ÜÚ^™KØØ[Ø\™ÜÖÌJJBˆÂˆBˆ[ÙHYˆ
+š[™×ÜÚ^™HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ”š[™ÈÚ^™H]\Ý›Ý™HŠNÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆ˜ZÙWÛÝ]×ØÛÝ[Hš[™×ÜÚ^™HHNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆBˆZ[ÝY\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[HWÝØ[]O˜Y\ÝÛZ^[Š˜ZÙWÛÝ]×ØÛÝ[
+NÂˆYˆ
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[ˆ˜ZÙWÛÝ]×ØÛÝ[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Šœš[™ÈÚ^™H	]H\ÈÛÈÛX[Z[š[][H\È	]HŠJH	H
+˜ZÙWÛÝ]×ØÛÝ[
+ÌJH	H
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[
+ÌJJKœÝŠ
+NÂˆ™]\›ˆYNÂˆBˆYˆ
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[˜ZÙWÛÝ]×ØÛÝ[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Šœš[™ÈÚ^™H	]H\ÈÛÈ\™ÙKX^[][H\È	]HŠJH	H
+˜ZÙWÛÝ]×ØÛÝ[
+ÌJH	H
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[
+ÌJJKœÝŠ
+NÂˆ™]\›ˆYNÂˆB‚ˆÚ^™WÝÝ]]ÈHNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌKœÝXœÝŠ
+HOH›Ý]]ÏHŠBˆÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊÝ]]ËØØ[Ø\™ÜÖÌKœÝXœÝŠ
+JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ\œÙH[X™\ˆÙˆÝ]]ÈŠNÂˆ™]\›ˆYNÂˆBˆ[ÙHYˆ
+Ý]]ÈJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[[Ý[ÙˆÝ]]ÈÚÝ[™HÜ™X]\ˆ[ˆŠNÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆB‚ˆÝŽ™XÝÜZ[Ýˆ^˜NÂˆ›ÛÛ^[Y[ÚYÜÙY[ˆH˜[ÙNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HHŠBˆÂˆÝŽœÝš[™È^[Y[ÚYÜÝˆHØØ[Ø\™ÜË˜˜XÚÊ
+NÂ‚ˆÜž\ÎŽš\Ú^[Y[ÚYÂˆ›ÛÛˆHÛÛÎŽØ[]ŽŽœ\œÙWÛÛ™×Ü^[Y[ÚY
+^[Y[ÚYÜÝ‹^[Y[ÚY
+NÂˆYŠŠBˆÂˆÓ‘×ÔVSQS•ÒQÔÕTÔ•ÐÒPÒÊ
+NÂˆB‚ˆYŠ\ˆ	‰ˆØØ[Ø\™ÜËœÚ^™J
+HOHÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœ^[Y[Y\È[˜[Y›Ü›X]^XÝYMˆÜˆÚ\˜XÝ\ˆ^Ýš[™ÎˆŠH^[Y[ÚYÜÝŽÂˆš[Ý\ØYÙJ
+NÂˆ™]\›ˆYNÂˆBˆYˆ
+^[Y[ÚYÜÙY[ŠBˆØØ[Ø\™ÜËœÜØ˜XÚÊ
+NÂˆB‚ˆYˆ
+ØØ[Ø\™ÜË™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈY™\ÜÈÚ]™[ˆŠNÂˆš[Ý\ØYÙJ
+NÂˆ™]\›ˆYNÂˆB‚ˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYˆ
+XÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+KØØ[Ø\™ÜÖÌKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆš[Ý\ØYÙJ
+NÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+[™›Ëš\×Ü^[Y[ÚY
+BˆÂˆYˆ
+^[Y[ÚYÜÙY[ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜HÚ[™ÛH˜[œØXÝ[ÛˆØ[››Ý\ÙH[Ü™H[ˆÛ™H^[Y[YˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™È^˜WÛ›Û˜ÙNÂˆÙ]Ù[˜Üž\YÜ^[Y[ÚYÝ×ÝÙ^˜WÛ›Û˜ÙJ^˜WÛ›Û˜ÙK[™›Ëœ^[Y[ÚY
+NÂˆ›ÛÛˆHYÙ^˜WÛ›Û˜ÙWÝ×ÝÙ^˜J^˜K^˜WÛ›Û˜ÙJNÂˆYŠ\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈÙ]\^[Y[YÝYÚ]Ø\ÈXÛÙYÛÜœ™XÝHŠNÂˆ™]\›ˆYNÂˆBˆ^[Y[ÚYÜÙY[ˆHYNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆËÈšYÝ\™HÝ]Ú]Ú[™H™XÙ\ÜØ\žBˆ]]ÈÝ™XÝÜˆHWÝØ[]O˜Ü™X]WÝ˜[œØXÝ[Ûœ×Ø[
+™[ÝË[™›Ë˜Y™\ÜË[™›Ëš\×ÜÝX˜Y™\ÜËÝ]]Ë˜ZÙWÛÝ]×ØÛÝ[š[Üš]K^˜KXØÛÝ[ÝX˜Y—Ú[™XÙ\ÊNÂ‚ˆYˆ
+Ý™XÝÜ‹™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈÝ]]È›Ý[™ÜˆY[[Ûˆ\È›Ý™XYHŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+\›Û\ÚY—ÛÛ
+Ý™XÝÜŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[œØXÝ[ÛˆØ[˜Ù[YˆŠNÂˆ™]\›ˆ˜[ÙNÂˆB‚ˆËÈÚ]™H\Ù\ˆÝ[[™™YK[™›Û\ÈÛÛ™š\›BˆZ[ÝÝ[Ù™YHHÝ[ÜÙ[HÂˆ›Üˆ
+Ú^™WÝˆHÈˆÝ™XÝÜ‹œÚ^™J
+NÈ
+ÊÛŠBˆÂˆÝ[Ù™YH
+ÏHÝ™XÝÜ–Û—K™™YNÂˆ›Üˆ
+]]ÈNˆÝ™XÝÜ–Û—KœÙ[XÝYÝ˜[œÙ™\œÊBˆÝ[ÜÙ[
+ÏHWÝØ[]O™Ù]Ý˜[œÙ™\—Ù]Z[ÊJK˜[[Ý[
+
+NÂˆB‚ˆÝŽ›ÜÝš[™ÜÝ™X[H›Û\Âˆ›Üˆ
+Ú^™WÝˆHÈˆÝ™XÝÜ‹œÚ^™J
+NÈ
+ÊÛŠBˆÂˆ›Û\Š—•˜[œØXÝ[ÛˆŠH
+ˆ
+ÈJH‹ÈˆÝ™XÝÜ‹œÚ^™J
+HŽ—ˆŽÂˆÝX˜Y—Ú[™XÙ\Ë˜ÛX\Š
+NÂˆ›Üˆ
+Z[Ì—ÝHˆÝ™XÝÜ–Û—K˜ÛÛœÝXÝ[Û—Ù]KœÝX˜Y—Ú[™XÙ\ÊBˆÝX˜Y—Ú[™XÙ\Ëš[œÙ\
+JNÂˆ›Üˆ
+Z[Ì—ÝHˆÝX˜Y—Ú[™XÙ\ÊBˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š”Ü[™[™Èœ›ÛHY™\ÜÈ[™^	YˆŠJH	HNÂˆYˆ
+ÝX˜Y—Ú[™XÙ\ËœÚ^™J
+HˆJBˆ›Û\Š•ÐT“’S‘ÎˆÝ]]ÈÙˆ][\HY™\ÜÙ\È\™H™Z[™È\ÙYÙÙ]\‹ÚXÚZYÚÝ[X[HÛÛ\›ÛZ\ÙH[Ý\ˆš]˜XÞK—ˆŠNÂˆBˆYˆ
+\›ØÙ\Ü×Üš[™×ÛY[X™\œÊÝ™XÝÜ‹›Û\WÝØ[]Oœš[Üš[™×ÛY[X™\œÊ
+JJBˆ™]\›ˆYNÂˆYˆ
+Ý™XÝÜ‹œÚ^™J
+HˆJHÂˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š”ÝÙY\[™È	\È[ˆ	[H˜[œØXÝ[ÛœÈ›ÜˆHÝ[™YHÙˆ	\Ëˆ\È\ÈÚØ^OÈŠJH	Bˆš[Û[Û™^JÝ[ÜÙ[
+H	Bˆ
+
+[œÚYÛ™YÛ™ÈÛ™Ê\Ý™XÝÜ‹œÚ^™J
+JH	Bˆš[Û[Û™^JÝ[Ù™YJNÂˆBˆ[ÙHÂˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š”ÝÙY\[™È	\È›ÜˆHÝ[™YHÙˆ	\Ëˆ\È\ÈÚØ^OÈŠJH	Bˆš[Û[Û™^JÝ[ÜÙ[
+H	Bˆš[Û[Û™^JÝ[Ù™YJNÂˆBˆÝŽœÝš[™ÈXØÙ\YH[œ]Û[™J›Û\œÝŠ
+KYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆYNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊXØÙ\Y
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[œØXÝ[ÛˆØ[˜Ù[YˆŠNÂ‚ˆ™]\›ˆYNÂˆB‚ˆËÈXÝX[HÛÛ[Z]H˜[œØXÝ[ÛœÂˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆ›ÛÛˆHWÝØ[]OœØ]™WÛ][\ÚY×Ý
+Ý™XÝÜ‹›][\ÚY×ÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH›][\ÚY×ÞÝÝŽÂˆBˆBˆ[ÙHYˆ
+WÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]Ù]šXÙJ
+Kš\×ÝØÛÛÜÚYÛŠ
+JBˆÂˆžBˆÂˆÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]ÚYÛ™YÝÂˆÝŽ™XÝÜÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›ÏˆÝ×Ú[™›ÎÂˆÝ×Ú[™›Ëœ\ÚØ˜XÚÊ[™›ÊNÂ‚ˆYˆ
+XÛÛÜÚYÛ—Ý
+Ý™XÝÜ‹ÚYÛ™YÝÝ×Ú[™›ËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJJ^Âˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÛÛÚYÛˆ˜[œØXÝ[ÛˆÚ]ÈØ[]ŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛ[Z]ÛÜ—ÜØ]™JÚYÛ™YÝœWÙ×Û›ÝÜ™[^JNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ•[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆBˆBˆ[ÙHYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ›ÛÛˆHWÝØ[]OœØ]™WÝ
+Ý™XÝÜ‹[œÚYÛ™YÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH[œÚYÛ™YÞÝÝŽÂˆBˆBˆ[ÙBˆÂˆÛÛ[Z]ÛÜ—ÜØ]™JÝ™XÝÜ‹WÙ×Û›ÝÜ™[^JNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÝÙY\ÜÚ[™ÛJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÝÙY\ŠNÂˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆ™YWÜš[Üš]Hš[Üš]HH™YWÜš[Üš]NŽ‘Y˜][ÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆ\œÙWÜš[Üš]JØØ[Ø\™ÜÖÌKš[Üš]JJBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂ‚ˆš[Üš]HHWÝØ[]O˜Y\ÝÜš[Üš]Jš[Üš]JNÂ‚ˆÚ^™WÝ˜ZÙWÛÝ]×ØÛÝ[HÝŽ›X^Z[ÝŠWÝØ[]O™Ù]ÛZ[—Üš[™×ÜÚ^™J
+KJHHNÂˆYŠØØ[Ø\™ÜËœÚ^™J
+Hˆ
+HÂˆÚ^™WÝš[™×ÜÚ^™NÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Êš[™×ÜÚ^™KØØ[Ø\™ÜÖÌJJBˆÂˆBˆ[ÙHYˆ
+š[™×ÜÚ^™HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ”š[™ÈÚ^™H]\Ý›Ý™HŠNÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆ˜ZÙWÛÝ]×ØÛÝ[Hš[™×ÜÚ^™HHNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆBˆZ[ÝY\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[HWÝØ[]O˜Y\ÝÛZ^[Š˜ZÙWÛÝ]×ØÛÝ[
+NÂˆYˆ
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[ˆ˜ZÙWÛÝ]×ØÛÝ[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Šœš[™ÈÚ^™H	]H\ÈÛÈÛX[Z[š[][H\È	]HŠJH	H
+˜ZÙWÛÝ]×ØÛÝ[
+ÌJH	H
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[
+ÌJJKœÝŠ
+NÂˆ™]\›ˆYNÂˆBˆYˆ
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[˜ZÙWÛÝ]×ØÛÝ[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H
+›ÛÜÝŽ™›Ü›X]
+Šœš[™ÈÚ^™H	]H\ÈÛÈ\™ÙKX^[][H\È	]HŠJH	H
+˜ZÙWÛÝ]×ØÛÝ[
+ÌJH	H
+Y\ÝYÙ˜ZÙWÛÝ]×ØÛÝ[
+ÌJJKœÝŠ
+NÂˆ™]\›ˆYNÂˆB‚ˆÚ^™WÝÝ]]ÈHNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌKœÝXœÝŠ
+HOH›Ý]]ÏHŠBˆÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊÝ]]ËØØ[Ø\™ÜÖÌKœÝXœÝŠ
+JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ\œÙH[X™\ˆÙˆÝ]]ÈŠNÂˆ™]\›ˆYNÂˆBˆ[ÙHYˆ
+Ý]]ÈJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[[Ý[ÙˆÝ]]ÈÚÝ[™HÜ™X]\ˆ[ˆŠNÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆB‚ˆÝŽ™XÝÜZ[Ýˆ^˜NÂˆ›ÛÛ^[Y[ÚYÜÙY[ˆH˜[ÙNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HOHÊBˆÂˆÜž\ÎŽš\Ú^[Y[ÚYÂˆÝŽœÝš[™È^˜WÛ›Û˜ÙNÂˆYˆ
+ÛÛÎŽØ[]ŽŽœ\œÙWÛÛ™×Ü^[Y[ÚY
+ØØ[Ø\™ÜË˜˜XÚÊ
+K^[Y[ÚY
+JBˆÂˆÓ‘×ÔVSQS•ÒQÔÕTÔ•ÐÒPÒÊ
+NÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH^[Y[QŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+XYÙ^˜WÛ›Û˜ÙWÝ×ÝÙ^˜J^˜K^˜WÛ›Û˜ÙJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈÙ]\^[Y[YÝYÚ]Ø\ÈXÛÙYÛÜœ™XÝHŠNÂˆ™]\›ˆYNÂˆB‚ˆØØ[Ø\™ÜËœÜØ˜XÚÊ
+NÂˆ^[Y[ÚYÜÙY[ˆHYNÂˆB‚ˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HOHŠBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÕÑQTÔÒS‘ÓJNÂˆ™]\›ˆYNÂˆB‚ˆÜž\ÎŽšÙ^WÚ[XYÙHÚNÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌKÚJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÙ^H[XYÙHŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYˆ
+XÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+KØØ[Ø\™ÜÖÌWKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+[™›Ëš\×Ü^[Y[ÚY
+BˆÂˆYˆ
+^[Y[ÚYÜÙY[ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜HÚ[™ÛH˜[œØXÝ[ÛˆØ[››Ý\ÙH[Ü™H[ˆÛ™H^[Y[YˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™È^˜WÛ›Û˜ÙNÂˆÙ]Ù[˜Üž\YÜ^[Y[ÚYÝ×ÝÙ^˜WÛ›Û˜ÙJ^˜WÛ›Û˜ÙK[™›Ëœ^[Y[ÚY
+NÂˆYˆ
+XYÙ^˜WÛ›Û˜ÙWÝ×ÝÙ^˜J^˜K^˜WÛ›Û˜ÙJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈÙ]\^[Y[YÝYÚ]Ø\ÈXÛÙYÛÜœ™XÝHŠNÂˆ™]\›ˆYNÂˆBˆ^[Y[ÚYÜÙY[ˆHYNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆËÈšYÝ\™HÝ]Ú]Ú[™H™XÙ\ÜØ\žBˆ]]ÈÝ™XÝÜˆHWÝØ[]O˜Ü™X]WÝ˜[œØXÝ[Ûœ×ÜÚ[™ÛJÚK[™›Ë˜Y™\ÜË[™›Ëš\×ÜÝX˜Y™\ÜËÝ]]Ë˜ZÙWÛÝ]×ØÛÝ[š[Üš]K^˜JNÂ‚ˆYˆ
+Ý™XÝÜ‹™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈÝ]]È›Ý[™ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+Ý™XÝÜ‹œÚ^™J
+HˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“][\H˜[œØXÝ[ÛœÈ\™HÜ™X]YÚXÚ\È›ÝÝ\ÜÙYÈ\[ˆŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+Ý™XÝÜ–ÌKœÙ[XÝYÝ˜[œÙ™\œËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•H˜[œØXÝ[Ûˆ\Ù\È][\HÜˆ›È[œ]ËÚXÚ\È›ÝÝ\ÜÙYÈ\[ˆŠNÂˆ™]\›ˆYNÂˆB‚ˆËÈÚ]™H\Ù\ˆÝ[[™™YK[™›Û\ÈÛÛ™š\›BˆZ[ÝÝ[Ù™YHHÝ™XÝÜ–ÌK™™YNÂˆZ[ÝÝ[ÜÙ[HWÝØ[]O™Ù]Ý˜[œÙ™\—Ù]Z[ÊÝ™XÝÜ–ÌKœÙ[XÝYÝ˜[œÙ™\œË™œ›Û
+
+JK˜[[Ý[
+
+NÂˆÝŽ›ÜÝš[™ÜÝ™X[H›Û\ÂˆYˆ
+\›ØÙ\Ü×Üš[™×ÛY[X™\œÊÝ™XÝÜ‹›Û\WÝØ[]Oœš[Üš[™×ÛY[X™\œÊ
+JJBˆ™]\›ˆYNÂˆ›Û\›ÛÜÝŽ™›Ü›X]
+Š”ÝÙY\[™È	\È›ÜˆHÝ[™YHÙˆ	\Ëˆ\È\ÈÚØ^OÈŠJH	Bˆš[Û[Û™^JÝ[ÜÙ[
+H	Bˆš[Û[Û™^JÝ[Ù™YJNÂˆÝŽœÝš[™ÈXØÙ\YH[œ]Û[™J›Û\œÝŠ
+KYJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+JBˆ™]\›ˆYNÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊXØÙ\Y
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[œØXÝ[ÛˆØ[˜Ù[YˆŠNÂˆ™]\›ˆYNÂˆB‚ˆËÈXÝX[HÛÛ[Z]H˜[œØXÝ[ÛœÂˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆ›ÛÛˆHWÝØ[]OœØ]™WÛ][\ÚY×Ý
+Ý™XÝÜ‹›][\ÚY×ÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH›][\ÚY×ÞÝÝŽÂˆBˆBˆ[ÙHYˆ
+WÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]Ù]šXÙJ
+Kš\×ÝØÛÛÜÚYÛŠ
+JBˆÂˆžBˆÂˆÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]ÚYÛ™YÝÂˆÝŽ™XÝÜÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›ÏˆÝ×Ú[™›ÎÂˆÝ×Ú[™›Ëœ\ÚØ˜XÚÊ[™›ÊNÂ‚ˆYˆ
+XÛÛÜÚYÛ—Ý
+Ý™XÝÜ‹ÚYÛ™YÝÝ×Ú[™›ËÉ—JÛÛœÝÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJJ^Âˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÛÛÚYÛˆ˜[œØXÝ[ÛˆÚ]ÈØ[]ŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛ[Z]ÛÜ—ÜØ]™JÚYÛ™YÝœWÙ×Û›ÝÜ™[^JNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ•[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆBˆBˆ[ÙHYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ›ÛÛˆHWÝØ[]OœØ]™WÝ
+Ý™XÝÜ‹[œÚYÛ™YÞÝÝŠNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÜš]H˜[œØXÝ[ÛŠÊHÈš[HŠNÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•[œÚYÛ™Y˜[œØXÝ[ÛŠÊHÝXØÙ\ÜÙ[HÜš][ˆÈš[NˆŠH[œÚYÛ™YÞÝÝŽÂˆBˆBˆ[ÙBˆÂˆÛÛ[Z]ÛÜ—ÜØ]™JÝ™XÝÜ‹WÙ×Û›ÝÜ™[^JNÂˆB‚ˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÝÙY\Ø[
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÝÙY\ŠNÂˆÝÙY\ÛXZ[ŠWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[\™Ü×ÊNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÝÙY\ØXØÛÝ[
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÝÙY\ŠNÂˆ]]ÈØØ[Ø\™ÜÈH\™Ü×ÎÂˆYˆ
+ØØ[Ø\™ÜË™[\J
+JBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÕÑQTÐPÐÓÕS•
+NÂˆ™]\›ˆYNÂˆBˆZ[Ì—ÝXØÛÝ[HÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊXØÛÝ[ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YXØÛÝ[ŠNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂ‚ˆÝÙY\ÛXZ[ŠXØÛÝ[ØØ[Ø\™ÜÊNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÝÙY\Ø™[ÝÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÝÙY\ŠNÂˆZ[Ý™[ÝÈHÂˆYˆ
+\™Ü×ËœÚ^™J
+HJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ›Z\ÜÚ[™È™\ÚÛ[[Ý[ŠNÂˆ’S•ÕTÐQÑJTÐQÑWÔÕÑQTÐ‘SÕÊNÂˆ™]\›ˆYNÂˆBˆYˆ
+XÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+™[ÝË\™Ü×ÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠš[˜[Y[[Ý[™\ÚÛŠNÂˆ™]\›ˆYNÂˆBˆÝÙY\ÛXZ[ŠWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[™[ÝËÝŽ™XÝÜÝŽœÝš[™ÏŠ
+ÊØ\™Ü×Ë˜™YÚ[Š
+K\™Ü×Ë™[™
+
+JJNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜XØÙ\ÛØYYÝ
+ÛÛœÝÝŽ™[˜Ý[ÛÚ^™WÝ
+
+OˆÙ]Û[WÝ\ËÛÛœÝÝŽ™[˜Ý[ÛÛÛœÝÛÛÎŽØ[]ŽŽØÛÛœÝXÝ[Û—Ù]IŠÚ^™WÝ
+Oˆ	™Ù]ÝÛÛœÝÝŽœÝš[™È	™^˜WÛY\ÜØYÙJBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝØYŠNÂˆËÈØ]\ˆ[™›ÈÈ\ÚÈH\Ù\‚ˆZ[Ý[[Ý[H[[Ý[Ý×Ù\ÝÈHÚ[™ÙHHÂˆÚ^™WÝZ[—Üš[™×ÜÚ^™HHŒÂˆÝŽ[›Ü™\™YÛX\Üž\Û›ÝNŽ˜XØÛÝ[ÜX›X×ØY™\ÜËÝŽœZ\ÝŽœÝš[™ËZ[Ýˆ\ÝÎÂˆ[š\œÝÚÛ›ÝÛ—Û›Û—Þ™\›×ØÚ[™ÙWÚ[™^HLNÂˆÝŽœÝš[™È^[Y[ÚYÜÝš[™ÈHˆŽÂˆ›Üˆ
+Ú^™WÝˆHÈˆÙ]Û[WÝ\Ê
+NÈ
+ÊÛŠBˆÂˆÛÛœÝÛÛÎŽØ[]ŽŽØÛÛœÝXÝ[Û—Ù]H	˜ÙHÙ]Ý
+ŠNÂ‚ˆÝŽ™XÝÜÙ^˜WÙšY[ˆÙ^˜WÙšY[ÎÂˆ›ÛÛ\×Ù[˜Üž\YÜ^[Y[ÚYH˜[ÙNÂˆÜž\ÎŽš\Ú^[Y[ÚYHÜž\ÎŽ›[Ú\ÚÂˆYˆ
+Üž\Û›ÝNŽœ\œÙWÝÙ^˜JÙ™^˜KÙ^˜WÙšY[ÊJBˆÂˆÙ^˜WÛ›Û˜ÙH^˜WÛ›Û˜ÙNÂˆYˆ
+š[™ÝÙ^˜WÙšY[ØžWÝ\JÙ^˜WÙšY[Ë^˜WÛ›Û˜ÙJJBˆÂˆÜž\ÎŽš\Ú^[Y[ÚYÂˆYŠÙ]Ù[˜Üž\YÜ^[Y[ÚYÙœ›ÛWÝÙ^˜WÛ›Û˜ÙJ^˜WÛ›Û˜ÙK››Û˜ÙK^[Y[ÚY
+JBˆÂˆYˆ
+\^[Y[ÚYÜÝš[™Ë™[\J
+JBˆ^[Y[ÚYÜÝš[™È
+ÏH‹ŽÂ‚ˆËÈYˆ›Û™HÙˆHY™\ÜÙ\È\™H[YÜ˜]YY™\ÜÙ\Ë]	ÜÈH[[^HÛ™Bˆ›ÛÛ\×Ù[[^HHYNÂˆ›Üˆ
+ÛÛœÝ]]È	™NˆÙ™\ÝÊBˆYˆ
+Kš\×Ú[YÜ˜]Y
+Bˆ\×Ù[[^HH˜[ÙNÂ‚ˆÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ\×Ù[[^HOH
+^[Y[ÚYOHÜž\ÎŽ›[Ú\Ú
+K˜[ÙK˜YØYYˆZ\ÛX]ÚY^[Y[Q[™›ÈŠNÂ‚ˆYˆ
+\×Ù[[^JBˆÂˆ^[Y[ÚYÜÝš[™È
+ÏHÝŽœÝš[™Ê™[[^H[˜Üž\Y^[Y[QŠNÂˆBˆ[ÙBˆÂˆ^[Y[ÚYÜÝš[™È
+ÏHÝŽœÝš[™Ê™[˜Üž\Y^[Y[QŠH
+È\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+^[Y[ÚY
+NÂˆ\×Ù[˜Üž\YÜ^[Y[ÚYHYNÂˆBˆBˆ[ÙHYˆ
+Ù]Ü^[Y[ÚYÙœ›ÛWÝÙ^˜WÛ›Û˜ÙJ^˜WÛ›Û˜ÙK››Û˜ÙK^[Y[ÚY
+JBˆÂˆYˆ
+\^[Y[ÚYÜÝš[™Ë™[\J
+JBˆ^[Y[ÚYÜÝš[™È
+ÏH‹ŽÂˆ^[Y[ÚYÜÝš[™È
+ÏHÝŽœÝš[™Ê[™[˜Üž\Y^[Y[QŠH
+È\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+^[Y[ÚY
+NÂˆ^[Y[ÚYÜÝš[™È
+ÏHˆ
+Ð”ÓÓUJHŽÂˆBˆBˆB‚ˆ›Üˆ
+Ú^™WÝÈHÈÈÙœÛÝ\˜Ù\ËœÚ^™J
+NÈ
+ÊÜÊBˆÂˆ[[Ý[
+ÏHÙœÛÝ\˜Ù\ÖÜ×K˜[[Ý[ÂˆÚ^™WÝš[™×ÜÚ^™HHÙœÛÝ\˜Ù\ÖÜ×K›Ý]]ËœÚ^™J
+NÂˆYˆ
+š[™×ÜÚ^™HZ[—Üš[™×ÜÚ^™JBˆZ[—Üš[™×ÜÚ^™HHš[™×ÜÚ^™NÂˆBˆ›Üˆ
+Ú^™WÝHÈÙœÜ]YÙÝËœÚ^™J
+NÈ
+ÊÙ
+BˆÂˆÛÛœÝÙ\Ý[˜][Û—Ù[žH	™[žHHÙœÜ]YÙÝÖÙNÂˆÝŽœÝš[™ÈY™\ÜËÝ[™\™ØY™\ÜÈHÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K[žKš\×ÜÝX˜Y™\ÜË[žK˜YŠNÂˆYˆ
+\×Ù[˜Üž\YÜ^[Y[ÚY	‰ˆY[žKš\×ÜÝX˜Y™\ÜÊBˆÂˆY™\ÜÈHÙ]ØXØÛÝ[Ú[YÜ˜]YØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K[žK˜Y‹^[Y[ÚY
+NÂˆY™\ÜÈ
+ÏHÝŽœÝš[™Êˆ
+ˆ
+ÈÝ[™\™ØY™\ÜÈ
+ÈˆÚ][˜Üž\Y^[Y[Yˆ
+È\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+^[Y[ÚY
+H
+ÈŠHŠNÂˆBˆ[ÙBˆY™\ÜÈHÝ[™\™ØY™\ÜÎÂˆ]]ÈHH\ÝË™š[™
+[žK˜YŠNÂˆYˆ
+HOH\ÝË™[™
+
+JBˆ\ÝËš[œÙ\
+ÝŽ›XZÙWÜZ\Š[žK˜Y‹ÝŽ›XZÙWÜZ\ŠY™\ÜË[žK˜[[Ý[
+JJNÂˆ[ÙBˆKOœÙXÛÛ™œÙXÛÛ™
+ÏH[žK˜[[Ý[Âˆ[[Ý[Ý×Ù\ÝÈ
+ÏH[žK˜[[Ý[ÂˆBˆYˆ
+Ù˜Ú[™ÙWÙË˜[[Ý[ˆ
+BˆÂˆ]]È]H\ÝË™š[™
+Ù˜Ú[™ÙWÙË˜YŠNÂˆYˆ
+]OH\ÝË™[™
+
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠÛZ[YYÚ[™ÙHÙ\È›ÝÛÈÈHZYY™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+]OœÙXÛÛ™œÙXÛÛ™Ù˜Ú[™ÙWÙË˜[[Ý[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠÛZ[YYÚ[™ÙH\È\™Ù\ˆ[ˆ^[Y[ÈHÚ[™ÙHY™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆYˆ
+Ù˜Ú[™ÙWÙË˜[[Ý[ˆ
+BˆÂˆYˆ
+š\œÝÚÛ›ÝÛ—Û›Û—Þ™\›×ØÚ[™ÙWÚ[™^OHLJBˆš\œÝÚÛ›ÝÛ—Û›Û—Þ™\›×ØÚ[™ÙWÚ[™^HŽÂˆYˆ
+Y[XÛ\
+	˜Ù˜Ú[™ÙWÙË˜Y‹	™Ù]Ý
+š\œÝÚÛ›ÝÛ—Û›Û—Þ™\›×ØÚ[™ÙWÚ[™^
+K˜Ú[™ÙWÙË˜Y‹Ú^™[ÙŠÙ˜Ú[™ÙWÙË˜YŠJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠÚ[™ÙHÛÙ\ÈÈ[Ü™H[ˆÛ™HY™\ÜÈŠNÂˆ™]\›ˆ˜[ÙNÂˆBˆBˆÚ[™ÙH
+ÏHÙ˜Ú[™ÙWÙË˜[[Ý[Âˆ]OœÙXÛÛ™œÙXÛÛ™OHÙ˜Ú[™ÙWÙË˜[[Ý[ÂˆYˆ
+]OœÙXÛÛ™œÙXÛÛ™OH
+Bˆ\ÝË™\˜\ÙJÙ˜Ú[™ÙWÙË˜YŠNÂˆBˆB‚ˆYˆ
+^[Y[ÚYÜÝš[™Ë™[\J
+JBˆ^[Y[ÚYÜÝš[™ÈH››È^[Y[QŽÂ‚ˆÝŽœÝš[™È\ÝÜÝš[™ÎÂˆÚ^™WÝ—Ù[[^WÛÝ]]ÈHÂˆ›Üˆ
+]]ÈHH\ÝË˜™YÚ[Š
+NÈHOH\ÝË™[™
+
+NÈ
+BˆÂˆYˆ
+KOœÙXÛÛ™œÙXÛÛ™ˆ
+BˆÂˆYˆ
+Y\ÝÜÝš[™Ë™[\J
+JBˆ\ÝÜÝš[™È
+ÏH‹ŽÂˆ\ÝÜÝš[™È
+ÏH
+›ÛÜÝŽ™›Ü›X]
+ŠœÙ[™[™È	\ÈÈ	\ÈŠJH	Hš[Û[Û™^JKOœÙXÛÛ™œÙXÛÛ™
+H	HKOœÙXÛÛ™™š\œÝ
+KœÝŠ
+NÂˆBˆ[ÙBˆ
+ÊÛ—Ù[[^WÛÝ]]ÎÂˆ
+ÊÚNÂˆBˆYˆ
+—Ù[[^WÛÝ]]Èˆ
+BˆÂˆYˆ
+Y\ÝÜÝš[™Ë™[\J
+JBˆ\ÝÜÝš[™È
+ÏH‹ŽÂˆ\ÝÜÝš[™È
+ÏHÝŽ×ÜÝš[™Ê—Ù[[^WÛÝ]]ÊH
+ÈŠˆ[[^HÝ]]
+ÊHŠNÂˆBˆYˆ
+\ÝÜÝš[™Ë™[\J
+JBˆ\ÝÜÝš[™ÈHŠÚ]›È\Ý[˜][ÛœÈŠNÂ‚ˆÝŽœÝš[™ÈÚ[™ÙWÜÝš[™ÎÂˆYˆ
+Ú[™ÙHˆ
+BˆÂˆÛÛœÝÛÛÎŽØ[]ŽŽØÛÛœÝXÝ[Û—Ù]H	˜ÙHÙ]Ý
+š\œÝÚÛ›ÝÛ—Û›Û—Þ™\›×ØÚ[™ÙWÚ[™^
+NÂˆÝŽœÝš[™ÈY™\ÜÈHÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+KÙœÝX˜Y—ØXØÛÝ[ˆÙ˜Ú[™ÙWÙË˜YŠNÂˆÚ[™ÙWÜÝš[™È
+ÏH
+›ÛÜÝŽ™›Ü›X]
+Š‰\ÈÚ[™ÙHÈ	\ÈŠJH	Hš[Û[Û™^JÚ[™ÙJH	HY™\ÜÊKœÝŠ
+NÂˆBˆ[ÙBˆÚ[™ÙWÜÝš[™È
+ÏHŠ››ÈÚ[™ÙHŠNÂ‚ˆZ[Ý™YHH[[Ý[H[[Ý[Ý×Ù\ÝÎÂˆÝŽœÝš[™È›Û\ÜÝˆH
+›ÛÜÝŽ™›Ü›X]
+Š“ØYY	[H˜[œØXÝ[ÛœË›Üˆ	\Ë™YH	\Ë	\Ë	\ËÚ]Z[ˆš[™ÈÚ^™H	[K	\Ëˆ	\Ò\È\ÈÚØ^OÈŠJH	H
+[œÚYÛ™YÛ™ÊYÙ]Û[WÝ\Ê
+H	Hš[Û[Û™^J[[Ý[
+H	Hš[Û[Û™^J™YJH	H\ÝÜÝš[™È	HÚ[™ÙWÜÝš[™È	H
+[œÚYÛ™YÛ™Ê[Z[—Üš[™×ÜÚ^™H	H^[Y[ÚYÜÝš[™È	H^˜WÛY\ÜØYÙJKœÝŠ
+NÂˆ™]\›ˆÛÛ[X[™Û[™NŽš\×ÞY\Ê[œ]Û[™J›Û\ÜÝ‹YJJNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜XØÙ\ÛØYYÝ
+ÛÛœÝÛÛÎŽØ[]ŽŽ[œÚYÛ™YÝÜÙ]	ÊBžÂˆÝŽœÝš[™È^˜WÛY\ÜØYÙNÂˆYˆ
+\ÝŽ™Ù]ŠË›™]×Ý˜[œÙ™\œÊK™[\J
+JBˆ^˜WÛY\ÜØYÙHH
+›ÛÜÝŽ™›Ü›X]
+‰]HÝ]]ÈÈ[\ÜˆŠH	H
+[œÚYÛ™Y
+\ÝŽ™Ù]ŠË›™]×Ý˜[œÙ™\œÊKœÚ^™J
+JKœÝŠ
+NÂˆ[ÙHYˆ
+\ÝŽ™Ù]ŠË˜[œÙ™\œÊK™[\J
+JBˆ^˜WÛY\ÜØYÙHH
+›ÛÜÝŽ™›Ü›X]
+‰]HÝ]]ÈÈ[\ÜˆŠH	H
+[œÚYÛ™Y
+\ÝŽ™Ù]ŠË˜[œÙ™\œÊKœÚ^™J
+JKœÝŠ
+NÂˆ™]\›ˆXØÙ\ÛØYYÝ
+É×J
+^Ü™]\›ˆË\ËœÚ^™J
+NßKÉ×JÚ^™WÝŠKO˜ÛÛœÝÛÛÎŽØ[]ŽŽØÛÛœÝXÝ[Û—Ù]IžÜ™]\›ˆË\ÖÛ—NßK^˜WÛY\ÜØYÙJNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜XØÙ\ÛØYYÝ
+ÛÛœÝÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]	ÊBžÂˆÝŽœÝš[™È^˜WÛY\ÜØYÙNÂˆYˆ
+]ËšÙ^WÚ[XYÙ\Ë™[\J
+JBˆ^˜WÛY\ÜØYÙHH
+›ÛÜÝŽ™›Ü›X]
+‰]HÙ^H[XYÙ\ÈÈ[\ÜˆŠH	H
+[œÚYÛ™Y
+]ËšÙ^WÚ[XYÙ\ËœÚ^™J
+JKœÝŠ
+NÂˆ™]\›ˆXØÙ\ÛØYYÝ
+É×J
+^Ü™]\›ˆËœœÚ^™J
+NßKÉ×JÚ^™WÝŠKO˜ÛÛœÝÛÛÎŽØ[]ŽŽØÛÛœÝXÝ[Û—Ù]IžÜ™]\›ˆËœÛ—K˜ÛÛœÝXÝ[Û—Ù]NßK^˜WÛY\ÜØYÙJNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÚYÛ—Ý˜[œÙ™\ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYŠWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\È\ÈH][\ÚYÈØ[]]Ø[ˆÛ›HÚYÛˆÚ]ÚYÛ—Û][\ÚYÈŠNÂˆ™]\›ˆYNÂˆBˆYŠWÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\È\ÈHØ]ÚÛ›HØ[]ŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÚYÛˆ˜[œÙ™\ˆŠNÂ‚ˆ›ÛÛ^ÜÜ˜]ÈH˜[ÙNÂˆÝŽœÝš[™È[œÚYÛ™YÙš[[˜[YHH[œÚYÛ™YÞÝÝŽÂˆYˆ
+\™Ü×ËœÚ^™J
+Hˆˆ
+\™Ü×ËœÚ^™J
+HOHˆ	‰ˆ\™Ü×ÖÌHOH™^ÜÜ˜]ÈŠJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÒQÓ—ÕS”Ñ‘TŠNÂˆ™]\›ˆYNÂˆBˆ[ÙHYˆ
+\™Ü×ËœÚ^™J
+HOHŠBˆÂˆ^ÜÜ˜]ÈHYNÂˆ[œÚYÛ™YÙš[[˜[YHH\™Ü×ÖÌWNÂˆBˆ[ÙHYˆ
+\™Ü×ËœÚ^™J
+HOHJBˆÂˆYˆ
+\™Ü×ÖÌHOH™^ÜÜ˜]ÈŠBˆ^ÜÜ˜]ÈHYNÂˆ[ÙBˆ[œÚYÛ™YÙš[[˜[YHH\™Ü×ÖÌNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆÝŽ™XÝÜÛÛÎŽØ[]ŽŽœ[™[™×ÝˆÂˆžBˆÂˆ›ÛÛˆHWÝØ[]OœÚYÛ—Ý
+[œÚYÛ™YÙš[[˜[YKœÚYÛ™YÞÝÝ‹É—JÛÛœÝÛÛÎŽØ[]ŽŽ[œÚYÛ™YÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈK^ÜÜ˜]ÊNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÚYÛˆ˜[œØXÝ[ÛˆŠNÂˆ™]\›ˆYNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÚYÛˆ˜[œØXÝ[ÛŽˆŠHKÚ]
+
+NÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™ÈY×Ø\×Ý^Âˆ›Üˆ
+ÛÛœÝ]]È	ˆ
+BˆÂˆYˆ
+]Y×Ø\×Ý^™[\J
+JBˆY×Ø\×Ý^
+ÏH
+‹ŠNÂˆY×Ø\×Ý^
+ÏH\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+Ù]Ý˜[œØXÝ[Û—Ú\Ú
+
+JNÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•˜[œØXÝ[ÛˆÝXØÙ\ÜÙ[HÚYÛ™YÈš[HŠHœÚYÛ™YÞÝÝˆ‹YˆY×Ø\×Ý^ÂˆYˆ
+^ÜÜ˜]ÊBˆÂˆÝŽœÝš[™È˜]Ùš[\×Ø\×Ý^Âˆ›Üˆ
+Ú^™WÝHHÈHœÚ^™J
+NÈ
+ÊÚJBˆÂˆYˆ
+Hˆ
+Bˆ˜]Ùš[\×Ø\×Ý^
+ÏH‹ŽÂˆ˜]Ùš[\×Ø\×Ý^
+ÏHœÚYÛ™YÞÝÝÜ˜]Èˆ
+È
+œÚ^™J
+HOHHÈˆˆˆ
+—Èˆ
+ÈÝŽ×ÜÝš[™ÊJJJNÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•˜[œØXÝ[Ûˆ˜]È^]H^ÜYÈŠH˜]Ùš[\×Ø\×Ý^ÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÝX›Z]Ý˜[œÙ™\ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆžBˆÂˆÝŽ™XÝÜÛÛÎŽØ[]ŽŽœ[™[™×ÝˆÝ™XÝÜŽÂˆ›ÛÛˆHWÝØ[]O›ØYÝ
+œÚYÛ™YÞÝÝ‹Ý™XÝÜ‹É—JÛÛœÝÛÛÎŽØ[]ŽŽœÚYÛ™YÝÜÙ]	
+^È™]\›ˆXØÙ\ÛØYYÝ
+
+NÈJNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈØY˜[œØXÝ[Ûˆœ›ÛHš[HŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛ[Z]ÛÜ—ÜØ]™JÝ™XÝÜ‹˜[ÙJNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ[™WÝ˜[œÙ™\—Ù^Ù\[ÛŠÝŽ˜Ý\œ™[Ù^Ù\[ÛŠ
+KWÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JNÂˆBˆØ]Ú
+‹‹ŠBˆÂˆÑ×ÑT”“ÔŠ•[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[šÛ›ÝÛˆ\œ›ÜˆŠNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKBœÝŽœÝš[™ÈÙ]ÝÚÙ^WÜÝ™X[JÜž\ÎŽœÙXÜ™]ÚÙ^HÚÙ^KÝŽ™XÝÜÜž\ÎŽœÙXÜ™]ÚÙ^OˆY][Û˜[ÝÚÙ^\ÊBžÂˆÜÝš[™ÜÝ™X[HÜÜÎÂˆÜÜÈ\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+[Ü˜\
+[Ü˜\
+ÚÙ^JJJNÂˆ›Üˆ
+Ú^™WÝHHÈHY][Û˜[ÝÚÙ^\ËœÚ^™J
+NÈ
+ÊÚJBˆÜÜÈ\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+[Ü˜\
+[Ü˜\
+Y][Û˜[ÝÚÙ^\ÖÚWJJJNÂˆ™]\›ˆÜÜËœÝŠ
+NÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™Ù]ÝÚÙ^JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]Ù^HŠNÂ‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+H	‰ˆWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]Ù]šXÙJ
+K™Ù]Ý\J
+HOHÎŽ™]šXÙNŽ•‘V“ÔŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYŠØØ[Ø\™ÜËœÚ^™J
+HOHJHÂˆ’S•ÕTÐQÑJTÐQÑWÑÑUÕÒÑVJNÂˆ™]\›ˆYNÂˆB‚ˆÜž\ÎŽš\ÚYÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆÜž\ÎŽœÙXÜ™]ÚÙ^HÚÙ^NÂˆÝŽ™XÝÜÜž\ÎŽœÙXÜ™]ÚÙ^OˆY][Û˜[ÝÚÙ^\ÎÂ‚ˆ›ÛÛ›Ý[™ÝÚÙ^HHWÝØ[]O™Ù]ÝÚÙ^JYÚÙ^KY][Û˜[ÝÚÙ^\ÊNÂˆYˆ
+›Ý[™ÝÚÙ^JBˆÂˆÝŽœÝš[™ÈÝ™X[HHÙ]ÝÚÙ^WÜÝ™X[JÚÙ^KY][Û˜[ÝÚÙ^\ÊNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•Ù^NˆŠHÝ™X[NÂˆ™]\›ˆYNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ››ÈÙ^\È›Ý[™›Üˆ\ÈYŠNÂˆ™]\›ˆYNÂˆBŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÝÚÙ^JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]Ù^HŠNÂ‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆYŠØØ[Ø\™ÜËœÚ^™J
+HOHˆ	‰ˆØØ[Ø\™ÜËœÚ^™J
+HOHÊHÂˆ’S•ÕTÐQÑJTÐQÑWÔÑUÕÒÑVJNÂˆ™]\›ˆYNÂˆB‚ˆ›ÛÜÝŽ›Ü[Û˜[Üž\Û›ÝNŽ˜XØÛÝ[ÜX›X×ØY™\ÜÏˆÚ[™ÛWÙ\Ý[˜][Û—ÜÝX˜Y™\ÜÎÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HˆJBˆÂˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYˆ
+Üž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+KØØ[Ø\™ÜË˜˜XÚÊ
+KWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆYˆ
+Z[™›Ëš\×ÜÝX˜Y™\ÜÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“\Ý\™Ý[Y[\È[ˆY™\ÜË]›ÝHÝX˜Y™\ÜÈŠNÂˆ™]\›ˆYNÂˆBˆÚ[™ÛWÙ\Ý[˜][Û—ÜÝX˜Y™\ÜÈH[™›Ë˜Y™\ÜÎÂˆØØ[Ø\™ÜËœÜØ˜XÚÊ
+NÂˆBˆB‚ˆÜž\ÎŽš\ÚYÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\ÎŽœÙXÜ™]ÚÙ^HÚÙ^NÂˆÝŽ™XÝÜÜž\ÎŽœÙXÜ™]ÚÙ^OˆY][Û˜[ÝÚÙ^\ÎÂˆžBˆÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌWKœÝXœÝŠ
+KÚÙ^JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÚÙ^HŠNÂˆ™]\›ˆYNÂˆBˆÚ[JYJBˆÂˆØØ[Ø\™ÜÖÌWHHØØ[Ø\™ÜÖÌWKœÝXœÝŠ
+NÂˆYˆ
+ØØ[Ø\™ÜÖÌWK™[\J
+JBˆœ™XZÎÂˆY][Û˜[ÝÚÙ^\Ëœ™\Ú^™JY][Û˜[ÝÚÙ^\ËœÚ^™J
+H
+ÈJNÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌWKœÝXœÝŠ
+KY][Û˜[ÝÚÙ^\Ë˜˜XÚÊ
+JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÚÙ^HŠNÂˆ™]\›ˆYNÂˆBˆBˆBˆØ]Ú
+ÛÛœÝÝŽ›Ý]ÛÙ—Ü˜[™ÙH	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÚÙ^HŠNÂˆ™]\›ˆYNÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂ‚ˆžBˆÂˆWÝØ[]OœÙ]ÝÚÙ^JYÚÙ^KY][Û˜[ÝÚÙ^\ËÚ[™ÛWÙ\Ý[˜][Û—ÜÝX˜Y™\ÜÊNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•Ù^HÝXØÙ\ÜÙ[HÝÜ™YˆŠNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈÝÜ™HÙ^NˆŠHKÚ]
+
+NÂˆYˆ
+\Ú[™ÛWÙ\Ý[˜][Û—ÜÝX˜Y™\ÜÊBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’]ÛÝ[™H™XØ]\ÙHH˜[œÙ™\ˆØ\ÈÈHÝX˜Y™\ÜËˆYˆ\È\ÈHØ\ÙK\ÜÈHÝX˜Y™\ÜÈ\ÝŠNÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™Ù]ÝÜ›ÛÙŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]›ÛÙˆŠNÂ‚ˆYˆ
+\™ÜËœÚ^™J
+HOHˆ	‰ˆ\™ÜËœÚ^™J
+HOHÊBˆÂˆ’S•ÕTÐQÑJTÐQÑWÑÑUÕÔ“ÓÑŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\ÎŽš\ÚYÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠXÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+K\™ÜÖÌWKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆYNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆÝŽœÝš[™ÈÚY×ÜÝˆHWÝØ[]O™Ù]ÝÜ›ÛÙŠY[™›Ë˜Y™\ÜË[™›Ëš\×ÜÝX˜Y™\ÜË\™ÜËœÚ^™J
+HOHÈÈ\™ÜÖÌ—HˆˆŠNÂˆÛÛœÝÝŽœÝš[™Èš[[˜[YHHžÝÝÜ›ÛÙˆŽÂˆYˆ
+WÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YKÚY×ÜÝ‹YJJBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠœÚYÛ˜]\™Hš[HØ]™YÎˆŠHš[[˜[YNÂˆ[ÙBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØ]™HÚYÛ˜]\™Hš[HŠNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™\œ›ÜŽˆŠHKÚ]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜ÚXÚ×ÝÚÙ^JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆYŠØØ[Ø\™ÜËœÚ^™J
+HOHÊHÂˆ’S•ÕTÐQÑJTÐQÑWÐÒPÒ×ÕÒÑVJNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆYˆ
+[WÝØ[]
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\È[ŠNÂˆ™]\›ˆYNÂˆBˆÜž\ÎŽš\ÚYÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\ÎŽœÙXÜ™]ÚÙ^HÚÙ^NÂˆÝŽ™XÝÜÜž\ÎŽœÙXÜ™]ÚÙ^OˆY][Û˜[ÝÚÙ^\ÎÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌWKœÝXœÝŠ
+KÚÙ^JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÙ^HŠNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜÖÌWHHØØ[Ø\™ÜÖÌWKœÝXœÝŠ
+NÂˆÚ[H
+[ØØ[Ø\™ÜÖÌWK™[\J
+JBˆÂˆY][Û˜[ÝÚÙ^\Ëœ™\Ú^™JY][Û˜[ÝÚÙ^\ËœÚ^™J
+H
+ÈJNÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+ØØ[Ø\™ÜÖÌWKœÝXœÝŠ
+KY][Û˜[ÝÚÙ^\Ë˜˜XÚÊ
+JJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHÙ^HŠNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜÖÌWHHØØ[Ø\™ÜÖÌWKœÝXœÝŠ
+NÂˆB‚ˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠXÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+KØØ[Ø\™ÜÖÌ—KWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆYNÂˆB‚ˆžBˆÂˆZ[Ý™XÙZ]™YÂˆ›ÛÛ[—ÜÛÛÂˆZ[ÝÛÛ™š\›X][ÛœÎÂˆWÝØ[]O˜ÚXÚ×ÝÚÙ^JYÚÙ^KY][Û˜[ÝÚÙ^\Ë[™›Ë˜Y™\ÜË™XÙZ]™Y[—ÜÛÛÛÛ™š\›X][ÛœÊNÂ‚ˆYˆ
+™XÙZ]™Yˆ
+BˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K[™›Ëš\×ÜÝX˜Y™\ÜË[™›Ë˜Y™\ÜÊHˆˆŠœ™XÙZ]™YŠHˆˆš[Û[Û™^J™XÙZ]™Y
+HˆˆŠš[ˆYŠHˆˆYÂˆYˆ
+[—ÜÛÛ
+BˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•ÐT“’S‘Îˆ\È˜[œØXÝ[Ûˆ\È›ÝY][˜ÛYY[ˆH›ØÚØÚZ[ˆHŠNÂˆBˆ[ÙBˆÂˆYˆ
+ÛÛ™š\›X][ÛœÈOH
+Z[Ý
+KLJBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š•\È˜[œØXÝ[Ûˆ\È	]HÛÛ™š\›X][ÛœÈŠJH	HÛÛ™š\›X][ÛœÎÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•ÐT“’S‘Îˆ˜Z[YÈ]\›Z[™H[X™\ˆÙˆÛÛ™š\›X][ÛœÈHŠNÂˆBˆBˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K[™›Ëš\×ÜÝX˜Y™\ÜË[™›Ë˜Y™\ÜÊHˆˆŠœ™XÙZ]™Y›Ý[™È[ˆYŠHˆˆYÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™\œ›ÜŽˆŠHKÚ]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜ÚXÚ×ÝÜ›ÛÙŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYŠ\™ÜËœÚ^™J
+HOHÈ	‰ˆ\™ÜËœÚ^™J
+HOH
+HÂˆ’S•ÕTÐQÑJTÐQÑWÐÒPÒ×ÕÔ“ÓÑŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆËÈ\œÙHYˆÜž\ÎŽš\ÚYÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆB‚ˆËÈ\œÙHY™\ÜÂˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠXÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+K\™ÜÖÌWKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆYNÂˆB‚ˆËÈ™XYÚYÛ˜]\™Hš[BˆÝŽœÝš[™ÈÚY×ÜÝŽÂˆYˆ
+[WÝØ[]O›ØYÙœ›ÛWÙš[J\™ÜÖÌ—KÚY×ÜÝŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØYÚYÛ˜]\™Hš[HŠNÂˆ™]\›ˆYNÂˆB‚ˆžBˆÂˆZ[Ý™XÙZ]™YÂˆ›ÛÛ[—ÜÛÛÂˆZ[ÝÛÛ™š\›X][ÛœÎÂˆYˆ
+WÝØ[]O˜ÚXÚ×ÝÜ›ÛÙŠY[™›Ë˜Y™\ÜË[™›Ëš\×ÜÝX˜Y™\ÜË\™ÜËœÚ^™J
+HOHÈ\™ÜÖÌ×Hˆˆ‹ÚY×ÜÝ‹™XÙZ]™Y[—ÜÛÛÛÛ™š\›X][ÛœÊJBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ‘ÛÛÙÚYÛ˜]\™HŠNÂˆYˆ
+™XÙZ]™Yˆ
+BˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K[™›Ëš\×ÜÝX˜Y™\ÜË[™›Ë˜Y™\ÜÊHˆˆŠœ™XÙZ]™YŠHˆˆš[Û[Û™^J™XÙZ]™Y
+HˆˆŠš[ˆYŠHˆˆYÂˆYˆ
+[—ÜÛÛ
+BˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•ÐT“’S‘Îˆ\È˜[œØXÝ[Ûˆ\È›ÝY][˜ÛYY[ˆH›ØÚØÚZ[ˆHŠNÂˆBˆ[ÙBˆÂˆYˆ
+ÛÛ™š\›X][ÛœÈOH
+Z[Ý
+KLJBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š•\È˜[œØXÝ[Ûˆ\È	]HÛÛ™š\›X][ÛœÈŠJH	HÛÛ™š\›X][ÛœÎÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•ÐT“’S‘Îˆ˜Z[YÈ]\›Z[™H[X™\ˆÙˆÛÛ™š\›X][ÛœÈHŠNÂˆBˆBˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K[™›Ëš\×ÜÝX˜Y™\ÜË[™›Ë˜Y™\ÜÊHˆˆŠœ™XÙZ]™Y›Ý[™È[ˆYŠHˆˆYÂˆBˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜YÚYÛ˜]\™HŠNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™\œ›ÜŽˆŠHKÚ]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™Ù]ÜÜ[™Ü›ÛÙŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]Ü[™›ÛÙˆŠNÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYŠ\™ÜËœÚ^™J
+HOHH	‰ˆ\™ÜËœÚ^™J
+HOHŠHÂˆ’S•ÕTÐQÑJTÐQÑWÑÑUÔÔS‘Ô“ÓÑŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™Ø[››ÝÙ[™\˜]HH›ÛÙˆŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\ÎŽš\ÚYÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆÛÛœÝÝŽœÝš[™ÈÚY×ÜÝˆHWÝØ[]O™Ù]ÜÜ[™Ü›ÛÙŠY\™ÜËœÚ^™J
+HOHˆÈ\™ÜÖÌWHˆˆŠNÂˆÛÛœÝÝŽœÝš[™Èš[[˜[YHHžÝÜÜ[™Ü›ÛÙˆŽÂˆYˆ
+WÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YKÚY×ÜÝ‹YJJBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠœÚYÛ˜]\™Hš[HØ]™YÎˆŠHš[[˜[YNÂˆ[ÙBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØ]™HÚYÛ˜]\™Hš[HŠNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜ÚXÚ×ÜÜ[™Ü›ÛÙŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYŠ\™ÜËœÚ^™J
+HOHˆ	‰ˆ\™ÜËœÚ^™J
+HOHÊHÂˆ’S•ÕTÐQÑJTÐQÑWÐÒPÒ×ÔÔS‘Ô“ÓÑŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\ÎŽš\ÚYÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽš^Ý×ÜÙ
+\™ÜÖÌKY
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆÝŽœÝš[™ÈÚY×ÜÝŽÂˆYˆ
+[WÝØ[]O›ØYÙœ›ÛWÙš[J\™ÜÖÌWKÚY×ÜÝŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØYÚYÛ˜]\™Hš[HŠNÂˆ™]\›ˆYNÂˆB‚ˆžBˆÂˆYˆ
+WÝØ[]O˜ÚXÚ×ÜÜ[™Ü›ÛÙŠY\™ÜËœÚ^™J
+HOHÈÈ\™ÜÖÌ—Hˆˆ‹ÚY×ÜÝŠJBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ‘ÛÛÙÚYÛ˜]\™HŠNÂˆ[ÙBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜YÚYÛ˜]\™HŠNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™Ù]Ü™\Ù\™WÜ›ÛÙŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]™\Ù\™H›ÛÙˆŠNÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYŠ\™ÜËœÚ^™J
+HOHH	‰ˆ\™ÜËœÚ^™J
+HOHŠHÂˆ’S•ÕTÐQÑJTÐQÑWÑÑUÔ‘TÑT•‘WÔ“ÓÑŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+HWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•H™\Ù\™H›ÛÙˆØ[ˆ™HÙ[™\˜]YÛ›HžHH[Ø[]ŠNÂˆ™]\›ˆYNÂˆB‚ˆ›ÛÜÝŽ›Ü[Û˜[ÝŽœZ\Z[Ì—ÝZ[ÝˆXØÛÝ[ÛZ[œ™\Ù\™NÂˆYˆ
+\™ÜÖÌHOH˜[ŠBˆÂˆXØÛÝ[ÛZ[œ™\Ù\™HHÝŽœZ\Z[Ì—ÝZ[ÝŠ
+NÂˆXØÛÝ[ÛZ[œ™\Ù\™KO™š\œÝHWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ÂˆYˆ
+XÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+XØÛÝ[ÛZ[œ™\Ù\™KOœÙXÛÛ™\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[[Ý[\ÈÜ›Û™ÎˆŠH\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆÛÛœÝÝŽœÝš[™ÈÚY×ÜÝˆHWÝØ[]O™Ù]Ü™\Ù\™WÜ›ÛÙŠXØÛÝ[ÛZ[œ™\Ù\™K\™ÜËœÚ^™J
+HOHˆÈ\™ÜÖÌWHˆˆŠNÂˆÛÛœÝÝŽœÝš[™Èš[[˜[YHHžÝÜ™\Ù\™WÜ›ÛÙˆŽÂˆYˆ
+WÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YKÚY×ÜÝ‹YJJBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠœÚYÛ˜]\™Hš[HØ]™YÎˆŠHš[[˜[YNÂˆ[ÙBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØ]™HÚYÛ˜]\™Hš[HŠNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜ÚXÚ×Ü™\Ù\™WÜ›ÛÙŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYŠ\™ÜËœÚ^™J
+HOHˆ	‰ˆ\™ÜËœÚ^™J
+HOHÊHÂˆ’S•ÕTÐQÑJTÐQÑWÐÒPÒ×Ô‘TÑT•‘WÔ“ÓÑŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+]žWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+JBˆ™]\›ˆYNÂ‚ˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠXÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+K\™ÜÖÌKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+[™›Ëš\×ÜÝX˜Y™\ÜÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠY™\ÜÈ]\Ý›Ý™HHÝX˜Y™\ÜÈŠNÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™ÈÚY×ÜÝŽÂˆYˆ
+[WÝØ[]O›ØYÙœ›ÛWÙš[J\™ÜÖÌWKÚY×ÜÝŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØYÚYÛ˜]\™Hš[HŠNÂˆ™]\›ˆYNÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂ‚ˆžBˆÂˆZ[ÝÝ[Ü[ÂˆYˆ
+WÝØ[]O˜ÚXÚ×Ü™\Ù\™WÜ›ÛÙŠ[™›Ë˜Y™\ÜË\™ÜËœÚ^™J
+HOHÈÈ\™ÜÖÌ—Hˆˆ‹ÚY×ÜÝ‹Ý[Ü[
+JBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š‘ÛÛÙÚYÛ˜]\™HKHÝ[ˆ	\ËÜ[ˆ	\Ë[œÜ[ˆ	\ÈŠJH	Hš[Û[Û™^JÝ[
+H	Hš[Û[Û™^JÜ[
+H	Hš[Û[Û™^JÝ[HÜ[
+NÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜YÚYÛ˜]\™HŠNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB‹ËÈ]]]\ÈØØ[Ø\™ÜÈ\È]\œÙ\È[™ÛÛœÝ[Y\È\™Ý[Y[Â˜›ÛÛÚ[\WÝØ[]Ž™Ù]Ý˜[œÙ™\œÊÝŽ™XÝÜÝŽœÝš[™Ï‰ˆØØ[Ø\™ÜËÝŽ™XÝÜ˜[œÙ™\—ÝšY]Ï‰ˆ˜[œÙ™\œÊBžÂˆ›ÛÛ[ˆHYNÂˆ›ÛÛÝ]HYNÂˆ›ÛÛ[™[™ÈHYNÂˆ›ÛÛ˜Z[YHYNÂˆ›ÛÛÛÛHYNÂˆ›ÛÛÛÚ[˜˜\ÙHHYNÂˆZ[ÝZ[—ÚZYÚHÂˆZ[ÝX^ÚZYÚH
+Z[Ý
+KLNÂ‚ˆËÈÜ[Û˜[[‹ÛÝ]Ù[XÝÜ‚ˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ
+HÂˆYˆ
+ØØ[Ø\™ÜÖÌHOHš[ˆˆØØ[Ø\™ÜÖÌHOHš[˜ÛÛZ[™ÈŠHÂˆÝ]H[™[™ÈH˜Z[YH˜[ÙNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH›Ý]ˆØØ[Ø\™ÜÖÌHOH›Ý]ÛÚ[™ÈŠHÂˆ[ˆHÛÛHÛÚ[˜˜\ÙHH˜[ÙNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOHœ[™[™ÈŠHÂˆ[ˆHÝ]H˜Z[YHÛÚ[˜˜\ÙHH˜[ÙNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH™˜Z[YŠHÂˆ[ˆHÝ]H[™[™ÈHÛÛHÛÚ[˜˜\ÙHH˜[ÙNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOHœÛÛŠHÂˆ[ˆHÝ]H[™[™ÈH˜Z[YHÛÚ[˜˜\ÙHH˜[ÙNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH˜ÛÚ[˜˜\ÙHŠHÂˆ[ˆHÝ]H[™[™ÈH˜Z[YHÛÛH˜[ÙNÂˆÛÚ[˜˜\ÙHHYNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH˜[ˆØØ[Ø\™ÜÖÌHOH˜›ÝŠHÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆB‚ˆËÈÝX˜Y—Ú[™^ˆÝŽœÙ]Z[Ì—ÝˆÝX˜Y—Ú[™XÙ\ÎÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌKœÝXœÝŠŠHOHš[™^HŠBˆÂˆYˆ
+\\œÙWÜÝX˜Y™\Ü×Ú[™XÙ\ÊØØ[Ø\™ÜÖÌKÝX˜Y—Ú[™XÙ\ÊJBˆ™]\›ˆ˜[ÙNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆËÈZ[ˆZYÚˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌK™š[™
+	ÏIÊHOHÝŽœÝš[™ÎŽ›œÜÊHÂˆžHÂˆZ[—ÚZYÚH›ÛÜÝŽ›^XØ[ØØ\ÝZ[ÝŠØØ[Ø\™ÜÖÌJNÂˆBˆØ]Ú
+ÛÛœÝ›ÛÜÝŽ˜˜YÛ^XØ[ØØ\Ý	ŠHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜˜YZ[—ÚZYÚ\˜[Y]\ŽˆŠHˆˆØØ[Ø\™ÜÖÌNÂˆ™]\›ˆ˜[ÙNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆËÈX^ZYÚˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌK™š[™
+	ÏIÊHOHÝŽœÝš[™ÎŽ›œÜÊHÂˆžHÂˆX^ÚZYÚH›ÛÜÝŽ›^XØ[ØØ\ÝZ[ÝŠØØ[Ø\™ÜÖÌJNÂˆBˆØ]Ú
+ÛÛœÝ›ÛÜÝŽ˜˜YÛ^XØ[ØØ\Ý	ŠHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜˜YX^ÚZYÚ\˜[Y]\ŽˆŠHˆˆØØ[Ø\™ÜÖÌNÂˆ™]\›ˆ˜[ÙNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆÛÛœÝZ[Ý\ÝØ›ØÚ×ÚZYÚHWÝØ[]O™Ù]Ø›ØÚØÚZ[—ØÝ\œ™[ÚZYÚ
+
+NÂ‚ˆYˆ
+[ˆÛÚ[˜˜\ÙJHÂˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[Ïˆ^[Y[ÎÂˆWÝØ[]O™Ù]Ü^[Y[Ê^[Y[ËZ[—ÚZYÚX^ÚZYÚWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ÝX˜Y—Ú[™XÙ\ÊNÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHH^[Y[Ë˜™YÚ[Š
+NÈHOH^[Y[Ë™[™
+
+NÈ
+ÊÚJHÂˆÛÛœÝÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[È	œHKOœÙXÛÛ™ÂˆYˆ
+\›WØÛÚ[˜˜\ÙH	‰ˆZ[ŠBˆÛÛ[YNÂˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KO™š\œÝ
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆÝŽœÝš[™È›ÝHHWÝØ[]O™Ù]ÝÛ›ÝJ›WÝÚ\Ú
+NÂˆÝŽœÝš[™È\Ý[˜][ÛˆHWÝØ[]O™Ù]ÜÝX˜Y™\Ü×Ø\×ÜÝŠÛWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[›WÜÝX˜Y—Ú[™^›Z[›ÜŸJNÂˆÛÛœÝÝŽœÝš[™È\HH›WØÛÚ[˜˜\ÙHÈŠ˜›ØÚÈŠHˆŠš[ˆŠNÂˆÛÛœÝ›ÛÛ[›ØÚÙYHWÝØ[]Oš\×Ý˜[œÙ™\—Ý[›ØÚÙY
+›WÝ[›ØÚ×Ý[YK›WØ›ØÚ×ÚZYÚ
+NÂˆÝŽœÝš[™ÈØÚÙYÛ\ÙÈH[›ØÚÙYŽÂˆYˆ
+][›ØÚÙY
+BˆÂˆØÚÙYÛ\ÙÈH›ØÚÙYŽÂˆYˆ
+›WÝ[›ØÚ×Ý[YHÔ–TÓ“ÕWÓPVÐ“ÐÒ×Ó•SP‘TŠBˆÂˆZ[ÝšHÝŽ›X^
+›WÝ[›ØÚ×Ý[YK›WØ›ØÚ×ÚZYÚ
+ÈÔ–TÓ“ÕWÑQUSÕÔÔS‘P“WÐQÑJNÂˆYˆ
+šH\ÝØ›ØÚ×ÚZYÚ
+BˆØÚÙYÛ\ÙÈHÝŽ×ÜÝš[™ÊšH\ÝØ›ØÚ×ÚZYÚ
+H
+Èˆ›ÜÈŽÂˆBˆ[ÙBˆÂˆÛÛœÝZ[ÝY\ÝYÝ[YHHWÝØ[]O™Ù]ÙY[[Û—ØY\ÝYÝ[YJ
+NÂˆZ[Ý™\ÚÛHY\ÝYÝ[YH
+È
+WÝØ[]O\ÙWÙ›Üš×Ü[\Ê‹
+HÈÔ–TÓ“ÕWÓÐÒÑQÕÐSÕÑQÑSWÔÑPÓÓ‘×ÕŒˆˆÔ–TÓ“ÕWÓÐÒÑQÕÐSÕÑQÑSWÔÑPÓÓ‘×ÕŒJNÂˆYˆ
+™\ÚÛ›WÝ[›ØÚ×Ý[YJBˆØÚÙYÛ\ÙÈHÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ü[ŠÝŽ˜Ú›Û›ÎŽœÙXÛÛ™Ê›WÝ[›ØÚ×Ý[YHH™\ÚÛ
+JNÂˆBˆBˆ˜[œÙ™\œËœ\ÚØ˜XÚÊÂˆ\Kˆ›WØ›ØÚ×ÚZYÚˆ›WÝ[Y\Ý[\ˆ\KˆYKˆ›WØ[[Ý[ˆ›WÝÚ\Úˆ^[Y[ÚYˆˆÞÙ\Ý[˜][Û‹›WØ[[Ý[_KˆÜ›WÜÝX˜Y—Ú[™^›Z[›ÜŸKˆ›ÝKˆØÚÙYÛ\ÙÂˆJNÂˆBˆB‚ˆYˆ
+Ý]
+HÂˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[Ïˆ^[Y[ÎÂˆWÝØ[]O™Ù]Ü^[Y[×ÛÝ]
+^[Y[ËZ[—ÚZYÚX^ÚZYÚWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ÝX˜Y—Ú[™XÙ\ÊNÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHH^[Y[Ë˜™YÚ[Š
+NÈHOH^[Y[Ë™[™
+
+NÈ
+ÊÚJHÂˆÛÛœÝÛÛÎŽØ[]ŽŽ˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[È	œHKOœÙXÛÛ™ÂˆZ[ÝÚ[™ÙHH›WØÚ[™ÙHOH
+Z[Ý
+KLHÈˆ›WØÚ[™ÙNÈËÈÚ[™ÙHX^H›Ý™HÛ›ÝÛ‚ˆZ[Ý™YHH›WØ[[Ý[Ú[ˆH›WØ[[Ý[ÛÝ]ÂˆÝŽ™XÝÜÝŽœZ\ÝŽœÝš[™ËZ[Ýˆ\Ý[˜][ÛœÎÂˆ›Üˆ
+ÛÛœÝ]]È	™ˆ›WÙ\ÝÊHÂˆ\Ý[˜][ÛœËœ\ÚØ˜XÚÊÙ˜Y™\ÜÊWÝØ[]O›™]\J
+K›WÜ^[Y[ÚY
+K˜[[Ý[JNÂˆBˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KOœÙXÛÛ™›WÜ^[Y[ÚY
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆÝŽœÝš[™È›ÝHHWÝØ[]O™Ù]ÝÛ›ÝJKO™š\œÝ
+NÂˆ˜[œÙ™\œËœ\ÚØ˜XÚÊÂˆ›Ý]‹ˆ›WØ›ØÚ×ÚZYÚˆ›WÝ[Y\Ý[\ˆ›Ý]‹ˆYKˆ›WØ[[Ý[Ú[ˆHÚ[™ÙHH™YKˆKO™š\œÝˆ^[Y[ÚYˆ™YKˆ\Ý[˜][ÛœËˆ›WÜÝX˜Y—Ú[™XÙ\Ëˆ›ÝKˆ‹H‚ˆJNÂˆBˆB‚ˆYˆ
+ÛÛ
+HÂˆžBˆÂˆWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™JYKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÂˆÛÛœÝ\YNŽœØÛÜWÙÝX\™ØÛÜWÙ^]Ú[™\ŠÉ—J
+^ÛWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™J˜[ÙKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NßJNÂ‚ˆÝŽ™XÝÜÝŽ\OÜž\Û›ÝNŽ˜[œØXÝ[Û‹Üž\ÎŽš\Ú›ÛÛˆ›ØÙ\Ü×ÝÎÂˆWÝØ[]O\]WÜÛÛÜÝ]J›ØÙ\Ü×ÝÊNÂˆYˆ
+\›ØÙ\Ü×ÝË™[\J
+JBˆWÝØ[]Oœ›ØÙ\Ü×ÜÛÛÜÝ]J›ØÙ\Ü×ÝÊNÂ‚ˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœÛÛÜ^[Y[Ù]Z[Ïˆ^[Y[ÎÂˆWÝØ[]O™Ù]Ý[˜ÛÛ™š\›YYÜ^[Y[Ê^[Y[ËWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ÝX˜Y—Ú[™XÙ\ÊNÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœÛÛÜ^[Y[Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHH^[Y[Ë˜™YÚ[Š
+NÈHOH^[Y[Ë™[™
+
+NÈ
+ÊÚJHÂˆÛÛœÝÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[È	œHKOœÙXÛÛ™›WÜÂˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KO™š\œÝ
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆÝŽœÝš[™È›ÝHHWÝØ[]O™Ù]ÝÛ›ÝJ›WÝÚ\Ú
+NÂˆÝŽœÝš[™È\Ý[˜][ÛˆHWÝØ[]O™Ù]ÜÝX˜Y™\Ü×Ø\×ÜÝŠÛWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[›WÜÝX˜Y—Ú[™^›Z[›ÜŸJNÂˆÝŽœÝš[™ÈÝX›WÜÜ[™Û›ÝNÂˆYˆ
+KOœÙXÛÛ™›WÙÝX›WÜÜ[™ÜÙY[ŠBˆÝX›WÜÜ[™Û›ÝHHŠ–ÑÝX›HÜ[™ÙY[ˆÛˆH™]ÛÜšÎˆ\È˜[œØXÝ[ÛˆX^HÜˆX^H›Ý[™\™Z[™ÈZ[™YHŠNÂˆ˜[œÙ™\œËœ\ÚØ˜XÚÊÂˆœÛÛ‹ˆœÛÛ‹ˆ›WÝ[Y\Ý[\ˆš[ˆ‹ˆ˜[ÙKˆ›WØ[[Ý[ˆ›WÝÚ\Úˆ^[Y[ÚYˆˆÞÙ\Ý[˜][Û‹›WØ[[Ý[_KˆÜ›WÜÝX˜Y—Ú[™^›Z[›ÜŸKˆ›ÝH
+ÈÝX›WÜÜ[™Û›ÝKˆ›ØÚÙY‚ˆJNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H‘˜Z[YÈÙ]ÛÛÝ]NˆˆKÚ]
+
+NÂˆBˆB‚ˆËÈš[[˜ÛÛ™š\›YY\ÝˆYˆ
+[™[™È˜Z[Y
+HÂˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[Ïˆ\^[Y[ÎÂˆWÝØ[]O™Ù]Ý[˜ÛÛ™š\›YYÜ^[Y[×ÛÝ]
+\^[Y[ËWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ÝX˜Y—Ú[™XÙ\ÊNÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHH\^[Y[Ë˜™YÚ[Š
+NÈHOH\^[Y[Ë™[™
+
+NÈ
+ÊÚJHÂˆÛÛœÝÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[È	œHKOœÙXÛÛ™ÂˆZ[Ý[[Ý[H›WØ[[Ý[Ú[ŽÂˆZ[Ý™YHH[[Ý[H›WØ[[Ý[ÛÝ]ÂˆÝŽ™XÝÜÝŽœZ\ÝŽœÝš[™ËZ[Ýˆ\Ý[˜][ÛœÎÂˆ›Üˆ
+ÛÛœÝ]]È	™ˆ›WÙ\ÝÊHÂˆ\Ý[˜][ÛœËœ\ÚØ˜XÚÊÙ˜Y™\ÜÊWÝØ[]O›™]\J
+K›WÜ^[Y[ÚY
+K˜[[Ý[JNÂˆBˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KOœÙXÛÛ™›WÜ^[Y[ÚY
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆÝŽœÝš[™È›ÝHHWÝØ[]O™Ù]ÝÛ›ÝJKO™š\œÝ
+NÂˆ›ÛÛ\×Ù˜Z[YH›WÜÝ]HOHÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[ÎŽ™˜Z[YÂˆYˆ
+
+˜Z[Y	‰ˆ\×Ù˜Z[Y
+H
+Z\×Ù˜Z[Y	‰ˆ[™[™ÊJHÂˆ˜[œÙ™\œËœ\ÚØ˜XÚÊÂˆ
+\×Ù˜Z[YÈ™˜Z[Yˆˆœ[™[™ÈŠKˆ
+\×Ù˜Z[YÈ™˜Z[Yˆˆœ[™[™ÈŠKˆ›WÝ[Y\Ý[\ˆ›Ý]‹ˆ˜[ÙKˆ[[Ý[H›WØÚ[™ÙHH™YKˆKO™š\œÝˆ^[Y[ÚYˆ™YKˆ\Ý[˜][ÛœËˆ›WÜÝX˜Y—Ú[™XÙ\Ëˆ›ÝKˆ‹H‚ˆJNÂˆBˆBˆBˆËÈÛÜžH›ØÚË[ˆžH[Y\Ý[\
+[˜ÛÛ™š\›YY\Ý
+BˆÝŽœÛÜ
+˜[œÙ™\œË˜™YÚ[Š
+K˜[œÙ™\œË™[™
+
+K×JÛÛœÝ˜[œÙ™\—ÝšY]ÉˆKÛÛœÝ˜[œÙ™\—ÝšY]ÉˆŠHOˆ›ÛÛÂˆYˆ
+K˜ÛÛ™š\›YY	‰ˆX‹˜ÛÛ™š\›YY
+Bˆ™]\›ˆYNÂˆYˆ
+K˜›ØÚÈOH‹˜›ØÚÊBˆ™]\›ˆK[Y\Ý[\‹[Y\Ý[\Âˆ™]\›ˆK˜›ØÚÈ‹˜›ØÚÎÂˆJNÂ‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÚÝ×Ý˜[œÙ™\œÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆYŠØØ[Ø\™ÜËœÚ^™J
+Hˆ
+HÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ\ØYÙNˆÚÝ×Ý˜[œÙ™\œÈÚ[ŸÝ][[™[™ß˜Z[YÛÛÛÚ[˜˜\ÙWHÚ[™^OŒO–ËŒ‹‹‹—WHÏZ[—ÚZYÚˆÏX^ÚZYÚ—WHŠNÂˆ™]\›ˆYNÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂ‚ˆÝŽ™XÝÜ˜[œÙ™\—ÝšY]Ïˆ[Ý˜[œÙ™\œÎÂ‚ˆYˆ
+YÙ]Ý˜[œÙ™\œÊØØ[Ø\™ÜË[Ý˜[œÙ™\œÊJBˆ™]\›ˆYNÂ‚ˆUTÑWÔ‘PQS‘J
+NÂ‚ˆ]]È›Ü›X]\ˆH›ÛÜÝŽ™›Ü›X]
+‰NŽÈ	M‹œÈ	NŽÈ	LKŒ\È	LŒŒŒÈ	MÈ	LM‹ŒMœÈ	LMŒMÈ	\È	\ÈH	\ÈŠNÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÙY˜][˜[ÙJH›Ü›X]\‚ˆ	H›ØÚÈ‚ˆ	H’[‹ÓÝ]‚ˆ	H“ØÚÙYÈ‚ˆ	H•[Y\Ý[\‚ˆ	H[[Ý[‚ˆ	H•\Ú‚ˆ	H•^[Y[Q‚ˆ	H•™YH‚ˆ	H‘\Ý[˜][ÛŠÊH‚ˆ	H’[™^‚ˆ	H•›ÝHŽÂ‚ˆ›Ü›X]\ˆH›ÛÜÝŽ™›Ü›X]
+‰NŽH	M‹œÈ	NŽÈ	LKŒ\È	LŒŒŒÈ	MÈ	LM‹ŒMœÈ	LMŒMÈ	\È	\ÈH	\ÈŠNÂ‚ˆ›Üˆ
+ÛÛœÝ]]Éˆ˜[œÙ™\ˆˆ[Ý˜[œÙ™\œÊBˆÂˆÛÛœÝ]]ÈÛÛÜˆH˜[œÙ™\‹\HOH™˜Z[YˆÈÛÛœÛÛWØÛÛÜ—Ü™Yˆ˜[œÙ™\‹˜ÛÛ™š\›YYÈ
+
+˜[œÙ™\‹™\™XÝ[ÛˆOHš[ˆˆ˜[œÙ™\‹™\™XÝ[ÛˆOH˜›ØÚÈŠHÈÛÛœÛÛWØÛÛÜ—ÙÜ™Y[ˆˆÛÛœÛÛWØÛÛÜ—ÛXYÙ[JHˆÛÛœÛÛWØÛÛÜ—ÙY˜][Â‚ˆÝŽœÝš[™È\Ý[˜][ÛœÈH‹HŽÂˆYˆ
+]˜[œÙ™\‹›Ý]]Ë™[\J
+JBˆÂˆ\Ý[˜][ÛœÈHˆŽÂˆ›Üˆ
+ÛÛœÝ]]ÉˆÝ]]ˆ˜[œÙ™\‹›Ý]]ÊBˆÂˆYˆ
+Y\Ý[˜][ÛœË™[\J
+JBˆ\Ý[˜][ÛœÈ
+ÏH‹ŽÂˆ\Ý[˜][ÛœÈ
+ÏH
+˜[œÙ™\‹™\™XÝ[ÛˆOHš[ˆˆÈÝ]]™š\œÝœÝXœÝŠŠHˆÝ]]™š\œÝ
+H
+ÈŽˆˆ
+Èš[Û[Û™^JÝ]]œÙXÛÛ™
+NÂˆBˆB‚ˆY\ÜØYÙWÝÜš]\ŠÛÛÜ‹˜[ÙJH›Ü›X]\‚ˆ	H˜[œÙ™\‹˜›ØÚÂˆ	H˜[œÙ™\‹™\™XÝ[Û‚ˆ	H˜[œÙ™\‹[›ØÚÙYˆ	HÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+˜[œÙ™\‹[Y\Ý[\
+Bˆ	Hš[Û[Û™^J˜[œÙ™\‹˜[[Ý[
+Bˆ	HÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+˜[œÙ™\‹š\Ú
+Bˆ	H˜[œÙ™\‹œ^[Y[ÚYˆ	Hš[Û[Û™^J˜[œÙ™\‹™™YJBˆ	H\Ý[˜][ÛœÂˆ	H›ÛÜÝŽ˜[ÛÜš]NŽš›Ú[Š˜[œÙ™\‹š[™^›ÛÜÝŽ˜Y\ÜœÎŽ˜[œÙ›Ü›YY
+×JZ[Ì—ÝJHÈ™]\›ˆÝŽ×ÜÝš[™ÊJNÈJK‹ŠBˆ	H˜[œÙ™\‹››ÝNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™^ÜÝ˜[œÙ™\œÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ï‰ˆ\™Ü×ÊBžÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆYŠØØ[Ø\™ÜËœÚ^™J
+HˆŠHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ\ØYÙNˆ^ÜÝ˜[œÙ™\œÈÚ[ŸÝ][[™[™ß˜Z[YÛÛÛÚ[˜˜\ÙWHÚ[™^OŒO–ËŒ‹‹‹—WHÏZ[—ÚZYÚˆÏX^ÚZYÚ—WHÛÝ]]O]—HÛÜ[ÛOÚ]ÚÙ^\Ï—HŠNÂˆ™]\›ˆYNÂˆB‚ˆÝŽ™XÝÜ˜[œÙ™\—ÝšY]Ïˆ[Ý˜[œÙ™\œÎÂ‚ˆËÈZYÚÛÛœÝ[Y\È\™Ý[Y[È[ˆØØ[Ø\™ÜÂˆYˆ
+YÙ]Ý˜[œÙ™\œÊØØ[Ø\™ÜË[Ý˜[œÙ™\œÊJBˆ™]\›ˆYNÂ‚ˆËÈÝ]]š[[˜[YBˆÝŽœÝš[™Èš[[˜[YHH
+›ÛÜÝŽ™›Ü›X]
+›Ý]]	]K˜ÜÝˆŠH	HWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+KœÝŠ
+NÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌKœÝXœÝŠÊHOH›Ý]]HŠBˆÂˆš[[˜[YHHØØ[Ø\™ÜÖÌKœÝXœÝŠËLJNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆËÈÚXÚÈ›Üˆ^ÜÚ]Ù^\Âˆ›ÛÛ^ÜÚÙ^\ÈH˜[ÙNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌKœÝXœÝŠÊHOH›Ü[ÛHŠBˆÂˆ^ÜÚÙ^\ÈHØØ[Ø\™ÜÖÌKœÝXœÝŠËLJHOHÚ]ÚÙ^\ÈŽÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆYˆ
+^ÜÚÙ^\ÊBˆÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+H	‰ˆWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]Ù]šXÙJ
+K™Ù]Ý\J
+HOHÎŽ™]šXÙNŽ•‘V“ÔŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂˆH[ÙHˆÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆB‚ˆÝŽ›ÙœÝ™X[Hš[Jš[[˜[YJNÂˆYŠš[K™˜Z[
+
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š‘˜Z[YÈÜ[ˆ	\È›ÜˆÜš][™ÈŠJH	Hš[[˜[YNÂˆ™]\›ˆYNÂˆB‚ˆËÈXY\‚ˆš[Hˆ›ÛÜÝŽ™›Ü›X]
+‰NŽË	NKŽ\Ë	NŽË	LKŒ\Ë	LŒŒŒË	LŒŒŒË	MË	LM‹ŒMœË	LMŒMË	LL‹ŒLœË	LŒŒŒË	\Ë	\Ë	\ÈŠH	BˆŠ˜›ØÚÈŠH	HŠ™\™XÝ[ÛˆŠH	HŠ[›ØÚÙYŠH	HŠ[Y\Ý[\ŠH	HŠ˜[œØXÝ[Ûˆ[[Ý[ŠH	HŠœ[›š[™È˜[[˜ÙHŠH	HŠš\ÚŠH	HŠœ^[Y[QŠH	HŠ™™YHŠH	HŠ™\Ý[˜][ÛˆŠH	HŠ™\Ý[˜][Ûˆ[[Ý[ŠH	HŠš[™^ŠH	HŠ››ÝHŠH	HŠÙ^HŠBˆÝŽ™[™Â‚ˆZ[Ý[›š[™×Ø˜[[˜ÙHHÂˆ]]È›Ü›X]\ˆH›ÛÜÝŽ™›Ü›X]
+‰NŽK	NKŽ\Ë	NŽË	LKŒ\Ë	LŒŒŒË	LŒŒŒË	MË	LM‹ŒMœË	LMŒMË	LL‹ŒLœË	LŒŒŒË‰\×‹‰\×‹	\ÈŠNÂ‚ˆ›Üˆ
+ÛÛœÝ]]Éˆ˜[œÙ™\ˆˆ[Ý˜[œÙ™\œÊBˆÂˆËÈYÛ›Ü™H[˜ÛÛ™š\›YY˜[œÙ™\œÈ[ˆ[›š[™È˜[[˜ÙBˆYˆ
+˜[œÙ™\‹˜ÛÛ™š\›YY
+BˆÂˆYˆ
+˜[œÙ™\‹™\™XÝ[ÛˆOHš[ˆˆ˜[œÙ™\‹™\™XÝ[ÛˆOH˜›ØÚÈŠBˆ[›š[™×Ø˜[[˜ÙH
+ÏH˜[œÙ™\‹˜[[Ý[Âˆ[ÙBˆ[›š[™×Ø˜[[˜ÙHOH˜[œÙ™\‹˜[[Ý[
+È˜[œÙ™\‹™™YNÂˆB‚ˆÝŽœÝš[™ÈÙ^WÜÝš[™ÎÂˆYˆ
+^ÜÚÙ^\ÊBˆÂˆÜž\ÎŽœÙXÜ™]ÚÙ^HÚÙ^NÂˆÝŽ™XÝÜÜž\ÎŽœÙXÜ™]ÚÙ^OˆY][Û˜[ÝÚÙ^\ÎÂˆYˆ
+WÝØ[]O™Ù]ÝÚÙ^J˜[œÙ™\‹š\ÚÚÙ^KY][Û˜[ÝÚÙ^\ÊJBˆÙ^WÜÝš[™ÈHÙ]ÝÚÙ^WÜÝ™X[JÚÙ^KY][Û˜[ÝÚÙ^\ÊNÂˆB‚ˆÝŽœÝš[™È›ÝHH˜[œÙ™\‹››ÝNÂˆ›ÛÜÝŽœ™\XÙWØ[
+›ÝK—ˆ‹——ˆŠNÂ‚ˆš[H›Ü›X]\‚ˆ	H˜[œÙ™\‹˜›ØÚÂˆ	H˜[œÙ™\‹™\™XÝ[Û‚ˆ	H˜[œÙ™\‹[›ØÚÙYˆ	HÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+˜[œÙ™\‹[Y\Ý[\
+Bˆ	Hš[Û[Û™^J˜[œÙ™\‹˜[[Ý[
+Bˆ	Hš[Û[Û™^J[›š[™×Ø˜[[˜ÙJBˆ	HÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+˜[œÙ™\‹š\Ú
+Bˆ	H˜[œÙ™\‹œ^[Y[ÚYˆ	Hš[Û[Û™^J˜[œÙ™\‹™™YJBˆ	H
+˜[œÙ™\‹›Ý]]ËœÚ^™J
+HÈ˜[œÙ™\‹›Ý]]ÖÌK™š\œÝˆ‹HŠBˆ	H
+˜[œÙ™\‹›Ý]]ËœÚ^™J
+HÈš[Û[Û™^J˜[œÙ™\‹›Ý]]ÖÌKœÙXÛÛ™
+HˆˆŠBˆ	H›ÛÜÝŽ˜[ÛÜš]NŽš›Ú[Š˜[œÙ™\‹š[™^›ÛÜÝŽ˜Y\ÜœÎŽ˜[œÙ›Ü›YY
+×JZ[Ì—ÝJHÈ™]\›ˆÝŽ×ÜÝš[™ÊJNÈJK‹ŠBˆ	H›ÝBˆ	HÙ^WÜÝš[™ÂˆÝŽ™[™Â‚ˆ›Üˆ
+Ú^™WÝHHNÈH˜[œÙ™\‹›Ý]]ËœÚ^™J
+NÈ
+ÊÚJBˆÂˆš[H›Ü›X]\‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆ	H˜[œÙ™\‹›Ý]]ÖÚWK™š\œÝˆ	Hš[Û[Û™^J˜[œÙ™\‹›Ý]]ÖÚWKœÙXÛÛ™
+Bˆ	Hˆ‚ˆ	Hˆ‚ˆ	Hˆ‚ˆÝŽ™[™ÂˆBˆBˆš[K˜ÛÜÙJ
+NÂ‚ˆYŠš[K™˜Z[
+
+JHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ^ÜÔÕˆÈŠHš[[˜[YNÂˆH[ÙHÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠÔÕˆ^ÜYÈŠHš[[˜[YNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž[œÜ[ÛÝ]]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆYŠ\™Ü×ËœÚ^™J
+HˆÊBˆÂˆ’S•ÕTÐQÑJTÐQÑWÕS”ÔS•ÓÕUUÊNÂˆ™]\›ˆYNÂˆBˆ]]ÈØØ[Ø\™ÜÈH\™Ü×ÎÂ‚ˆÝŽœÙ]Z[Ì—ÝˆÝX˜Y—Ú[™XÙ\ÎÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌKœÝXœÝŠŠHOHš[™^HŠBˆÂˆYˆ
+\\œÙWÜÝX˜Y™\Ü×Ú[™XÙ\ÊØØ[Ø\™ÜÖÌKÝX˜Y—Ú[™XÙ\ÊJBˆ™]\›ˆYNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆZ[ÝZ[—Ø[[Ý[HÂˆZ[ÝX^Ø[[Ý[HÝŽ›[Y\šX×Û[Z]ÏZ[ÝŽŽ›X^
+
+NÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ
+BˆÂˆYˆ
+XÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+Z[—Ø[[Ý[ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[[Ý[\ÈÜ›Û™ÎˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ
+BˆÂˆYˆ
+XÜž\Û›ÝNŽœ\œÙWØ[[Ý[
+X^Ø[[Ý[ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜[[Ý[\ÈÜ›Û™ÎˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆYˆ
+Z[—Ø[[Ý[ˆX^Ø[[Ý[
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠZ[—Ø[[Ý[ˆÚÝ[™HÛX[\ˆ[ˆX^Ø[[Ý[ˆŠNÂˆ™]\›ˆYNÂˆBˆBˆÛÛÎŽØ[]ŽŽ˜[œÙ™\—ØÛÛZ[™\ˆ˜[œÙ™\œÎÂˆWÝØ[]O™Ù]Ý˜[œÙ™\œÊ˜[œÙ™\œÊNÂˆÝŽ›X\Z[ÝÛÛÎŽØ[]ŽŽ˜[œÙ™\—ØÛÛZ[™\ˆ[[Ý[Ý×ÝÎÂˆZ[ÝZ[—ÚZYÚHÝŽ›[Y\šX×Û[Z]ÏZ[ÝŽŽ›X^
+
+NÂˆZ[ÝX^ÚZYÚHÂˆZ[Ý›Ý[™ÛZ[—Ø[[Ý[HÝŽ›[Y\šX×Û[Z]ÏZ[ÝŽŽ›X^
+
+NÂˆZ[Ý›Ý[™ÛX^Ø[[Ý[HÂˆZ[Ý›Ý[™ÜÝ[WØ[[Ý[HÂˆZ[ÝÛÝ[HÂˆ›Üˆ
+ÛÛœÝ]]Éˆˆ˜[œÙ™\œÊBˆÂˆZ[Ý[[Ý[H˜[[Ý[
+
+NÂˆYˆ
+›WÜÜ[[[Ý[Z[—Ø[[Ý[[[Ý[ˆX^Ø[[Ý[›WÜÝX˜Y—Ú[™^›XZ›ÜˆOHWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+ÝX˜Y—Ú[™XÙ\Ë˜ÛÝ[
+›WÜÝX˜Y—Ú[™^›Z[›ÜŠHOH	‰ˆ\ÝX˜Y—Ú[™XÙ\Ë™[\J
+JJBˆÛÛ[YNÂˆ[[Ý[Ý×ÝÖØ[[Ý[Kœ\ÚØ˜XÚÊ
+NÂˆYˆ
+Z[—ÚZYÚˆ›WØ›ØÚ×ÚZYÚ
+HZ[—ÚZYÚH›WØ›ØÚ×ÚZYÚÂˆYˆ
+X^ÚZYÚ›WØ›ØÚ×ÚZYÚ
+HX^ÚZYÚH›WØ›ØÚ×ÚZYÚÂˆYˆ
+›Ý[™ÛZ[—Ø[[Ý[ˆ[[Ý[
+H›Ý[™ÛZ[—Ø[[Ý[H[[Ý[ÂˆYˆ
+›Ý[™ÛX^Ø[[Ý[[[Ý[
+H›Ý[™ÛX^Ø[[Ý[H[[Ý[Âˆ›Ý[™ÜÝ[WØ[[Ý[
+ÏH[[Ý[Âˆ
+ÊØÛÝ[ÂˆBˆYˆ
+[[Ý[Ý×ÝË™[\J
+JBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•\™H\È›È[œÜ[Ý]][ˆHÜXÚYšYYY™\ÜÈŠNÂˆ™]\›ˆYNÂˆBˆ›Üˆ
+ÛÛœÝ]]Éˆ[[Ý[ÝÈˆ[[Ý[Ý×ÝÊBˆÂˆ]]ÉˆÈH[[Ý[ÝËœÙXÛÛ™ÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ—[[Ý[ˆŠHš[Û[Û™^J[[Ý[ÝË™š\œÝ
+HŠ‹[X™\ˆÙˆÙ^\ÎˆŠHËœÚ^™J
+NÂˆ›Üˆ
+Ú^™WÝHHÈHËœÚ^™J
+NÈ
+BˆÂˆÝŽ›ÜÝš[™ÜÝ™X[HÜÜÎÂˆ›Üˆ
+Ú^™WÝˆHÈˆ	‰ˆHËœÚ^™J
+NÈ
+ÊÚK
+ÊÚŠBˆÜÜÈÖÚWK›WØ›ØÚ×ÚZYÚŠˆŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÜÜËœÝŠ
+NÂˆBˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+BˆŠ—“Z[ˆ›ØÚÈZYÚˆŠHZ[—ÚZYÚˆŠ—“X^›ØÚÈZYÚˆŠHX^ÚZYÚˆŠ—“Z[ˆ[[Ý[›Ý[™ˆŠHš[Û[Û™^J›Ý[™ÛZ[—Ø[[Ý[
+BˆŠ—“X^[[Ý[›Ý[™ˆŠHš[Û[Û™^J›Ý[™ÛX^Ø[[Ý[
+BˆŠ—”Ý[H[[Ý[›Ý[™ˆŠHš[Û[Û™^J›Ý[™ÜÝ[WØ[[Ý[
+BˆŠ—•Ý[ÛÝ[ˆŠHÛÝ[ÂˆÛÛœÝÚ^™WÝ\ÝÙÜ˜[WÚZYÚHLÂˆÛÛœÝÚ^™WÝ\ÝÙÜ˜[WÝÚYHLÂˆÝX›Hš[—ÜÚ^™HH
+X^ÚZYÚHZ[—ÚZYÚ
+ÈKŒ
+HÈ\ÝÙÜ˜[WÝÚYÂˆÚ^™WÝX^Øš[—ØÛÝ[HÂˆÝŽ™XÝÜÚ^™WÝˆ\ÝÙÜ˜[J\ÝÙÜ˜[WÝÚY
+NÂˆ›Üˆ
+ÛÛœÝ]]Éˆ[[Ý[ÝÈˆ[[Ý[Ý×ÝÊBˆÂˆ›Üˆ
+]]Éˆˆ[[Ý[ÝËœÙXÛÛ™
+BˆÂˆZ[Ýš[—Ú[™^H
+›WØ›ØÚ×ÚZYÚHZ[—ÚZYÚ
+ÈJHÈš[—ÜÚ^™NÂˆYˆ
+š[—Ú[™^H\ÝÙÜ˜[WÝÚY
+Bˆš[—Ú[™^H\ÝÙÜ˜[WÝÚYHNÂˆ\ÝÙÜ˜[VØš[—Ú[™^JÊÎÂˆYˆ
+X^Øš[—ØÛÝ[\ÝÙÜ˜[VØš[—Ú[™^JBˆX^Øš[—ØÛÝ[H\ÝÙÜ˜[VØš[—Ú[™^NÂˆBˆBˆ›Üˆ
+Ú^™WÝHÈ\ÝÙÜ˜[WÝÚYÈ
+ÊÞ
+BˆÂˆÝX›Hš[—ØÛÝ[H\ÝÙÜ˜[VÞNÂˆYˆ
+X^Øš[—ØÛÝ[ˆ\ÝÙÜ˜[WÚZYÚ
+Bˆš[—ØÛÝ[
+H\ÝÙÜ˜[WÚZYÚÈ
+ÝX›J[X^Øš[—ØÛÝ[ÂˆYˆ
+\ÝÙÜ˜[VÞHˆ	‰ˆš[—ØÛÝ[KŒ
+Bˆš[—ØÛÝ[HKŒÂˆ\ÝÙÜ˜[VÞHHš[—ØÛÝ[ÂˆBˆÝŽ™XÝÜÝŽœÝš[™Ïˆ\ÝÙÜ˜[WÛ[™J\ÝÙÜ˜[WÚZYÚÝŽœÝš[™Ê\ÝÙÜ˜[WÝÚY	È	ÊJNÂˆ›Üˆ
+Ú^™WÝHHÈH\ÝÙÜ˜[WÚZYÚÈ
+ÊÞJBˆÂˆ›Üˆ
+Ú^™WÝHÈ\ÝÙÜ˜[WÝÚYÈ
+ÊÞ
+BˆÂˆYˆ
+H\ÝÙÜ˜[VÞJBˆ\ÝÙÜ˜[WÛ[™VÞWVÞHH	Ê‰ÎÂˆBˆBˆÝX›HÛÝ[Ü\—ÜÝ\ˆHX^Øš[—ØÛÝ[È
+ÝX›JZ\ÝÙÜ˜[WÚZYÚÂˆYˆ
+ÛÝ[Ü\—ÜÝ\ˆJBˆÛÝ[Ü\—ÜÝ\ˆHNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+BˆŠ—š[ˆÚ^™NˆŠHš[—ÜÚ^™BˆŠ—“Ý]]È\ˆ
+ŽˆŠHÛÝ[Ü\—ÜÝ\ŽÂˆÜÝš[™ÜÝ™X[H\ÝÙÜ˜[WÜÝŽÂˆ\ÝÙÜ˜[WÜÝˆŠ˜ÛÝ[ˆ—ˆŠNÂˆ›Üˆ
+Ú^™WÝHH\ÝÙÜ˜[WÚZYÚÈHˆÈK^JBˆ\ÝÙÜ˜[WÜÝˆŠˆŠH\ÝÙÜ˜[WÛ[™VÞHHWHŠŸˆŠNÂˆ\ÝÙÜ˜[WÜÝ‚ˆŠˆ
+ÈŠHÝŽœÝš[™Ê\ÝÙÜ˜[WÝÚY	ËIÊHŠŠËKOˆ›ØÚÈZYÚˆŠBˆŠˆˆŠHÝŽœÝš[™Ê\ÝÙÜ˜[WÝÚYH‹	È	ÊHŠ——ˆŠBˆŠˆŠHZ[—ÚZYÚÝŽœÝš[™Ê\ÝÙÜ˜[WÝÚYH	È	ÊHX^ÚZYÚÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H\ÝÙÜ˜[WÜÝ‹œÝŠ
+NÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žœ™\ØØ[—Ø›ØÚØÚZ[ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý™\ØØ[ˆŠNÂ‚ˆZ[ÝÝ\ÚZYÚHÂˆ™\Ù]\H™\Ù]Ý\HH™\Ù]ÛÙÂ‚ˆYˆ
+X\™Ü×Ë™[\J
+JBˆÂˆYˆ
+\™Ü×ÖÌHOHš\™ŠBˆÂˆ™\Ù]Ý\HH™\Ù]\™ÂˆBˆ[ÙHYˆ
+\™Ü×ÖÌHOHœÛÙŠBˆÂˆ™\Ù]Ý\HH™\Ù]ÛÙÂˆBˆ[ÙHYˆ
+\™Ü×ÖÌHOHšÙY\ÚÚHŠBˆÂˆ™\Ù]Ý\HH™\Ù]ÛÙÙY\ÒNÂˆBˆ[ÙBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔ‘TÐÐS—ÐÊNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+\™Ü×ËœÚ^™J
+HˆJBˆÂˆžBˆÂˆÝ\ÚZYÚH›ÛÜÝŽ›^XØ[ØØ\ÝZ[ÝŠ\™Ü×ÖÌWH
+NÂˆBˆØ]Ú
+ÛÛœÝ›ÛÜÝŽ˜˜YÛ^XØ[ØØ\Ý	ŠBˆÂˆÝ\ÚZYÚHÂˆBˆBˆB‚ˆYˆ
+™\Ù]Ý\HOH™\Ù]\™
+BˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•Ø\›š[™Îˆ\ÈÚ[ÜÙH[žH[™›Ü›X][ÛˆÚXÚØ[ˆ›Ý™H™XÛÝ™\™Yœ›ÛHH›ØÚØÚZ[‹ˆŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•\È[˜ÛY\È\Ý[˜][ÛˆY™\ÜÙ\ËÙXÜ™]Ù^\Ë›Ý\Ë]ÈŠNÂˆÝŽœÝš[™ÈÛÛ™š\›HH[œ]Û[™JŠ”™\ØØ[ˆ[ž]Ø^OÈŠKYJNÂˆYŠ\ÝŽ˜Ú[‹™[ÙŠ
+JBˆÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊÛÛ™š\›JJBˆ™]\›ˆYNÂˆBˆB‚ˆÛÛœÝZ[ÝØ[]Ùœ›ÛWÚZYÚHWÝØ[]O™Ù]Ü™Yœ™\ÚÙœ›ÛWØ›ØÚ×ÚZYÚ
+
+NÂˆYˆ
+Ý\ÚZYÚˆØ[]Ùœ›ÛWÚZYÚ
+BˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•Ø\›š[™Îˆ[Ý\ˆ™\ÝÜ™HZYÚ\ÈYÚ\ˆ[ˆØ[]™\ÝÜ™HZYÚˆŠHØ[]Ùœ›ÛWÚZYÚÂˆÝŽœÝš[™ÈÛÛ™š\›HH[œ]Û[™JŠ”™\ØØ[ˆ[ž]Ø^OÈŠKYJNÂˆYŠ\ÝŽ˜Ú[‹™[ÙŠ
+JBˆÂˆYˆ
+XÛÛ[X[™Û[™NŽš\×ÞY\ÊÛÛ™š\›JJBˆ™]\›ˆYNÂˆBˆB‚ˆWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™JYKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NÂˆÛÛœÝ\YNŽœØÛÜWÙÝX\™ØÛÜWÙ^]Ú[™\ŠÉ—J
+^ÛWÚ[—ÛX[X[Ü™Yœ™\ÚœÝÜ™J˜[ÙKÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+NßJNÂˆ™]\›ˆ™Yœ™\ÚÛXZ[ŠÝ\ÚZYÚ™\Ù]Ý\KYJNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]Ž˜ÚXÚ×Ù›Ü—ÛY\ÜØYÙ\Ê
+BžÂˆžBˆÂˆÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ™]×ÛY\ÜØYÙ\ÎÂˆ›ÛÛ™]×ÛY\ÜØYÙHHÙ]ÛY\ÜØYÙWÜÝÜ™J
+K˜ÚXÚ×Ù›Ü—ÛY\ÜØYÙ\ÊÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K™]×ÛY\ÜØYÙ\ÊNÂˆYˆ
+™]×ÛY\ÜØYÙJBˆÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÛXYÙ[KYJHŠ“STÈ™XÙZ]™Y™]ÈY\ÜØYÙHŠNÂˆ\ÝÛ[\×ÛY\ÜØYÙ\Ê™]×ÛY\ÜØYÙ\ÊNÂˆWØÛYØš[™\‹œš[Ü›Û\
+
+NÂˆBˆBˆØ]Ú
+‹‹ŠHßBŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]ŽØ[]ÚYWÝ™XY
+
+BžÂˆÛÛœÝ›ÛÜÝŽœÜÚ^Ý[YNŽœ[YHÝ\Ý[YHH›ÛÜÝŽœÜÚ^Ý[YNŽ›ZXÜ›ÜÙX×ØÛØÚÎŽ[š]™\œØ[Ý[YJ
+NÂˆÚ[H
+YJBˆÂˆ›ÛÜÝŽ[š\]YWÛØÚÏ›ÛÜÝŽ›]]^ˆØÚÊWÚYWÛ]]^
+NÂˆYˆ
+[WÚYWÜ[‹›ØY
+ÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+JBˆœ™XZÎÂ‚ˆËÈYˆ[›Ý\ˆ™XYØ\È\ÞH
+YKH›Ü™YÜ›Ý[™™Yœ™\Ú™XY
+KÙIÛ[™\\™H]ˆËÈÛÛYH˜[™ÛH[YH]	ÜÈ›ÝÚ]ÙHÛ\›Ü‹ÛÈÙHÚÝ[›ÝØ[™Yœ™\Ú›ÝÂˆËÈÜˆÙIÛ™HXZÚ[™È]˜XÝ›ÝYÚ[Z[™ÂˆÛÛœÝ›ÛÜÝŽœÜÚ^Ý[YNŽœ[YH›ÝÌH›ÛÜÝŽœÜÚ^Ý[YNŽ›ZXÜ›ÜÙX×ØÛØÚÎŽ[š]™\œØ[Ý[YJ
+NÂˆÛÛœÝZ[ÝØXÝX[H
+›ÝÌHÝ\Ý[YJKÝ[ÛZXÜ›ÜÙXÛÛ™Ê
+H	HLÂˆÚY™YˆÕÒSŒÌ‚ˆÝ]XÈÛÛœÝZ[Ý™\ÚÛHLÂˆÙ[ÙBˆÝ]XÈÛÛœÝZ[Ý™\ÚÛHŒÂˆÙ[™Y‚ˆYˆ
+ØXÝX[™\ÚÛ
+HËÈYˆ\ÜÈ[ˆH™\ÚÛ‹‹ˆÛÝ[H™\žHÛÝÈXXÚ[™H[Ø^\ÈZ\ÜÈ]ÂˆÂˆÚY›™YˆÕÒSŒÌ‚ˆWÚ[˜XÝ]š]WØÚXÚÙ\‹™×ØØ[
+›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž˜ÚXÚ×Ú[˜XÝ]š]K\ÊJNÂˆÙ[™Y‚ˆWÜ™Yœ™\ÚØÚXÚÙ\‹™×ØØ[
+›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž˜ÚXÚ×Ü™Yœ™\Ú\ÊJNÂˆWÛ[\×ØÚXÚÙ\‹™×ØØ[
+›ÛÜÝŽ˜š[™
+	œÚ[\WÝØ[]Ž˜ÚXÚ×Û[\Ë\ÊJNÂ‚ˆYˆ
+[WÚYWÜ[‹›ØY
+ÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+JBˆœ™XZÎÂˆB‚ˆËÈZ[H›ÜˆH™^][\HÙˆHÙXÛÛ™ˆÛÛœÝ›ÛÜÝŽœÜÚ^Ý[YNŽœ[YH›ÝÈH›ÛÜÝŽœÜÚ^Ý[YNŽ›ZXÜ›ÜÙX×ØÛØÚÎŽ[š]™\œØ[Ý[YJ
+NÂˆÛÛœÝ]]ÈH
+›ÝÈHÝ\Ý[YJKÝ[ÛZXÜ›ÜÙXÛÛ™Ê
+NÂˆÛÛœÝ]]ÈØZ]HLH	HLÂˆWÚYWØÛÛ™ØZ]Ù›ÜŠØÚË›ÛÜÝŽ˜Ú›Û›ÎŽ›ZXÜ›ÜÙXÛÛ™ÊØZ]
+JNÂˆBŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜ÚXÚ×Ú[˜XÝ]š]J
+BžÂˆËÈ[˜XÝ]š]HØÚÂˆYˆ
+[WÛØÚÙY	‰ˆ[WÚ[—ØÛÛ[X[™
+BˆÂˆÛÛœÝZ[Ì—ÝÙXÛÛ™ÈHWÝØ[]Oš[˜XÝ]š]WÛØÚ×Ý[Y[Ý]
+
+NÂˆYˆ
+ÙXÛÛ™Èˆ	‰ˆ[YJ•S
+HHWÛ\ÝØXÝ]š]WÝ[YHˆÙXÛÛ™ÊBˆÂˆWÛØÚÙYHYNÂˆWØÛYØš[™\‹˜Ø[˜Ù[Ú[œ]
+
+NÂˆBˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜ÚXÚ×Ü™Yœ™\Ú
+
+BžÂˆËÈ]]È™Yœ™\ÚˆYˆ
+WØ]]×Ü™Yœ™\ÚÙ[˜X›Y
+BˆÂˆWØ]]×Ü™Yœ™\ÚÜ™Yœ™\Ú[™ÈHYNÂˆžBˆÂˆZ[Ý™]ÚYØ›ØÚÜÎÂˆ›ÛÛ™XÙZ]™YÛ[Û™^NÂˆYˆ
+žWØÛÛ›™XÝÝ×ÙY[[ÛŠYJJBˆWÝØ[]Oœ™Yœ™\Ú
+WÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+K™]ÚYØ›ØÚÜË™XÙZ]™YÛ[Û™^K˜[ÙJNÈËÈÛ‰ÝÚXÚÈHÛÛ[ˆ˜XÚÙÜ›Ý[™[ÙBˆBˆØ]Ú
+‹‹ŠHßBˆWØ]]×Ü™Yœ™\ÚÜ™Yœ™\Ú[™ÈH˜[ÙNÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜ÚXÚ×Û[\Ê
+BžÂˆËÈÚXÚÈ›Üˆ™]ÈSTÈY\ÜØYÙ\ÎÂˆËÈ›ÜˆÚ[\XÚ]H]]ÈY\ÜØYÙHÚXÚÈ\ÈSÓÈÛÛ›ÛYžH›WØ]]×Ü™Yœ™\ÚÙ[˜X›Yˆ[™\È›ÂˆËÈÙ\\˜]H™XYZ]\ŽÈ™XYÞ[˜Ú[™È\ÈšXÚÞH[›ÝYÚÚ]Û›H\ÈÛ™HYH™XY\™BˆYˆ
+WØ]]×Ü™Yœ™\ÚÙ[˜X›Y	‰ˆÙ]ÛY\ÜØYÙWÜÝÜ™J
+K™Ù]ØXÝ]™J
+JBˆÂˆÚXÚ×Ù›Ü—ÛY\ÜØYÙ\Ê
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKBœÝŽœÝš[™ÈÚ[\WÝØ[]Ž™Ù]Ü›Û\
+
+HÛÛœÝžÂˆYˆ
+WÛØÚÙY
+Bˆ™]\›ˆÝŽœÝš[™Ê–ÈŠH
+ÈŠ›ØÚÙYYHÈ[˜XÝ]š]HŠH
+È—HŽÂˆÝŽœÝš[™ÈY—ÜÝ\HWÝØ[]O™Ù]ÜÝX˜Y™\Ü×Ø\×ÜÝŠÛWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[JKœÝXœÝŠŠNÂˆÝŽœÝš[™È›Û\HÝŽœÝš[™Ê–ÈŠH
+ÈŠØ[]ŠH
+Èˆˆ
+ÈY—ÜÝ\ÂˆYˆ
+[WÝØ[]O˜ÚXÚ×ØÛÛ›™XÝ[ÛŠ•S
+JBˆ›Û\
+ÏHŠˆ
+›ÈY[[ÛŠHŠNÂˆ[ÙHYˆ
+[WÝØ[]Oš\×ÜÞ[˜ÙY
+
+JBˆ›Û\
+ÏHŠˆ
+Ý]ÙˆÞ[˜ÊHŠNÂˆ›Û\
+ÏH—NˆŽÂˆ™]\›ˆ›Û\ÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žœ[Š
+BžÂˆËÈÚXÚÈ[™\Ü^HØ\›š[™Ë]ÛÈÛˆ[ž]Ø^BˆžWØÛÛ›™XÝÝ×ÙY[[ÛŠ
+NÂ‚ˆ™Yœ™\ÚÛXZ[Š™\Ù]›Û™KYJNÂ‚ˆWØ]]×Ü™Yœ™\ÚÙ[˜X›YH[WÝØ[]Oš\×ÛÙ™›[™J
+H	‰ˆWÝØ[]O˜]]×Ü™Yœ™\Ú
+
+NÂˆWÚYWÝ™XYH›ÛÜÝŽ™XY
+É—^ÝØ[]ÚYWÝ™XY
+
+NßJNÂ‚ˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÙÜ™Y[‹˜[ÙJH˜XÚÙÜ›Ý[™™Yœ™\Ú™XYÝ\YŽÂˆ™]\›ˆWØÛYØš[™\‹œ[—Ú[™[™ÊÝ\×J
+^Ü™]\›ˆÙ]Ü›Û\
+
+NßKˆŠNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]ŽœÝÜ
+
+BžÂˆWØÛYØš[™\‹œÝÜÚ[™[™Ê
+NÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜XØÛÝ[
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆËÈ\ØYÙN‚ˆËÈXØÛÝ[ˆËÈXØÛÝ[™]ÈX™[^Ú]Ú]HÜXÙ\È[ÝÙY‚ˆËÈXØÛÝ[ÝÚ]Ú[™^‚ˆËÈXØÛÝ[X™[[™^ˆX™[^Ú]Ú]HÜXÙ\È[ÝÙY‚ˆËÈXØÛÝ[YÈY×Û˜[YOˆXØÛÝ[Ú[™^ÌOˆÏXØÛÝ[Ú[™^Ìˆ‹‹—BˆËÈXØÛÝ[[YÈXØÛÝ[Ú[™^ÌOˆÏXØÛÝ[Ú[™^Ìˆ‹‹—BˆËÈXØÛÝ[Y×Ù\ØÜš\[ÛˆY×Û˜[YOˆ\ØÜš\[Û‚‚ˆYˆ
+\™ÜË™[\J
+JBˆÂˆËÈš[[H^\Ý[™ÈXØÛÝ[ÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆš[ØXØÛÝ[Ê
+NÂˆ™]\›ˆYNÂˆB‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™ÜÎÂˆÝŽœÝš[™ÈÛÛ[X[™HØØ[Ø\™ÜÖÌNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆYˆ
+ÛÛ[X[™OH›™]ÈŠBˆÂˆËÈÜ™X]HH™]ÈXØÛÝ[[™ÝÚ]ÚÈ]ˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÜ™X]H™]ÈXØÛÝ[ŠNÂˆÝŽœÝš[™ÈX™[H›ÛÜÝŽš›Ú[ŠØØ[Ø\™ÜËˆŠNÂˆYˆ
+X™[™[\J
+JBˆX™[HŠŠ[]YXØÛÝ[
+HŠNÂˆWÝØ[]O˜YÜÝX˜Y™\Ü×ØXØÛÝ[
+X™[
+NÂˆWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[HWÝØ[]O™Ù]Û[WÜÝX˜Y™\Ü×ØXØÛÝ[Ê
+HHNÂˆËÈ\]WÜ›Û\
+
+NÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆš[ØXØÛÝ[Ê
+NÂˆBˆ[ÙHYˆ
+ÛÛ[X[™OHœÝÚ]Úˆ	‰ˆØØ[Ø\™ÜËœÚ^™J
+HOHJBˆÂˆËÈÝÚ]ÚÈHÜXÚYšYYXØÛÝ[ˆZ[Ì—Ý[™^ÛXZ›ÜŽÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê[™^ÛXZ›Ü‹ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆYˆ
+[™^ÛXZ›ÜˆHWÝØ[]O™Ù]Û[WÜÝX˜Y™\Ü×ØXØÛÝ[Ê
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÜXÚYžH[ˆ[™^™]ÙY[ˆ[™ŠH
+WÝØ[]O™Ù]Û[WÜÝX˜Y™\Ü×ØXØÛÝ[Ê
+HHJNÂˆ™]\›ˆYNÂˆBˆWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[H[™^ÛXZ›ÜŽÂˆËÈ\]WÜ›Û\
+
+NÂˆÚÝ×Ø˜[[˜ÙJ
+NÂˆBˆ[ÙHYˆ
+ÛÛ[X[™OH›X™[ˆ	‰ˆØØ[Ø\™ÜËœÚ^™J
+HHJBˆÂˆËÈÙ]X™[ÙˆHÜXÚYšYYXØÛÝ[ˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý[ÙYžHXØÛÝ[ŠNÂˆZ[Ì—Ý[™^ÛXZ›ÜŽÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê[™^ÛXZ›Ü‹ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆÝŽœÝš[™ÈX™[H›ÛÜÝŽš›Ú[ŠØØ[Ø\™ÜËˆŠNÂˆžBˆÂˆWÝØ[]OœÙ]ÜÝX˜Y™\Ü×ÛX™[
+Ú[™^ÛXZ›Ü‹KX™[
+NÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆš[ØXØÛÝ[Ê
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆBˆ[ÙHYˆ
+ÛÛ[X[™OHYÈˆ	‰ˆØØ[Ø\™ÜËœÚ^™J
+HHŠBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý[ÙYžHXØÛÝ[ŠNÂˆÛÛœÝÝŽœÝš[™ÈYÈHØØ[Ø\™ÜÖÌNÂˆÝŽœÙ]Z[Ì—ÝˆXØÛÝ[Ú[™XÙ\ÎÂˆ›Üˆ
+Ú^™WÝHHNÈHØØ[Ø\™ÜËœÚ^™J
+NÈ
+ÊÚJBˆÂˆZ[Ì—ÝXØÛÝ[Ú[™^ÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊXØÛÝ[Ú[™^ØØ[Ø\™ÜÖÚWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÚWNÂˆ™]\›ˆYNÂˆBˆXØÛÝ[Ú[™XÙ\Ëš[œÙ\
+XØÛÝ[Ú[™^
+NÂˆBˆžBˆÂˆWÝØ[]OœÙ]ØXØÛÝ[ÝYÊXØÛÝ[Ú[™XÙ\ËYÊNÂˆš[ØXØÛÝ[ÊYÊNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆBˆ[ÙHYˆ
+ÛÛ[X[™OH[YÈˆ	‰ˆØØ[Ø\™ÜËœÚ^™J
+HHJBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý[ÙYžHXØÛÝ[ŠNÂˆÝŽœÙ]Z[Ì—ÝˆXØÛÝ[Ú[™XÙ\ÎÂˆ›Üˆ
+Ú^™WÝHHÈHØØ[Ø\™ÜËœÚ^™J
+NÈ
+ÊÚJBˆÂˆZ[Ì—ÝXØÛÝ[Ú[™^ÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊXØÛÝ[Ú[™^ØØ[Ø\™ÜÖÚWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÚWNÂˆ™]\›ˆYNÂˆBˆXØÛÝ[Ú[™XÙ\Ëš[œÙ\
+XØÛÝ[Ú[™^
+NÂˆBˆžBˆÂˆWÝØ[]OœÙ]ØXØÛÝ[ÝYÊXØÛÝ[Ú[™XÙ\ËˆŠNÂˆš[ØXØÛÝ[Ê
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆBˆ[ÙHYˆ
+ÛÛ[X[™OHY×Ù\ØÜš\[Ûˆˆ	‰ˆØØ[Ø\™ÜËœÚ^™J
+HHJBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý[ÙYžHXØÛÝ[ŠNÂˆÛÛœÝÝŽœÝš[™ÈYÈHØØ[Ø\™ÜÖÌNÂˆÝŽœÝš[™È\ØÜš\[ÛŽÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HˆJBˆÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆ\ØÜš\[ÛˆH›ÛÜÝŽš›Ú[ŠØØ[Ø\™ÜËˆŠNÂˆBˆžBˆÂˆWÝØ[]OœÙ]ØXØÛÝ[ÝY×Ù\ØÜš\[ÛŠYË\ØÜš\[ÛŠNÂˆš[ØXØÛÝ[ÊYÊNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HKÚ]
+
+NÂˆBˆBˆ[ÙBˆÂˆ’S•ÕTÐQÑJTÐQÑWÐPÐÓÕS•
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]Žœš[ØXØÛÝ[Ê
+BžÂˆÛÛœÝÝŽœZ\ÝŽ›X\ÝŽœÝš[™ËÝŽœÝš[™Ï‹ÝŽ™XÝÜÝŽœÝš[™Ï‰ˆXØÛÝ[ÝYÜÈHWÝØ[]O™Ù]ØXØÛÝ[ÝYÜÊ
+NÂˆÚ^™WÝ[WÝ[YÙÙYØXØÛÝ[ÈHWÝØ[]O™Ù]Û[WÜÝX˜Y™\Ü×ØXØÛÝ[Ê
+NÂˆ›Üˆ
+ÛÛœÝÝŽœZ\ÛÛœÝÝŽœÝš[™ËÝŽœÝš[™Ï‰ˆˆXØÛÝ[ÝYÜË™š\œÝ
+BˆÂˆÛÛœÝÝŽœÝš[™ÉˆYÈH™š\œÝÂˆš[ØXØÛÝ[ÊYÊNÂˆ[WÝ[YÙÙYØXØÛÝ[ÈOHÝŽ˜ÛÝ[
+XØÛÝ[ÝYÜËœÙXÛÛ™˜™YÚ[Š
+KXØÛÝ[ÝYÜËœÙXÛÛ™™[™
+
+KYÊNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HˆŽÂˆB‚ˆYˆ
+[WÝ[YÙÙYØXØÛÝ[Èˆ
+Bˆš[ØXØÛÝ[ÊˆŠNÂ‚ˆYˆ
+[WÝ[YÙÙYØXØÛÝ[ÈWÝØ[]O™Ù]Û[WÜÝX˜Y™\Ü×ØXØÛÝ[Ê
+JBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ—‘Ü˜[™Ý[—ˆ˜[[˜ÙNˆŠHš[Û[Û™^JWÝØ[]O˜˜[[˜ÙWØ[
+˜[ÙJJHŠ‹[›ØÚÙY˜[[˜ÙNˆŠHš[Û[Û™^JWÝØ[]O[›ØÚÙYØ˜[[˜ÙWØ[
+˜[ÙJJNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]Žœš[ØXØÛÝ[ÊÛÛœÝÝŽœÝš[™ÉˆYÊBžÂˆÛÛœÝÝŽœZ\ÝŽ›X\ÝŽœÝš[™ËÝŽœÝš[™Ï‹ÝŽ™XÝÜÝŽœÝš[™Ï‰ˆXØÛÝ[ÝYÜÈHWÝØ[]O™Ù]ØXØÛÝ[ÝYÜÊ
+NÂˆYˆ
+YË™[\J
+JBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•[YÙÙYXØÛÝ[ÎˆŠNÂˆBˆ[ÙBˆÂˆYˆ
+XØÛÝ[ÝYÜË™š\œÝ˜ÛÝ[
+YÊHOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š•YÈ	\È\È[œ™YÚ\Ý\™YˆŠJH	HYÎÂˆ™]\›ŽÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠXØÛÝ[ÈÚ]YÎˆŠHYÎÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•YÉÜÈ\ØÜš\[ÛŽˆŠHXØÛÝ[ÝYÜË™š\œÝ™š[™
+YÊKOœÙXÛÛ™ÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+ˆ	LM\È	LŒ\È	LŒ\È	LŒ\ÈŠH	HŠXØÛÝ[ŠH	HŠ˜[[˜ÙHŠH	HŠ•[›ØÚÙY˜[[˜ÙHŠH	HŠ“X™[ŠNÂˆZ[ÝÝ[Ø˜[[˜ÙHHÝ[Ý[›ØÚÙYØ˜[[˜ÙHHÂˆ›Üˆ
+Z[Ì—ÝXØÛÝ[Ú[™^HÈXØÛÝ[Ú[™^WÝØ[]O™Ù]Û[WÜÝX˜Y™\Ü×ØXØÛÝ[Ê
+NÈ
+ÊØXØÛÝ[Ú[™^
+BˆÂˆYˆ
+XØÛÝ[ÝYÜËœÙXÛÛ™ØXØÛÝ[Ú[™^HOHYÊBˆÛÛ[YNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Šˆ	XÉNH	MœÈ	LŒ\È	LŒ\È	LŒ\ÈŠJBˆ	H
+WØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[OHXØÛÝ[Ú[™^È	Ê‰Èˆ	È	ÊBˆ	HXØÛÝ[Ú[™^ˆ	HWÝØ[]O™Ù]ÜÝX˜Y™\Ü×Ø\×ÜÝŠØXØÛÝ[Ú[™^JKœÝXœÝŠŠBˆ	Hš[Û[Û™^JWÝØ[]O˜˜[[˜ÙJXØÛÝ[Ú[™^˜[ÙJJBˆ	Hš[Û[Û™^JWÝØ[]O[›ØÚÙYØ˜[[˜ÙJXØÛÝ[Ú[™^˜[ÙJJBˆ	HWÝØ[]O™Ù]ÜÝX˜Y™\Ü×ÛX™[
+ØXØÛÝ[Ú[™^JNÂˆÝ[Ø˜[[˜ÙH
+ÏHWÝØ[]O˜˜[[˜ÙJXØÛÝ[Ú[™^˜[ÙJNÂˆÝ[Ý[›ØÚÙYØ˜[[˜ÙH
+ÏHWÝØ[]O[›ØÚÙYØ˜[[˜ÙJXØÛÝ[Ú[™^˜[ÙJNÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ‹KKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKHŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š‰LM\È	LŒ\È	LŒ\ÈŠJH	H•Ý[ˆ	Hš[Û[Û™^JÝ[Ø˜[[˜ÙJH	Hš[Û[Û™^JÝ[Ý[›ØÚÙYØ˜[[˜ÙJNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žœš[ØY™\ÜÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆËÈ\ØYÙN‚ˆËÈY™\ÜÂˆËÈY™\ÜÈ™]ÈX™[^Ú]Ú]HÜXÙ\È[ÝÙY‚ˆËÈY™\ÜÈ[ˆËÈY™\ÜÈ[™^ÛZ[ˆÏ[™^ÛX^—BˆËÈY™\ÜÈX™[[™^ˆX™[^Ú]Ú]HÜXÙ\È[ÝÙY‚ˆËÈY™\ÜÈ]šXÙHÏ[™^—B‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™ÜÎÂˆÛÛÎŽØ[]ŽŽ˜[œÙ™\—ØÛÛZ[™\ˆ˜[œÙ™\œÎÂˆWÝØ[]O™Ù]Ý˜[œÙ™\œÊ˜[œÙ™\œÊNÂ‚ˆ]]Èš[ØY™\Ü×ÜÝXˆHÝ\Ë	˜[œÙ™\œ×JZ[Ì—Ý[™^
+BˆÂˆ›ÛÛ\ÙYHÝŽ™š[™ÚYŠˆ˜[œÙ™\œË˜™YÚ[Š
+K˜[œÙ™\œË™[™
+
+KˆÝ\Ë	š[™^JÛÛœÝÛÛÎŽØ[]ŽŽ˜[œÙ™\—Ù]Z[Éˆ
+HÂˆ™]\›ˆ›WÜÝX˜Y—Ú[™^OHÜž\Û›ÝNŽœÝX˜Y™\Ü×Ú[™^ÈWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[[™^NÂˆJHOH˜[œÙ™\œË™[™
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H[™^ˆˆWÝØ[]O™Ù]ÜÝX˜Y™\Ü×Ø\×ÜÝŠÛWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[[™^JHˆˆ
+[™^OHÈŠ”š[X\žHY™\ÜÈŠHˆWÝØ[]O™Ù]ÜÝX˜Y™\Ü×ÛX™[
+ÛWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[[™^JJHˆˆ
+\ÙYÈŠŠ\ÙY
+HŠHˆˆŠNÂˆNÂ‚ˆZ[Ì—Ý[™^HÂˆYˆ
+ØØ[Ø\™ÜË™[\J
+JBˆÂˆš[ØY™\Ü×ÜÝXŠ[™^
+NÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HOHH	‰ˆØØ[Ø\™ÜÖÌHOH˜[ŠBˆÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆ›Üˆ
+È[™^WÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+NÈ
+ÊÚ[™^
+Bˆš[ØY™\Ü×ÜÝXŠ[™^
+NÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH›™]ÈŠBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝYY™\ÜÈŠNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆÝŽœÝš[™ÈX™[ÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ
+BˆX™[H›ÛÜÝŽš›Ú[ŠØØ[Ø\™ÜËˆŠNÂˆYˆ
+X™[™[\J
+JBˆX™[HŠŠ[]YY™\ÜÊHŠNÂˆWÝØ[]O˜YÜÝX˜Y™\ÜÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[X™[
+NÂˆš[ØY™\Ü×ÜÝXŠWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+HHJNÂˆWÝØ[]O™]šXÙWÜÚÝ×ØY™\ÜÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[WÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+HHK›ÛÜÝŽ››Û™JNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH›[™]ÈŠBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝYY™\ÜÙ\ÈŠNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘^XÝY^XÝHÛ™H\™Ý[Y[›ÜˆH[[Ý[Ùˆ™]ÈY™\ÜÙ\ÈŠNÂˆ™]\›ˆYNÂˆBˆZ[Ì—ÝŽÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê‹ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHH[[Ý[Ùˆ™]ÈY™\ÜÙ\ÎˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆYˆ
+ˆˆPVÓS‘U×ÐQ‘TÔÑTÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠH[[Ý[Ùˆ™]ÈY™\ÜÙ\È]\Ý™HÝÙ\ˆÜˆ\]X[ÈŠHPVÓS‘U×ÐQ‘TÔÑTÎÂˆ™]\›ˆYNÂˆBˆ›Üˆ
+Z[Ì—ÝHHÈHŽÈ
+ÊÚJBˆÂˆWÝØ[]O˜YÜÝX˜Y™\ÜÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[ŠŠ[]YY™\ÜÊHŠJNÂˆš[ØY™\Ü×ÜÝXŠWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+HHJNÂˆBˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH›Û™K[Ù™ˆŠBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝYY™\ÜÈŠNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆÝŽœÝš[™ÈX™[ÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HOHŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘^XÝY^XÝHÛÈ\™Ý[Y[È›Üˆ[™^ŠNÂˆ™]\›ˆYNÂˆBˆZ[Ì—ÝXZ›Ü‹Z[›ÜŽÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊXZ›Ü‹ØØ[Ø\™ÜÖÌJHY\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™ÊZ[›Ü‹ØØ[Ø\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÌHˆˆØØ[Ø\™ÜÖÌWNÂˆ™]\›ˆYNÂˆBˆWÝØ[]O˜Ü™X]WÛÛ™WÛÙ™—ÜÝX˜Y™\ÜÊÛXZ›Ü‹Z[›ÜŸJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+ŠY™\ÜÈ]	]H	]Nˆ	\ÈŠJH	HXZ›Üˆ	HZ[›Üˆ	HWÝØ[]O™Ù]ÜÝX˜Y™\Ü×Ø\×ÜÝŠÛXZ›Ü‹Z[›ÜŸJNÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HHˆ	‰ˆØØ[Ø\™ÜÖÌHOH›X™[ŠBˆÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý[ÙYžHY™\ÜÈŠNÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê[™^ØØ[Ø\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÌWNÂˆ™]\›ˆYNÂˆBˆYˆ
+[™^HWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠœÜXÚYžH[ˆ[™^™]ÙY[ˆ[™ŠH
+WÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+HHJNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆÝŽœÝš[™ÈX™[H›ÛÜÝŽš›Ú[ŠØØ[Ø\™ÜËˆŠNÂˆWÝØ[]OœÙ]ÜÝX˜Y™\Ü×ÛX™[
+ÛWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[[™^KX™[
+NÂˆš[ØY™\Ü×ÜÝXŠ[™^
+NÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HHˆ	‰ˆ\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê[™^ØØ[Ø\™ÜÖÌJJBˆÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆZ[Ì—Ý[™^ÛZ[ˆH[™^ÂˆZ[Ì—Ý[™^ÛX^H[™^ÛZ[ŽÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ
+BˆÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê[™^ÛX^ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆBˆYˆ
+[™^ÛX^[™^ÛZ[ŠBˆÝŽœÝØ\
+[™^ÛZ[‹[™^ÛX^
+NÂˆYˆ
+[™^ÛZ[ˆHWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[™^ÛZ[ˆ\È[™XYHÝ]Ùˆ›Ý[™ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+[™^ÛX^HWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+JBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ[™^ÛX^ˆ^ÙYYÈH›Ý[™ŠNÂˆ[™^ÛX^HWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+HHNÂˆBˆ›Üˆ
+[™^H[™^ÛZ[ŽÈ[™^H[™^ÛX^È
+ÊÚ[™^
+Bˆš[ØY™\Ü×ÜÝXŠ[™^
+NÂˆBˆ[ÙHYˆ
+ØØ[Ø\™ÜÖÌHOH™]šXÙHŠBˆÂˆ[™^HÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ
+BˆÂˆYˆ
+Y\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê[™^ØØ[Ø\™ÜÖÌJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ˆŠHØØ[Ø\™ÜÖÌNÂˆ™]\›ˆYNÂˆBˆYˆ
+[™^HWÝØ[]O™Ù]Û[WÜÝX˜Y™\ÜÙ\ÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ[™^ˆ\ÈÝ]Ùˆ›Ý[™ÈŠNÂˆ™]\›ˆYNÂˆBˆB‚ˆš[ØY™\Ü×ÜÝXŠ[™^
+NÂˆWÝØ[]O™]šXÙWÜÚÝ×ØY™\ÜÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[[™^›ÛÜÝŽ››Û™JNÂˆBˆ[ÙBˆÂˆ’S•ÕTÐQÑJTÐQÑWÐQ‘TÔÊNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜[œÜ\™[ÜWØY™\ÜÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HˆH
+X\™ÜË™[\J
+H	‰ˆ\™ÜÖÌHOH˜Ü™X]HŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆWØY™\ÜÈØÜ™X]WHŠNÂˆ™]\›ˆYNÂˆBˆžBˆÂˆYˆ
+X\™ÜË™[\J
+JBˆÂˆYˆ
+WÝØ[]Oš\×Ý˜[œÜ\™[ÜWØY™\ÜÊ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[][™XYH\ÈH˜[œÜ\™[HY™\ÜÈŠNÂˆ™]\›ˆYNÂˆBˆÛÛœÝÝŽœÝš[™ÈY™\ÜÈHWÝØ[]O˜Ü™X]WÝ˜[œÜ\™[ÜWØY™\ÜÊ
+NÂˆWÝØ[]OœÝÜ™J
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠÜ™X]Y[™[˜Üž\YH˜[œÜ\™[HÙ^H[ˆ\ÈØ[]š[KˆŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HY™\ÜÎÂˆBˆ[ÙBˆÂˆYˆ
+[WÝØ[]Oš\×Ý˜[œÜ\™[ÜWØY™\ÜÊ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›È˜[œÜ\™[HY™\ÜËˆ\ÙNˆWØY™\ÜÈÜ™X]HŠNÂˆ™]\›ˆYNÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HWÝØ[]O™Ù]Ý˜[œÜ\™[ÜWØY™\ÜÊ
+NÂˆBˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÞY[ÝËYJHˆŠ”’UPÖHÐT“’S‘Îˆ\È\È[ˆÜZ[ˆ˜[œÜ\™[Y™\ÜËˆ]ÈÜ[™™]™X[ÈH›ÝXÝYÝ]]ˆŠNÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Û‰ˆ\œ›ÜŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•˜[œÜ\™[HY™\ÜÈ\œ›ÜŽˆŠH\œ›Ü‹Ú]
+
+NÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜[œÜ\™[ÜWÜÝ]\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+X\™ÜË™[\J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆWÜÝ]\ÈŠNÂˆ™]\›ˆYNÂˆBˆÛÛœÝ]]È[[Ý[ÈHWÝØ[]O™Ù]Ý˜[œÜ\™[ÜWØ˜[[˜ÙJWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ•˜[œÜ\™[HÙ^NˆŠBˆ
+WÝØ[]O˜Ø[—ÜÚYÛ—Ý˜[œÜ\™[ÜJ
+HÈŠœ™XYHŠHˆŠ››ÝÜ™X]YÜˆ[˜]˜Z[X›HŠJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“YØXÞH[œÜ[˜[[˜ÙNˆŠHš[Û[Û™^J[[Ý[Ë›YØXÞJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”K\›ÝXÝY[œÜ[˜[[˜ÙNˆŠHš[Û[Û™^J[[Ý[Ëœ›ÝXÝYØ[[Ý[
+NÂˆYˆ
+[[Ý[Ë[˜Û\ÜÚYšYY
+Bˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•[˜Û\ÜÚYšYYŒÈ˜[[˜ÙH
+Ø[]]H™\]Z\™\È™]šY]ÊNˆŠBˆš[Û[Û™^J[[Ý[Ë[˜Û\ÜÚYšYY
+NÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÞY[ÝËYJHˆŠ’ŒMÈ\È[œØÚY[YˆZYÜ˜][Ûˆ[™›ÝXÝYÜ[™[™È™[XZ[ˆ\ØX›Y›Üˆ\Ù\œËˆ›ÝXÝYÜ[™È\™H˜[œÜ\™[›Ýš]˜]KˆŠNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žœš[Ú[YÜ˜]YØY™\ÜÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÜž\ÎŽš\Ú^[Y[ÚYÂˆ›ÛÛ\Ü^WÛÛ—Ù]šXÙHH˜[ÙNÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆØØ[Ø\™ÜÈH\™ÜÎÂ‚ˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+Hˆ	‰ˆØØ[Ø\™ÜÖÌHOH™]šXÙHŠBˆÂˆØØ[Ø\™ÜË™\˜\ÙJØØ[Ø\™ÜË˜™YÚ[Š
+JNÂˆ\Ü^WÛÛ—Ù]šXÙHHYNÂˆB‚ˆ]]È]šXÙWÜÚÝ×Ú[YÜ˜]YHÝ\Ë\Ü^WÛÛ—Ù]šXÙWJÜž\ÎŽš\Ú^[Y[ÚY
+BˆÂˆYˆ
+\Ü^WÛÛ—Ù]šXÙJBˆÂˆWÝØ[]O™]šXÙWÜÚÝ×ØY™\ÜÊWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[^[Y[ÚY
+NÂˆBˆNÂ‚ˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HˆJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÒS•QÔUQÐQ‘TÔÊNÂˆ™]\›ˆYNÂˆBˆYˆ
+ØØ[Ø\™ÜËœÚ^™J
+HOH
+BˆÂˆYˆ
+WØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[OH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[YÜ˜]YY™\ÜÙ\ÈØ[ˆÛ›H™HÜ™X]Y›ÜˆXØÛÝ[ŠNÂˆ™]\›ˆYNÂˆBˆ^[Y[ÚYHÜž\ÎŽœ˜[™Üž\ÎŽš\ÚŠ
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”˜[™ÛH^[Y[QˆŠH^[Y[ÚYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“X]Ú[™È[YÜ˜]YY™\ÜÎˆŠHWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÜX›X×Ú[YÜ˜]YØY™\Ü×ÜÝŠ^[Y[ÚYWÝØ[]O›™]\J
+JNÂˆ]šXÙWÜÚÝ×Ú[YÜ˜]Y
+^[Y[ÚY
+NÂˆ™]\›ˆYNÂˆBˆYŠÛÛÎŽØ[]ŽŽœ\œÙWÜÚÜÜ^[Y[ÚY
+ØØ[Ø\™ÜË˜˜XÚÊ
+K^[Y[ÚY
+JBˆÂˆYˆ
+WØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[OH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[YÜ˜]YY™\ÜÙ\ÈØ[ˆÛ›H™HÜ™X]Y›ÜˆXØÛÝ[ŠNÂˆ™]\›ˆYNÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÜX›X×Ú[YÜ˜]YØY™\Ü×ÜÝŠ^[Y[ÚYWÝØ[]O›™]\J
+JNÂˆ]šXÙWÜÚÝ×Ú[YÜ˜]Y
+^[Y[ÚY
+NÂˆ™]\›ˆYNÂˆBˆ[ÙHÂˆY™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠÙ]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝŠ[™›ËWÝØ[]O›™]\J
+KØØ[Ø\™ÜË˜˜XÚÊ
+JJBˆÂˆYˆ
+[™›Ëš\×Ü^[Y[ÚY
+BˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š”Ý[™\™Y™\ÜÎˆ	\Ë^[Y[Qˆ	\ÈŠJH	BˆÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K˜[ÙK[™›Ë˜Y™\ÜÊH	H\YNŽœÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+[™›Ëœ^[Y[ÚY
+NÂˆ]šXÙWÜÚÝ×Ú[YÜ˜]Y
+[™›Ëœ^[Y[ÚY
+NÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H
+[™›Ëš\×ÜÝX˜Y™\ÜÈÈŠ”ÝX˜Y™\ÜÎˆŠHˆŠ”Ý[™\™Y™\ÜÎˆŠJHÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K[™›Ëš\×ÜÝX˜Y™\ÜË[™›Ë˜Y™\ÜÊNÂˆBˆ™]\›ˆYNÂˆBˆBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH^[Y[QÜˆY™\ÜÈŠNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž˜Y™\Ü×Ø›ÛÚÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜËÊˆHÝŽ™XÝÜÝŽœÝš[™ÏŠ
+J‹ÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]Y™\ÜÈ›ÛÚÈŠNÂ‚ˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆBˆ[ÙHYˆ
+\™ÜËœÚ^™J
+HOHH
+\™ÜÖÌHOH˜Yˆ	‰ˆ\™ÜÖÌHOH™[]HŠJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÐQ‘TÔ×Ð“ÓÒÊNÂˆ™]\›ˆYNÂˆBˆ[ÙHYˆ
+\™ÜÖÌHOH˜YŠBˆÂˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠXÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+K\™ÜÖÌWKWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆYNÂˆBˆÚ^™WÝ\ØÜš\[Û—ÜÝ\HŽÂˆÝŽœÝš[™È\ØÜš\[ÛŽÂˆ›Üˆ
+Ú^™WÝHH\ØÜš\[Û—ÜÝ\ÈH\™ÜËœÚ^™J
+NÈ
+ÊÚJBˆÂˆYˆ
+Hˆ\ØÜš\[Û—ÜÝ\
+Bˆ\ØÜš\[Ûˆ
+ÏHˆŽÂˆ\ØÜš\[Ûˆ
+ÏH\™ÜÖÚWNÂˆBˆWÝØ[]O˜YØY™\Ü×Ø›ÛÚ×Ü›ÝÊ[™›Ë˜Y™\ÜË[™›Ëš\×Ü^[Y[ÚYÈ	š[™›Ëœ^[Y[ÚYˆ•S\ØÜš\[Û‹[™›Ëš\×ÜÝX˜Y™\ÜÊNÂˆBˆ[ÙBˆÂˆÚ^™WÝ›Ý×ÚYÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽ™Ù]Þ\WÙœ›ÛWÜÝš[™Ê›Ý×ÚY\™ÜÖÌWJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙH[™^ŠNÂˆ™]\›ˆYNÂˆBˆWÝØ[]O™[]WØY™\Ü×Ø›ÛÚ×Ü›ÝÊ›Ý×ÚY
+NÂˆBˆ]]ÈY™\Ü×Ø›ÛÚÈHWÝØ[]O™Ù]ØY™\Ü×Ø›ÛÚÊ
+NÂˆYˆ
+Y™\Ü×Ø›ÛÚË™[\J
+JBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠY™\ÜÈ›ÛÚÈ\È[\KˆŠNÂˆBˆ[ÙBˆÂˆ›Üˆ
+Ú^™WÝHHÈHY™\Ü×Ø›ÛÚËœÚ^™J
+NÈ
+ÊÚJHÂˆ]]Éˆ›ÝÈHY™\Ü×Ø›ÛÚÖÚWNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ’[™^ˆŠHNÂˆÝŽœÝš[™ÈY™\ÜÎÂˆYˆ
+›ÝË›WÚ\×Ü^[Y[ÚY
+BˆY™\ÜÈHÜž\Û›ÝNŽ™Ù]ØXØÛÝ[Ú[YÜ˜]YØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K›ÝË›WØY™\ÜË›ÝË›WÜ^[Y[ÚY
+NÂˆ[ÙBˆY™\ÜÈHÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K›ÝË›WÚ\×ÜÝX˜Y™\ÜË›ÝË›WØY™\ÜÊNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠY™\ÜÎˆŠHY™\ÜÎÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ‘\ØÜš\[ÛŽˆŠH›ÝË›WÙ\ØÜš\[Ûˆ—ˆŽÂˆBˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÙ]ÝÛ›ÝJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]›ÝHŠNÂ‚ˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÑUÕÓ“ÕJNÂˆ™]\›ˆYNÂˆB‚ˆÜž\Û›ÝNŽ˜›Ø™]HYÙ]NÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽœ\œÙWÚ^Ý—Ý×Øš[˜Y™Š\™ÜË™œ›Û
+
+KYÙ]JHYÙ]KœÚ^™J
+HOHÚ^™[ÙŠÜž\ÎŽš\Ú
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆBˆÜž\ÎŽš\ÚYH
+œ™Z[\œ™]ØØ\ÝÛÛœÝÜž\ÎŽš\Ú
+ŠYÙ]K™]J
+JNÂ‚ˆÝŽœÝš[™È›ÝHHˆŽÂˆ›Üˆ
+Ú^™WÝˆHNÈˆ\™ÜËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+ˆˆJBˆ›ÝH
+ÏHˆŽÂˆ›ÝH
+ÏH\™ÜÖÛ—NÂˆBˆWÝØ[]OœÙ]ÝÛ›ÝJY›ÝJNÂ‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™Ù]ÝÛ›ÝJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]›ÝHŠNÂ‚ˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÑÑUÕÓ“ÕJNÂˆ™]\›ˆYNÂˆB‚ˆÜž\Û›ÝNŽ˜›Ø™]HYÙ]NÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽœ\œÙWÚ^Ý—Ý×Øš[˜Y™Š\™ÜË™œ›Û
+
+KYÙ]JHYÙ]KœÚ^™J
+HOHÚ^™[ÙŠÜž\ÎŽš\Ú
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆBˆÜž\ÎŽš\ÚYH
+œ™Z[\œ™]ØØ\ÝÛÛœÝÜž\ÎŽš\Ú
+ŠYÙ]K™]J
+JNÂ‚ˆÝŽœÝš[™È›ÝHHWÝØ[]O™Ù]ÝÛ›ÝJY
+NÂˆYˆ
+›ÝK™[\J
+JBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H››È›ÝH›Ý[™ŽÂˆ[ÙBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H››ÝH›Ý[™ˆˆ›ÝNÂ‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÙ]Ù\ØÜš\[ÛŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]\ØÜš\[ÛˆŠNÂ‚ˆËÈ\™Ý[Y[È[ÝÙY›ÜˆÙ][™ÈH\ØÜš\[ÛˆÈ[\HÝš[™Â‚ˆÝŽœÝš[™È\ØÜš\[ÛˆHˆŽÂˆ›Üˆ
+Ú^™WÝˆHÈˆ\™ÜËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+ˆˆ
+Bˆ\ØÜš\[Ûˆ
+ÏHˆŽÂˆ\ØÜš\[Ûˆ
+ÏH\™ÜÖÛ—NÂˆBˆWÝØ[]OœÙ]Ù\ØÜš\[ÛŠ\ØÜš\[ÛŠNÂ‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™Ù]Ù\ØÜš\[ÛŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÙ]\ØÜš\[ÛˆŠNÂ‚ˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ’S•ÕTÐQÑJTÐQÑWÑÑUÑTÐÔ’TSÓŠNÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™È\ØÜš\[ÛˆHWÝØ[]O™Ù]Ù\ØÜš\[ÛŠ
+NÂˆYˆ
+\ØÜš\[Û‹™[\J
+JBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ››È\ØÜš\[Ûˆ›Ý[™ŠNÂˆ[ÙBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ™\ØÜš\[Ûˆ›Ý[™ˆŠH\ØÜš\[ÛŽÂ‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÝ]\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆZ[ÝØØ[ÚZYÚHWÝØ[]O™Ù]Ø›ØÚØÚZ[—ØÝ\œ™[ÚZYÚ
+
+NÂˆZ[Ì—Ý™\œÚ[ÛˆHÂˆ›ÛÛÜÛH˜[ÙNÂˆYˆ
+[WÝØ[]O˜ÚXÚ×ØÛÛ›™XÝ[ÛŠ	™\œÚ[Û‹	œÜÛ
+JBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H”™Yœ™\ÚYˆØØ[ÚZYÚ‹ÏË›ÈY[[ÛˆÛÛ›™XÝYŽÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™È\œŽÂˆZ[Ý˜×ÚZYÚHÙ]ÙY[[Û—Ø›ØÚØÚZ[—ÚZYÚ
+\œŠNÂˆYˆ
+\œ‹™[\J
+JBˆÂˆ›ÛÛÞ[˜ÙYHØØ[ÚZYÚOH˜×ÚZYÚÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H”™Yœ™\ÚYˆØØ[ÚZYÚ‹Èˆ˜×ÚZYÚ‹ˆ
+Þ[˜ÙYÈœÞ[˜ÙYˆˆœÞ[˜Ú[™ÈŠBˆ‹Y[[Ûˆ”ÈˆˆÙ]Ý™\œÚ[Û—ÜÝš[™Ê™\œÚ[ÛŠH‹ˆ
+ÜÛÈ”ÔÓˆˆ››ÈÔÓŠNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H”™Yœ™\ÚYˆØØ[ÚZYÚ‹ÏËY[[ÛˆÛÛ›™XÝ[Ûˆ\œ›ÜˆŽÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽØ[]Ú[™›ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÛÛœÝ][\ÚYÎŽ›][\ÚY×ØXØÛÝ[ÜÝ]\È\×ÜÝ]\ÞÛWÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+_NÂ‚ˆÝŽœÝš[™È\ØÜš\[ÛˆHWÝØ[]O™Ù]Ù\ØÜš\[ÛŠ
+NÂˆYˆ
+\ØÜš\[Û‹™[\J
+JBˆÂˆ\ØÜš\[ÛˆH›ÝÙ]ˆŽÈˆBˆY\ÜØYÙWÝÜš]\Š
+HŠ‘š[[˜[YNˆŠHWÝØ[]O™Ù]ÝØ[]Ùš[J
+NÂˆY\ÜØYÙWÝÜš]\Š
+HŠ‘\ØÜš\[ÛŽˆŠH\ØÜš\[ÛŽÂˆY\ÜØYÙWÝÜš]\Š
+HŠY™\ÜÎˆŠHWÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]ÜX›X×ØY™\Ü×ÜÝŠWÝØ[]O›™]\J
+JNÂˆÝŽœÝš[™È\NÂˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆ\HHŠ•Ø]ÚÛ›HŠNÂˆ[ÙHYˆ
+\×ÜÝ]\Ë›][\ÚY×Ú\×ØXÝ]™JBˆ\HH
+›ÛÜÝŽ™›Ü›X]
+Š‰]KÉ]H][\ÚYÉ\ÈŠJH	H\×ÜÝ]\Ë™\ÚÛ	H\×ÜÝ]\ËÝ[	H
+\×ÜÝ]\Ëš\×Ü™XYHÈˆˆˆˆ
+›ÝY]š[˜[^™Y
+HŠJKœÝŠ
+NÂˆ[ÙHYˆ
+WÝØ[]Oš\×Ø˜XÚÙÜ›Ý[™ÝØ[]
+
+JBˆ\HHŠ˜XÚÙÜ›Ý[™Ø[]ŠNÂˆ[ÙBˆ\HHŠ“›Ü›X[ŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•\NˆŠH\NÂˆY\ÜØYÙWÝÜš]\Š
+HŠ“™]ÛÜšÈ\NˆŠH
+ˆWÝØ[]O›™]\J
+HOHÜž\Û›ÝNŽ•TÕ‘UÈŠ•\Ý™]ŠH‚ˆWÝØ[]O›™]\J
+HOHÜž\Û›ÝNŽ”ÕQÑS‘UÈŠ”ÝYÙ[™]ŠHˆŠ“XZ[›™]ŠJNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÚYÛŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››ÝÚYÛˆŠNÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+\™ÜËœÚ^™J
+HOHH	‰ˆ\™ÜËœÚ^™J
+HOHˆ	‰ˆ\™ÜËœÚ^™J
+HOHÊBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÒQÓŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™Ø[››ÝÚYÛˆŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+WÝØ[]O™Ù]Û][\ÚY×ÜÝ]\Ê
+K›][\ÚY×Ú\×ØXÝ]™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ÈØ[]\È][\ÚYÈ[™Ø[››ÝÚYÛˆŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛÎŽØ[]ŽŽ›Y\ÜØYÙWÜÚYÛ˜]\™WÝ\WÝY\ÜØYÙWÜÚYÛ˜]\™WÝ\HHÛÛÎŽØ[]ŽŽœÚYÛ—ÝÚ]ÜÜ[™ÚÙ^NÂˆÝX˜Y™\Ü×Ú[™^[™^ÌNÂˆ›Üˆ
+[œÚYÛ™Y[YHÈY
+ÈH\™ÜËœÚ^™J
+NÈ
+ÊÚY
+BˆÂˆ[œÚYÛ™Y[KŽÂˆYˆ
+ÜØØ[™Š\™ÜÖÚYK˜×ÜÝŠ
+K‰]K	]H‹	˜K	˜ŠHOHŠBˆÂˆ[™^›XZ›ÜˆHNÂˆ[™^›Z[›ÜˆHŽÂˆBˆ[ÙHYˆ
+\™ÜÖÚYHOH‹K\Ü[™ŠBˆÂˆY\ÜØYÙWÜÚYÛ˜]\™WÝ\HHÛÛÎŽØ[]ŽŽœÚYÛ—ÝÚ]ÜÜ[™ÚÙ^NÂˆBˆ[ÙHYˆ
+\™ÜÖÚYHOH‹K]šY]ÈŠBˆÂˆY\ÜØYÙWÜÚYÛ˜]\™WÝ\HHÛÛÎŽØ[]ŽŽœÚYÛ—ÝÚ]ÝšY]×ÚÙ^NÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YÝX˜Y™\ÜÈ[™^›Ü›X][™›ÝHÚYÛ˜]\™H\NˆŠH\™ÜÖÚYNÂˆ™]\›ˆYNÂˆBˆB‚ˆÛÛœÝÝŽœÝš[™È	™š[[˜[YHH\™ÜË˜˜XÚÊ
+NÂˆÝŽœÝš[™È]NÂˆ›ÛÛˆHWÝØ[]O›ØYÙœ›ÛWÙš[Jš[[˜[YK]JNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™XYš[HŠHš[[˜[YNÂˆ™]\›ˆYNÂˆB‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆÝŽœÝš[™ÈÚYÛ˜]\™HHWÝØ[]OœÚYÛŠ]KY\ÜØYÙWÜÚYÛ˜]\™WÝ\K[™^
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÚYÛ˜]\™NÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™\šYžJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOHÊBˆÂˆ’S•ÕTÐQÑJTÐQÑWÕ‘T’Q–JNÂˆ™]\›ˆYNÂˆBˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂˆÝŽœÝš[™ÈY™\Ü×ÜÝš[™ÈH\™ÜÖÌWNÂˆÝŽœÝš[™ÈÚYÛ˜]\™OH\™ÜÖÌ—NÂ‚ˆÝŽœÝš[™È]NÂˆ›ÛÛˆHWÝØ[]O›ØYÙœ›ÛWÙš[Jš[[˜[YK]JNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™XYš[HŠHš[[˜[YNÂˆ™]\›ˆYNÂˆB‚ˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆYŠXÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+KY™\Ü×ÜÝš[™ËWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHY™\ÜÈŠNÂˆ™]\›ˆYNÂˆB‚ˆÛÛÎŽØ[]ŽŽ›Y\ÜØYÙWÜÚYÛ˜]\™WÜ™\Ý[Ý™\Ý[HWÝØ[]O™\šYžJ]K[™›Ë˜Y™\ÜËÚYÛ˜]\™JNÂˆYˆ
+\™\Ý[˜[Y
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜YÚYÛ˜]\™Hœ›ÛHŠHY™\Ü×ÜÝš[™ÎÂˆBˆ[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ‘ÛÛÙÚYÛ˜]\™Hœ›ÛHŠHY™\Ü×ÜÝš[™È
+™\Ý[›ÛÈˆ
+\Ú[™ÈÛÚYÛ˜]\™H[ÛÜš]JHˆˆˆŠHˆÚ]ˆ
+™\Ý[\HOHÛÛÎŽØ[]ŽŽœÚYÛ—ÝÚ]ÜÜ[™ÚÙ^HÈœÜ[™Ù^Hˆˆ™\Ý[\HOHÛÛÎŽØ[]ŽŽœÚYÛ—ÝÚ]ÝšY]×ÚÙ^HÈšY]ÈÙ^Hˆˆ[šÛ›ÝÛˆÙ^HÛÛXš[˜][Ûˆ
+Ý\ÜXÚ[Ý\ÊHŠNÂˆBˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™^ÜÚÙ^WÚ[XYÙ\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý^ÜÙ^H[XYÙ\ÈŠNÂˆ]]È\™ÜÈH\™Ü×ÎÂ‚ˆYˆ
+WÝØ[]OØ]ÚÛÛ›J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠØ[]\ÈØ]Ú[Û›H[™Ø[››Ý^ÜÙ^H[XYÙ\ÈŠNÂˆ™]\›ˆYNÂˆB‚ˆ›ÛÛ[H˜[ÙNÂˆYˆ
+\™ÜËœÚ^™J
+HHˆ	‰ˆ\™ÜÖÌHOH˜[ŠBˆÂˆ[HYNÂˆ\™ÜË™\˜\ÙJ\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÑVÔ•ÒÑVWÒSPQÑTÊNÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂˆYˆ
+WÝØ[]O˜ÛÛ™š\›WÙ^ÜÛÝ™\Üš]J
+H	‰ˆXÚXÚ×Ùš[WÛÝ™\Üš]Jš[[˜[YJJBˆ™]\›ˆYNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆYˆ
+[WÝØ[]O™^ÜÚÙ^WÚ[XYÙ\Êš[[˜[YK[
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØ]™Hš[HŠHš[[˜[YNÂˆ™]\›ˆYNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆÑ×ÑT”“ÔŠ‘\œ›Üˆ^Ü[™ÈÙ^H[XYÙ\ÎˆˆKÚ]
+
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H‘\œ›Üˆ^Ü[™ÈÙ^H[XYÙ\ÎˆˆKÚ]
+
+NÂˆ™]\›ˆYNÂˆB‚ˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”ÚYÛ™YÙ^H[XYÙ\È^ÜYÈŠHš[[˜[YNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žš[\ÜÚÙ^WÚ[XYÙ\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý[\ÜÙ^H[XYÙ\ÈŠNÂˆYˆ
+[WÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ\ÈÛÛ[X[™™\]Z\™\ÈH\ÝYY[[Û‹ˆ[˜X›HÚ]K]\ÝYYY[[ÛˆŠNÂˆ™]\›ˆYNÂˆB‚ˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÒSTÔ•ÒÑVWÒSPQÑTÊNÂˆ™]\›ˆYNÂˆBˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂ‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆžBˆÂˆZ[ÝÜ[H[œÜ[HÂˆZ[ÝZYÚHWÝØ[]Oš[\ÜÚÙ^WÚ[XYÙ\Êš[[˜[YKÜ[[œÜ[
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H”ÚYÛ™YÙ^H[XYÙ\È[\ÜYÈZYÚˆZYÚ‹‚ˆš[Û[Û™^JÜ[
+HˆÜ[ˆš[Û[Û™^J[œÜ[
+Hˆ[œÜ[ŽÈˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H‘˜Z[YÈ[\ÜÙ^H[XYÙ\ÎˆˆKÚ]
+
+NÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žš×ÚÙ^WÚ[XYÙ\×ÜÞ[˜ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+[WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™Û›HÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆYˆ
+[WÝØ[]O™Ù]ØXØÛÝ[
+
+K™Ù]Ù]šXÙJ
+Kš\×ÚÚWØÛÛÜÞ[˜Ê
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠšÈØ[]Ù\È›ÝÝ\ÜÛÛÒHÞ[˜ÈŠNÂˆ™]\›ˆYNÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆÙ^WÚ[XYÙ\×ÜÞ[˜×Ú[\›Š
+NÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]ŽšÙ^WÚ[XYÙ\×ÜÞ[˜×Ú[\›Š
+^ÂˆžBˆÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—ÝÚ]K˜[ÙJHŠ”X\ÙHÛÛ™š\›HHÙ^H[XYÙHÞ[˜ÈÛˆH]šXÙHŠNÂ‚ˆZ[ÝÜ[H[œÜ[HÂˆZ[ÝZYÚHWÝØ[]O˜ÛÛÚÙ^WÚ[XYÙWÜÞ[˜ÊÜ[[œÜ[
+NÂˆYˆ
+ZYÚˆ
+BˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ’Ù^H[XYÙ\ÈÞ[˜Ú›Ûš^™YÈZYÚŠHZYÚÂˆYˆ
+[WÝØ[]Oš\×Ý\ÝYÙY[[ÛŠ
+JBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ”[›š[™È[\ÝYY[[Û‹Ø[››Ý]\›Z[™HÚXÚ˜[œØXÝ[ÛˆÝ]]\ÈÜ[ˆ\ÙHH\ÝYY[[ÛˆÚ]K]\ÝYYY[[Ûˆ[™[ˆ™\ØØ[—ÜÜ[ŠNÂˆH[ÙBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+Hš[Û[Û™^JÜ[
+HŠˆÜ[ŠHš[Û[Û™^J[œÜ[
+HŠˆ[œÜ[ŠNÂˆBˆBˆ[ÙHÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ[\ÜÙ^H[XYÙ\ÈŠNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ[\ÜÙ^H[XYÙ\ÎˆŠHKÚ]
+
+NÂˆBŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žš×Ü™XÛÛ›™XÝ
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+[WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™Û›HÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆB‚ˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆžBˆÂˆ›ÛÛˆHWÝØ[]Oœ™XÛÛ›™XÝÙ]šXÙJ
+NÂˆYˆ
+\Š^Âˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ™XÛÛ›™XÝ]šXÙHŠNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈ™XÛÛ›™XÝ]šXÙNˆŠHŠKÚ]
+
+JNÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Ž™^ÜÛÝ]]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™Ü×ÊBžÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý^ÜÝ]]ÈŠNÂˆ]]È\™ÜÈH\™Ü×ÎÂ‚ˆ›ÛÛ[H˜[ÙNÂˆYˆ
+\™ÜËœÚ^™J
+HHˆ	‰ˆ\™ÜÖÌHOH˜[ŠBˆÂˆ[HYNÂˆ\™ÜË™\˜\ÙJ\™ÜË˜™YÚ[Š
+JNÂˆB‚ˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÑVÔ•ÓÕUUÊNÂˆ™]\›ˆYNÂˆB‚ˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂˆYˆ
+WÝØ[]O˜ÛÛ™š\›WÙ^ÜÛÝ™\Üš]J
+H	‰ˆXÚXÚ×Ùš[WÛÝ™\Üš]Jš[[˜[YJJBˆ™]\›ˆYNÂ‚ˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂ‚ˆžBˆÂˆÝŽœÝš[™È]HHWÝØ[]O™^ÜÛÝ]]×Ý×ÜÝŠ[
+NÂˆ›ÛÛˆHWÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YK]JNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈØ]™Hš[HŠHš[[˜[YNÂˆ™]\›ˆYNÂˆBˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆÑ×ÑT”“ÔŠ‘\œ›Üˆ^Ü[™ÈÝ]]ÎˆˆKÚ]
+
+JNÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H‘\œ›Üˆ^Ü[™ÈÝ]]ÎˆˆKÚ]
+
+NÂˆ™]\›ˆYNÂˆB‚ˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“Ý]]È^ÜYÈŠHš[[˜[YNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žš[\ÜÛÝ]]ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+WÝØ[]OšÙ^WÛÛ—Ù]šXÙJ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ˜ÛÛ[X[™›ÝÝ\ÜYžHÈØ[]ŠNÂˆ™]\›ˆYNÂˆBˆÒPÒ×ÒQ—ÐPÒÑÔ“ÕS‘ÔÖSÒS‘Ê˜Ø[››Ý[\ÜÝ]]ÈŠNÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÒSTÔ•ÓÕUUÊNÂˆ™]\›ˆYNÂˆBˆÝŽœÝš[™Èš[[˜[YHH\™ÜÖÌNÂ‚ˆÝŽœÝš[™È]NÂˆ›ÛÛˆHWÝØ[]O›ØYÙœ›ÛWÙš[Jš[[˜[YK]JNÂˆYˆ
+\ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ™XYš[HŠHš[[˜[YNÂˆ™]\›ˆYNÂˆB‚ˆžBˆÂˆÐÓÔQÕÐSUÕS“ÐÒÊ
+NÂˆÚ^™WÝ—ÛÝ]]ÈHWÝØ[]Oš[\ÜÛÝ]]×Ùœ›ÛWÜÝŠ]JNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ÛÜÝŽ›^XØ[ØØ\ÝÝŽœÝš[™ÏŠ—ÛÝ]]ÊHˆÝ]]È[\ÜYŽÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H‘˜Z[YÈ[\ÜÝ]]Èˆš[[˜[YHŽˆˆKÚ]
+
+NÂˆ™]\›ˆYNÂˆB‚ˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]ŽœÚÝ×Ý˜[œÙ™\ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ’S•ÕTÐQÑJTÐQÑWÔÒÕ×ÕS”Ñ‘TŠNÂˆ™]\›ˆYNÂˆB‚ˆÜž\Û›ÝNŽ˜›Ø™]HYÙ]NÂˆYŠY\YNŽœÝš[™×ÝÛÛÎŽœ\œÙWÚ^Ý—Ý×Øš[˜Y™Š\™ÜË™œ›Û
+
+KYÙ]JHYÙ]KœÚ^™J
+HOHÚ^™[ÙŠÜž\ÎŽš\Ú
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ™˜Z[YÈ\œÙHYŠNÂˆ™]\›ˆYNÂˆBˆÜž\ÎŽš\ÚYH
+œ™Z[\œ™]ØØ\ÝÛÛœÝÜž\ÎŽš\Ú
+ŠYÙ]K™]J
+JNÂ‚ˆÛÛœÝZ[Ý\ÝØ›ØÚ×ÚZYÚHWÝØ[]O™Ù]Ø›ØÚØÚZ[—ØÝ\œ™[ÚZYÚ
+
+NÂ‚ˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[Ïˆ^[Y[ÎÂˆWÝØ[]O™Ù]Ü^[Y[Ê^[Y[Ë
+Z[Ý
+KLKWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+NÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHH^[Y[Ë˜™YÚ[Š
+NÈHOH^[Y[Ë™[™
+
+NÈ
+ÊÚJHÂˆÛÛœÝÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[È	œHKOœÙXÛÛ™ÂˆYˆ
+›WÝÚ\ÚOHY
+HÂˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KO™š\œÝ
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H’[˜ÛÛZ[™È˜[œØXÝ[Ûˆ›Ý[™ŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HYˆˆYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H’ZYÚˆˆ›WØ›ØÚ×ÚZYÚÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H•[Y\Ý[\ˆˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+›WÝ[Y\Ý[\
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H[[Ý[ˆˆš[Û[Û™^J›WØ[[Ý[
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H”^[Y[Qˆˆ^[Y[ÚYÂˆYˆ
+›WÝ[›ØÚ×Ý[YHÔ–TÓ“ÕWÓPVÐ“ÐÒ×Ó•SP‘TŠBˆÂˆZ[ÝšHÝŽ›X^
+›WÝ[›ØÚ×Ý[YK›WØ›ØÚ×ÚZYÚ
+ÈÔ–TÓ“ÕWÑQUSÕÔÔS‘P“WÐQÑJNÂˆÛÛœÝZ[ÝÛÛ™š\›X][ÛœÈH\ÝØ›ØÚ×ÚZYÚˆ›WØ›ØÚ×ÚZYÚÈ\ÝØ›ØÚ×ÚZYÚH›WØ›ØÚ×ÚZYÚˆÂˆZ[Ý\ÝØ›ØÚ×Ü™]Ø\™HWÝØ[]O™Ù]Û\ÝØ›ØÚ×Ü™]Ø\™
+
+NÂˆZ[ÝÝYÙÙ\ÝYÝ™\ÚÛH\ÝØ›ØÚ×Ü™]Ø\™È
+›WØ[[Ý[
+È\ÝØ›ØÚ×Ü™]Ø\™HJHÈ\ÝØ›ØÚ×Ü™]Ø\™ˆÂˆYˆ
+šH\ÝØ›ØÚ×ÚZYÚ
+BˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H“ØÚÙYˆˆ
+šH\ÝØ›ØÚ×ÚZYÚ
+Hˆ›ØÚÜÈÈ[›ØÚÈŽÂˆ[ÙHYˆ
+ÛÛ™š\›X][ÛœÈÝYÙÙ\ÝYÝ™\ÚÛ
+BˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÝŽ×ÜÝš[™ÊÛÛ™š\›X][ÛœÊHˆÛÛ™š\›X][ÛœÈ
+ˆÝYÙÙ\ÝYÝ™\ÚÛˆÝYÙÙ\ÝY›Üˆ\È[[Ý[
+HŽÂˆ[ÙBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÝŽ×ÜÝš[™ÊÛÛ™š\›X][ÛœÊHˆÛÛ™š\›X][ÛœÈŽÂˆBˆ[ÙBˆÂˆÛÛœÝZ[ÝY\ÝYÝ[YHHWÝØ[]O™Ù]ÙY[[Û—ØY\ÝYÝ[YJ
+NÂˆZ[Ý™\ÚÛHY\ÝYÝ[YH
+È
+WÝØ[]O\ÙWÙ›Üš×Ü[\Ê‹
+HÈÔ–TÓ“ÕWÓÐÒÑQÕÐSÕÑQÑSWÔÑPÓÓ‘×ÕŒˆˆÔ–TÓ“ÕWÓÐÒÑQÕÐSÕÑQÑSWÔÑPÓÓ‘×ÕŒJNÂˆYˆ
+™\ÚÛH›WÝ[›ØÚ×Ý[YJBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H[›ØÚÙY›ÜˆˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ü[ŠÝŽ˜Ú›Û›ÎŽœÙXÛÛ™Ê™\ÚÛH›WÝ[›ØÚ×Ý[YJJNÂˆ[ÙBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H›ØÚÙY›ÜˆˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ü[ŠÝŽ˜Ú›Û›ÎŽœÙXÛÛ™Ê›WÝ[›ØÚ×Ý[YHH™\ÚÛ
+JNÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HY™\ÜÈ[™^ˆˆ›WÜÝX˜Y—Ú[™^›Z[›ÜŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H“›ÝNˆˆWÝØ[]O™Ù]ÝÛ›ÝJY
+NÂˆ™]\›ˆYNÂˆBˆB‚ˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[Ïˆ^[Y[×ÛÝ]ÂˆWÝØ[]O™Ù]Ü^[Y[×ÛÝ]
+^[Y[×ÛÝ]
+Z[Ý
+KLKWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+NÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHH^[Y[×ÛÝ]˜™YÚ[Š
+NÈHOH^[Y[×ÛÝ]™[™
+
+NÈ
+ÊÚJHÂˆYˆ
+KO™š\œÝOHY
+BˆÂˆÛÛœÝÛÛÎŽØ[]ŽŽ˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[È	œHKOœÙXÛÛ™ÂˆZ[ÝÚ[™ÙHH›WØÚ[™ÙHOH
+Z[Ý
+KLHÈˆ›WØÚ[™ÙNÈËÈÚ[™ÙHX^H›Ý™HÛ›ÝÛ‚ˆZ[Ý™YHH›WØ[[Ý[Ú[ˆH›WØ[[Ý[ÛÝ]ÂˆÝŽœÝš[™È\ÝÎÂˆ›Üˆ
+ÛÛœÝ]]È	™ˆ›WÙ\ÝÊHÂˆYˆ
+Y\ÝË™[\J
+JBˆ\ÝÈ
+ÏH‹ŽÂˆ\ÝÈ
+ÏH˜Y™\ÜÊWÝØ[]O›™]\J
+K›WÜ^[Y[ÚY
+H
+ÈŽˆˆ
+Èš[Û[Û™^J˜[[Ý[
+NÂˆBˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KOœÙXÛÛ™›WÜ^[Y[ÚY
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H“Ý]ÛÚ[™È˜[œØXÝ[Ûˆ›Ý[™ŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HYˆˆYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H’ZYÚˆˆ›WØ›ØÚ×ÚZYÚÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H•[Y\Ý[\ˆˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+›WÝ[Y\Ý[\
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H[[Ý[ˆˆš[Û[Û™^J›WØ[[Ý[Ú[ˆHÚ[™ÙHH™YJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H”^[Y[Qˆˆ^[Y[ÚYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÚ[™ÙNˆˆš[Û[Û™^JÚ[™ÙJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H‘™YNˆˆš[Û[Û™^J™YJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H‘\Ý[˜][ÛœÎˆˆ\ÝÎÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H“›ÝNˆˆWÝØ[]O™Ù]ÝÛ›ÝJY
+NÂˆ™]\›ˆYNÂˆBˆB‚ˆžBˆÂˆÝŽ™XÝÜÝŽ\OÜž\Û›ÝNŽ˜[œØXÝ[Û‹Üž\ÎŽš\Ú›ÛÛˆ›ØÙ\Ü×ÝÎÂˆWÝØ[]O\]WÜÛÛÜÝ]J›ØÙ\Ü×ÝÊNÂˆYˆ
+\›ØÙ\Ü×ÝË™[\J
+JBˆWÝØ[]Oœ›ØÙ\Ü×ÜÛÛÜÝ]J›ØÙ\Ü×ÝÊNÂ‚ˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœÛÛÜ^[Y[Ù]Z[ÏˆÛÛÜ^[Y[ÎÂˆWÝØ[]O™Ù]Ý[˜ÛÛ™š\›YYÜ^[Y[ÊÛÛÜ^[Y[ËWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+NÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽœÛÛÜ^[Y[Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHHÛÛÜ^[Y[Ë˜™YÚ[Š
+NÈHOHÛÛÜ^[Y[Ë™[™
+
+NÈ
+ÊÚJHÂˆÛÛœÝÛÛÎŽØ[]ŽŽœ^[Y[Ù]Z[È	œHKOœÙXÛÛ™›WÜÂˆYˆ
+›WÝÚ\ÚOHY
+BˆÂˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KO™š\œÝ
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H•[˜ÛÛ™š\›YY[˜ÛÛZ[™È˜[œØXÝ[Ûˆ›Ý[™[ˆHÛÛŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HYˆˆYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H•[Y\Ý[\ˆˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+›WÝ[Y\Ý[\
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H[[Ý[ˆˆš[Û[Û™^J›WØ[[Ý[
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H”^[Y[Qˆˆ^[Y[ÚYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HY™\ÜÈ[™^ˆˆ›WÜÝX˜Y—Ú[™^›Z[›ÜŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H“›ÝNˆˆWÝØ[]O™Ù]ÝÛ›ÝJY
+NÂˆYˆ
+KOœÙXÛÛ™›WÙÝX›WÜÜ[™ÜÙY[ŠBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ‘ÝX›HÜ[™ÙY[ˆÛˆH™]ÛÜšÎˆ\È˜[œØXÝ[ÛˆX^HÜˆX^H›Ý[™\™Z[™ÈZ[™YŠNÂˆ™]\›ˆYNÂˆBˆBˆBˆØ]Ú
+‹‹ŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+H‘˜Z[YÈÙ]ÛÛÝ]HŽÂˆB‚ˆÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[Ïˆ\^[Y[ÎÂˆWÝØ[]O™Ù]Ý[˜ÛÛ™š\›YYÜ^[Y[×ÛÝ]
+\^[Y[ËWØÝ\œ™[ÜÝX˜Y™\Ü×ØXØÛÝ[
+NÂˆ›Üˆ
+ÝŽ›\ÝÝŽœZ\Üž\ÎŽš\ÚÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[ÏŽŽ˜ÛÛœÝÚ]\˜]ÜˆHH\^[Y[Ë˜™YÚ[Š
+NÈHOH\^[Y[Ë™[™
+
+NÈ
+ÊÚJHÂˆYˆ
+KO™š\œÝOHY
+BˆÂˆÛÛœÝÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[È	œHKOœÙXÛÛ™ÂˆZ[Ý[[Ý[H›WØ[[Ý[Ú[ŽÂˆZ[Ý™YHH[[Ý[H›WØ[[Ý[ÛÝ]ÂˆÝŽœÝš[™È^[Y[ÚYHÝš[™×ÝÛÛÎŽœÙÝ×Ú^
+KOœÙXÛÛ™›WÜ^[Y[ÚY
+NÂˆYˆ
+^[Y[ÚYœÝXœÝŠMŠK™š[™Ùš\œÝÛ›ÝÛÙŠ	Ì	ÊHOHÝŽœÝš[™ÎŽ›œÜÊBˆ^[Y[ÚYH^[Y[ÚYœÝXœÝŠMŠNÂˆ›ÛÛ\×Ù˜Z[YH›WÜÝ]HOHÛÛÎŽØ[]ŽŽ[˜ÛÛ™š\›YYÝ˜[œÙ™\—Ù]Z[ÎŽ™˜Z[YÂ‚ˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H
+\×Ù˜Z[YÈ‘˜Z[Yˆˆ”[™[™ÈŠHˆÝ]ÛÚ[™È˜[œØXÝ[Ûˆ›Ý[™ŽÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HYˆˆYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H•[Y\Ý[\ˆˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+›WÝ[Y\Ý[\
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H[[Ý[ˆˆš[Û[Û™^J[[Ý[H›WØÚ[™ÙHH™YJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H”^[Y[Qˆˆ^[Y[ÚYÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HÚ[™ÙNˆˆš[Û[Û™^J›WØÚ[™ÙJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H‘™YNˆˆš[Û[Û™^J™YJNÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+H“›ÝNˆˆWÝØ[]O™Ù]ÝÛ›ÝJY
+NÂˆ™]\›ˆYNÂˆBˆB‚ˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•˜[œØXÝ[ÛˆQ›Ý›Ý[™ŠNÂˆ™]\›ˆYNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB˜›ÛÛÚ[\WÝØ[]Žœ›ØÙ\Ü×ØÛÛ[X[™
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ™]\›ˆWØÛYØš[™\‹œ›ØÙ\Ü×ØÛÛ[X[™Ý™XÊ\™ÜÊNÂŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]Žš[\œ\
+
+BžÂˆYˆ
+WÚ[—ÛX[X[Ü™Yœ™\Ú›ØY
+ÝŽ›Y[[ÜžWÛÜ™\—Ü™[^Y
+JBˆÂˆWÝØ[]OœÝÜ
+
+NÂˆBˆ[ÙBˆÂˆÝÜ
+
+NÂˆBŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB›ÚYÚ[\WÝØ[]Ž˜ÛÛ[Z]ÛÜ—ÜØ]™JÝŽ™XÝÜÛÛÎŽØ[]ŽŽœ[™[™×Ý‰ˆÝ™XÝÜ‹›ÛÛ×Û›ÝÜ™[^JBžÂˆÚ^™WÝHHÂˆÚ[H
+\Ý™XÝÜ‹™[\J
+JBˆÂˆ]]È	ˆHÝ™XÝÜ‹˜˜XÚÊ
+NÂˆÛÛœÝÜž\ÎŽš\ÚYHÙ]Ý˜[œØXÝ[Û—Ú\Ú
+
+NÂˆYˆ
+×Û›ÝÜ™[^JBˆÂˆÜž\Û›ÝNŽ˜›Ø™]H›ØŽÂˆÝ×Ø›ØŠ›ØŠNÂˆÛÛœÝÝŽœÝš[™È›Ø—Ú^H\YNŽœÝš[™×ÝÛÛÎŽ˜Y™—Ý×Ú^Û›Ù[[Y\Š›ØŠNÂˆÛÛœÝÝŽœÝš[™Èš[[˜[YHHœ˜]×ÞÝÝˆ
+È
+Ý™XÝÜ‹œÚ^™J
+HOHHÈˆˆˆ
+—Èˆ
+ÈÝŽ×ÜÝš[™ÊJÊÊJJNÂˆYˆ
+WÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YK›Ø—Ú^YJJBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•˜[œØXÝ[ÛˆÝXØÙ\ÜÙ[HØ]™YÈŠHš[[˜[YHŠ‹YŠHYÂˆ[ÙBˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈØ]™H˜[œØXÝ[ÛˆÈŠHš[[˜[YHŠ‹YŠHYÂˆBˆ[ÙBˆÂˆWÝØ[]O˜ÛÛ[Z]Ý
+
+NÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\ŠYJHŠ•˜[œØXÝ[ÛˆÝXØÙ\ÜÙ[HÝX›Z]Y˜[œØXÝ[ÛˆŠHYS‘ˆŠ–[ÝHØ[ˆÚXÚÈ]ÈÝ]\ÈžH\Ú[™ÈHÚÝ×Ý˜[œÙ™\œØÛÛ[X[™ˆŠNÂˆBˆËÈYˆ›È^Ù\[Û‹™[[Ý™H[[Y[œ›ÛH™XÝÜ‚ˆÝ™XÝÜ‹œÜØ˜XÚÊ
+NÂˆBŸB‹ËËKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKBš[XZ[Š[\™ØËÚ\Šˆ\™Ý–×JBžÂˆ–WÑS•–J
+NÂ‚ˆÚY™YˆÒSŒÌ‚ˆËÈXÝ]˜]HU‹NÝ\Ü›Üˆ›ÛÜÝš[\Þ\Ý[HÛ\ÜÙ\ÈÛˆÚ[™ÝÜÂˆÝŽ›ØØ[NŽ™ÛØ˜[
+›ÛÜÝŽ›ØØ[NŽ™Ù[™\˜]ÜŠ
+K™Ù[™\˜]JˆŠJNÂˆ›ÛÜÝŽ™š[\Þ\Ý[NŽœ]Žš[XYJÝŽ›ØØ[J
+JNÂˆÙ[™Y‚ˆÙ]ØØ[J×ÐÕTKˆŠNÂ‚ˆÎŽ›Ü[Ûœ×Ù\ØÜš\[Ûˆ\Ø×Ü\˜[\ÊØ[]Ø\™ÜÎŽŠ•Ø[]Ü[ÛœÈŠJNÂˆÛÛÎŽØ[]ŽŽš[š]ÛÜ[ÛœÊ\Ø×Ü\˜[\ÊNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÝØ[]Ùš[JNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÝØ[]Ù\ŠNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÙÙ[™\˜]WÛ™]×ÝØ[]
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÙÙ[™\˜]WÙœ›ÛWÙ]šXÙJNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÙÙ[™\˜]WÙœ›ÛWÝšY]×ÚÙ^JNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÙÙ[™\˜]WÙœ›ÛWÜÜ[™ÚÙ^JNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÙÙ[™\˜]WÙœ›ÛWÚÙ^\ÊNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÙÙ[™\˜]WÙœ›ÛWÛ][\ÚY×ÚÙ^\ÊNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÙÙ[™\˜]WÙœ›ÛWÚœÛÛŠNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Û[™[[ÛšX×Û[™ÝXYÙJNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ØÛÛ[X[™
+NÂ‚ˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ü™\ÝÜ™WÙ]\›Z[š\ÝX×ÝØ[]
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ü™\ÝÜ™WÙœ›ÛWÜÙYY
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ü™\ÝÜ™WÛ][\ÚY×ÝØ[]
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Û›Û—Ù]\›Z[š\ÝXÈ
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ù[XÝ[WÜÙYY
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ü™\ÝÜ™WÚZYÚ
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ü™\ÝÜ™WÙ]JNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ù×Û›ÝÜ™[^JNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ØÜ™X]WØY™\Ü×Ùš[JNÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×ÜÝX˜Y™\Ü×ÛÛÚØZXY
+NÂˆÛÛ[X[™Û[™NŽ˜YØ\™Ê\Ø×Ü\˜[\Ë\™×Ý\ÙWÙ[™Û\ÚÛ[™ÝXYÙWÛ˜[Y\ÊNÂ‚ˆÎŽœÜÚ][Û˜[ÛÜ[Ûœ×Ù\ØÜš\[ÛˆÜÚ][Û˜[ÛÜ[ÛœÎÂˆÜÚ][Û˜[ÛÜ[ÛœË˜Y
+\™×ØÛÛ[X[™›˜[YKLJNÂ‚ˆ›ÛÜÝŽ›Ü[Û˜[ÎŽ˜\šXX›\×ÛX\ˆ›NÂˆ›ÛÛÚÝ[Ý\›Z[˜]HH˜[ÙNÂˆÝŽYJ›KÚÝ[Ý\›Z[˜]JHHØ[]Ø\™ÜÎŽ›XZ[Šˆ\™ØË\™Ý‹ˆžÝ]Ø[]XÛHËK]Ø[]Yš[OOš[[˜[YOŸKYÙ[™\˜]K[™]Ë]Ø[]Oš[[˜[YO—HÏÓÓSPS‘—H‹ˆÝÎŽŠ•\È\ÈHÐSQKUSQVÛÛ[X[™[™HØ[]ˆ]™YYÈÈÛÛ›™XÝÈ[ˆÐSQKUSQV™Y[[ÛˆÈÛÜšÈÛÜœ™XÝK—•ÐT“’S‘ÎˆÈ›Ý™]\ÙHÙ^\Èœ›ÛH[›Ý\ˆÜž\ØÝ\œ™[˜ÞHÜˆ›ÜšËˆÚ[™ÈÛÈX^H\›H[Ý\ˆš]˜XÞKˆŠKˆ\Ø×Ü\˜[\ËˆÜÚ][Û˜[ÛÜ[ÛœËˆ×JÛÛœÝÝŽœÝš[™È	œË›ÛÛ[\\Ú\Ê^ÈÛÛÎŽœØÛÜYÛY\ÜØYÙWÝÜš]\Š[\\Ú\ÈÈ\YNŽ˜ÛÛœÛÛWØÛÛÜ—ÝÚ]Hˆ\YNŽ˜ÛÛœÛÛWØÛÛÜ—ÙY˜][YJHÎÈKˆžÝ]Ø[]XÛK›ÙÈ‚ˆ
+NÂ‚ˆYˆ
+]›JBˆÂˆ™]\›ˆNÂˆB‚ˆYˆ
+ÚÝ[Ý\›Z[˜]JBˆÂˆ™]\›ˆÂˆB‚ˆÜž\Û›ÝNŽœÚ[\WÝØ[]ÎÂˆÛÛœÝ›ÛÛˆHËš[š]
+
+›JNÂˆÒPÒ×ÐS‘ÐTÔÑT•ÓQTÊ‹KÝÎŽŠ‘˜Z[YÈ[š]X[^™HØ[]ŠJNÂ‚ˆÝŽ™XÝÜÝŽœÝš[™ÏˆÛÛ[X[™HÛÛ[X[™Û[™NŽ™Ù]Ø\™Ê
+›K\™×ØÛÛ[X[™
+NÂˆYˆ
+XÛÛ[X[™™[\J
+JBˆÂˆYˆ
+]Ëœ›ØÙ\Ü×ØÛÛ[X[™
+ÛÛ[X[™
+JBˆ˜Z[Û\Ù×ÝÜš]\Š
+HÝÎŽŠ•[šÛ›ÝÛˆÛÛ[X[™ˆŠHÛÛ[X[™™œ›Û
+
+NÂˆËœÝÜ
+
+NÂˆË™Z[š]
+
+NÂˆBˆ[ÙBˆÂˆÛÛÎŽœÚYÛ˜[Ú[™\ŽŽš[œÝ[
+É×J[\JHÂˆYˆ
+ÛÛÎŽœ\ÜÝÛÜ™ØÛÛZ[™\ŽŽš\×Ü›Û\[™Ë›ØY
+
+JBˆÂˆËÈ]\Ý™H›Û\[™È›Üˆ\ÜÝÛÜ™ÛÈ™]\›ˆ[™]HÚYÛ˜[ÝÜ›Û\ˆ™]\›ŽÂˆBˆÚY™YˆÒSŒÌ‚ˆYˆ
+\HOHÕ“Ð×ÑU‘S•
+BˆÙ[ÙBˆYˆ
+\HOHÒQÒS•
+BˆÙ[™Y‚ˆÂˆËÈYˆÙIÜ™H™\ÜÚ[™ÈÈÚ[ˆ™Yœ™\Ú[™Ë\ÝÝÜ™Yœ™\Ú[™ÂˆËš[\œ\
+
+NÂˆBˆ[ÙBˆÂˆËœÝÜ
+
+NÂˆBˆJNÂˆËœ[Š
+NÂ‚ˆË™Z[š]
+
+NÂˆBˆ™]\›ˆÂˆÐUÒÑS•–WÓ
+›XZ[ˆ‹JNÂŸB‚‹ËÈSTÈKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB‚‹ËÈXØÙ\ÜÈÈHY\ÜØYÙHÝÜ™KÜˆ[Ü™H^XÝHÈH\ÝÙˆHY\ÜØYÙ\È]Ø[ˆ™HÚ[™ÙY‹ËÈžHHYH™XY\ÈÝX\™YžHHØ[YH]]^X˜\ÙYYXÚ[š\ÛH\ÈXØÙ\ÜÈÈHØ[]‹ËÈ\ÈHÚÛH[™\ÈK™Ëˆ\Ù\ÈH“ÐÒ×ÒQWÔÐÓÔHˆXXÜ›Ëˆ\È\ÈH]HÝ™\‹XØ]][Ý\Ë]‹ËÈÚ[\H[™ØY™KˆØ\™H\ÈÈ™HZÙ[ˆÝÙ]™\ˆÚ\™HSTÈY]ÙÈØ[Ý\ˆÚ[\]Ø[]Y]ÙÂ‹ËÈ]\ÙH“ÐÒ×ÒQWÔÐÓÔHˆ\È\ÈØ[››Ý™H™\ÝYB‚‹ËÈY]ÙÈ›ÜˆÛÛ[X[™ÈZÙH™^ÜÛ][\ÚY×Ú[™›Èˆ\ÝX[H™XY]Hœ›ÛHš[JÊHÜˆÜš]H]B‹ËÈÈš[\ËˆHSTÈØ[È›ÝÈÜÙHY]ÙÈ\ÈÙ[È›ÙXÙH]H›ÜˆY\ÜØYÙ\È[™È›ØÙ\ÜÈ]B‹ËÈœ›ÛHY\ÜØYÙ\Ëˆ\È]ÛÝ[™H]Z]H[˜ÛÛ™[šY[›ÜˆHSTÈÈÜš]H]H›ÜˆÝXÚY]ÙÈÈš[\Â‹ËÈš\œÝÜˆÙ]]HÝ]Ùˆ™\Ý[š[\ÈY\ˆHØ[ÜÙHY]ÙÈ]XÝHØ[œ›ÛHHSTÈ[™‹ËÈ^XÝ]H\È\™Ý[Y[È[œÝXYÙˆš[\È[™Ú]™H˜XÚÈ]HžHØ[[™È	Ü›ØÙ\Ü×ÝØ[]ØÜ™X]YÙ]IË‚‚˜›ÛÛÚ[\WÝØ[]Ž\Ù\—ØÛÛ™š\›\ÊÛÛœÝÝŽœÝš[™È	œ]Y\Ý[ÛŠBžÂˆÝŽœÝš[™È[œÝÙ\ˆH[œ]Û[™J]Y\Ý[Û‹YJNÂˆ™]\›ˆ\ÝŽ˜Ú[‹™[ÙŠ
+H	‰ˆÛÛ[X[™Û[™NŽš\×ÞY\Ê[œÝÙ\ŠNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž\Ù\—ØÛÛ™š\›\×Ø]]×ØÛÛ™šYÊ
+BžÂˆY\ÜØYÙWÝÜš]\ŠÛÛœÛÛWØÛÛÜ—Ü™YYJHŠ•ÐT“’S‘Îˆ\Ú[™ÈSTÈ]]ËXÛÛ™šYÈYXÚ[š\Û\È\È›Ý\Ý\ÜÈŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠHX[XÚ[Ý\È]]ËXÛÛ™šYÈX[˜YÙ\ˆÛÝ[Ù[™[ÝH[™›ÈX›Ý]ÝÛˆØ[]È[œÝXYÙˆÝ\ˆÚYÛ™\œÉÈ[™›ÈŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ’Yˆ[ˆÝXÈ›Ý\ÙH]]ËXÛÛ™šYÈÜˆ]X\ÝÛÛ\\™HÛÛ™šYÜÈ\Ú[™ÈH›[\ÈÛÛ™šY×ØÚXÚÜÝ[WˆÛÛ[X[™ŠNÂˆ™]\›ˆ\Ù\—ØÛÛ™š\›\ÊXØÙ\Hš\ÚÜÈ[™ÛÛ[YOÈŠNÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž™Ù]Û[X™\—Ùœ›ÛWØ\™ÊÛÛœÝÝŽœÝš[™È	˜\™ËZ[Ì—Ý	›[X™\‹ÛÛœÝZ[Ì—ÝÝÙ\—Ø›Ý[™ÛÛœÝZ[Ì—Ý\\—Ø›Ý[™
+BžÂˆ›ÛÛ˜[YH˜[ÙNÂˆžBˆÂˆ[X™\ˆH›ÛÜÝŽ›^XØ[ØØ\ÝZ[Ì—ÝŠ\™ÊNÂˆ˜[YH
+[X™\ˆHÝÙ\—Ø›Ý[™
+H	‰ˆ
+[X™\ˆH\\—Ø›Ý[™
+NÂˆBˆØ]Ú
+ÛÛœÝ›ÛÜÝŽ˜˜YÛ^XØ[ØØ\Ý	ŠBˆÂˆBˆ™]\›ˆ˜[YÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž˜ÚÛÜÙWÛ[\×Ü›ØÙ\ÜÚ[™ÊÛÛœÝÝŽ™XÝÜ[\ÎŽœ›ØÙ\ÜÚ[™×Ù]Oˆ	™]WÛ\ÝZ[Ì—Ý	˜ÚÚXÙJBžÂˆÚ^™WÝÚÚXÙ\ÈH]WÛ\ÝœÚ^™J
+NÂˆYˆ
+ÚÚXÙ\ÈOHJBˆÂˆÚÚXÙHHÂˆ™]\›ˆYNÂˆBˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆY\ÜØYÙWÝÜš]\Š
+HŠÚÛÜÙH›ØÙ\ÜÚ[™ÎˆŠNÂˆÝŽœÝš[™È^Âˆ›Üˆ
+Ú^™WÝHHÈHÚÚXÙ\ÎÈ
+ÊÚJBˆÂˆÛÛœÝ[\ÎŽœ›ØÙ\ÜÚ[™×Ù]H	™]HH]WÛ\ÝÚWNÂˆ^HÝŽ×ÜÝš[™ÊJÌJH
+ÈŽˆŽÂˆÝÚ]Ú
+]Kœ›ØÙ\ÜÚ[™ÊBˆÂˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœÚYÛ—Ý‚ˆ^
+ÏHŠ”ÚYÛˆŠNÂˆœ™XZÎÂˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœÙ[™Ý‚ˆÂˆ[\ÎŽ›Y\ÜØYÙHNÂˆ\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÌKJNÂˆYˆ
+K\HOH[\ÎŽ›Y\ÜØYÙWÝ\NŽ™[WÜÚYÛ™YÝ
+BˆÂˆ^
+ÏHŠ”Ù[™H›ÜˆÝX›Z\ÜÚ[ÛˆÈŠNÂˆBˆ[ÙBˆÂˆ^
+ÏHŠ”Ù[™H›ÜˆÚYÛš[™ÈÈŠNÂˆBˆ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆÚYÛ™\ˆH\Ë™Ù]ÜÚYÛ™\Š]Kœ™XÙZ]š[™×ÜÚYÛ™\—Ú[™^
+NÂˆ^
+ÏH\ËœÚYÛ™\—Ý×ÜÝš[™ÊÚYÛ™\‹L
+NÂˆœ™XZÎÂˆBˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœÝX›Z]Ý‚ˆ^
+ÏHŠ”ÝX›Z]ŠNÂˆœ™XZÎÂˆY˜][‚ˆ^
+ÏHŠ[šÛ›ÝÛˆŠNÂˆœ™XZÎÂˆBˆY\ÜØYÙWÝÜš]\Š
+H^ÂˆB‚ˆÝŽœÝš[™È[™HH[œ]Û[™JŠÚÚXÙNˆŠJNÂˆYˆ
+ÝŽ˜Ú[‹™[ÙŠ
+H[™K™[\J
+JBˆÂˆ™]\›ˆ˜[ÙNÂˆBˆ›ÛÛÚÚXÙWÛÚÈHÙ]Û[X™\—Ùœ›ÛWØ\™Ê[™KÚÚXÙKKÚÚXÙ\ÊNÂˆYˆ
+ÚÚXÙWÛÚÊBˆÂˆÚÚXÙKKNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•Ü›Û™ÈÚÚXÙHŠNÂˆBˆ™]\›ˆÚÚXÙWÛÚÎÂŸB‚›ÚYÚ[\WÝØ[]Ž›\ÝÛ[\×ÛY\ÜØYÙ\ÊÛÛœÝÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ	›Y\ÜØYÙ\ÊBžÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+‰MÈ	KMÈ	KLÌÈ	KLŒ\È	MÜÈ	LÜÈ	KLM\È	KMÈŠH	HŠ’YŠH	HŠ’KÓÈŠH	HŠ]]Üš^™YÚYÛ™\ˆŠBˆ	HŠ“Y\ÜØYÙH\HŠH	HŠ’ZYÚŠH	HŠ”ˆŠH	HŠ“Y\ÜØYÙHÝ]HŠH	HŠ”Ú[˜ÙHŠNÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆZ[Ý›ÝÈH
+Z[Ý
+][YJ•S
+NÂˆ›Üˆ
+Ú^™WÝHHÈHY\ÜØYÙ\ËœÚ^™J
+NÈ
+ÊÚJBˆÂˆÛÛœÝ[\ÎŽ›Y\ÜØYÙH	›HHY\ÜØYÙ\ÖÚWNÂˆÛÛœÝ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆ	œÚYÛ™\ˆH\Ë™Ù]ÜÚYÛ™\ŠKœÚYÛ™\—Ú[™^
+NÂˆ›ÛÛYÚYÚH
+KœÝ]HOH[\ÎŽ›Y\ÜØYÙWÜÝ]NŽœ™XYWÝ×ÜÙ[™
+H
+KœÝ]HOH[\ÎŽ›Y\ÜØYÙWÜÝ]NŽØZ][™ÊNÂˆY\ÜØYÙWÝÜš]\ŠK™\™XÝ[ÛˆOH[\ÎŽ›Y\ÜØYÙWÙ\™XÝ[ÛŽŽ›Ý]ÈÛÛœÛÛWØÛÛÜ—ÙÜ™Y[ˆˆÛÛœÛÛWØÛÛÜ—ÛXYÙ[KYÚYÚ
+Hˆ›ÛÜÝŽ™›Ü›X]
+‰MÈ	KMÈ	KLÌÈ	KLŒ\È	MÜÈ	LÜÈ	KLM\È	KMÈŠH	BˆKšY	Bˆ\Ë›Y\ÜØYÙWÙ\™XÝ[Û—Ý×ÜÝš[™ÊK™\™XÝ[ÛŠH	Bˆ\ËœÚYÛ™\—Ý×ÜÝš[™ÊÚYÛ™\‹Ì
+H	Bˆ\Ë›Y\ÜØYÙWÝ\WÝ×ÜÝš[™ÊK\JH	BˆKØ[]ÚZYÚ	BˆKœ›Ý[™	Bˆ\Ë›Y\ÜØYÙWÜÝ]WÝ×ÜÝš[™ÊKœÝ]JH	Bˆ
+ÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+K›[ÙYšYY
+H
+È‹ˆ
+ÈÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ü[ŠÝŽ˜Ú›Û›ÎŽœÙXÛÛ™Ê›ÝÈHK›[ÙYšYY
+JH
+ÈŠˆYÛÈŠJNÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž›\ÝÜÚYÛ™\œÊÛÛœÝÝŽ™XÝÜ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆ	œÚYÛ™\œÊBžÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+‰LœÈ	KLŒÈ	K\ÈŠH	HŠˆÈŠH	HŠ“X™[ŠH	HŠ•˜[œÜÜY™\ÜÈŠNÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+‰LœÈ	KLŒÈ	K\ÈŠH	Hˆˆ	HŠ]]ËPÛÛ™šYÈÚÙ[ˆŠH	HŠ–ÕY™\ÜÈŠNÂˆ›Üˆ
+Ú^™WÝHHÈHÚYÛ™\œËœÚ^™J
+NÈ
+ÊÚJBˆÂˆÛÛœÝ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆ	œÚYÛ™\ˆHÚYÛ™\œÖÚWNÂˆÝŽœÝš[™ÈX™[HÚYÛ™\‹›X™[™[\J
+HÈŠ›ÝÙ]ˆŠHˆÚYÛ™\‹›X™[ÂˆÝŽœÝš[™È[Û™\›×ØY™\ÜÎÂˆYˆ
+ÚYÛ™\‹›[Û™\›×ØY™\Ü×ÚÛ›ÝÛŠBˆÂˆ[Û™\›×ØY™\ÜÈHÙ]ØXØÛÝ[ØY™\Ü×Ø\×ÜÝŠWÝØ[]O›™]\J
+K˜[ÙKÚYÛ™\‹›[Û™\›×ØY™\ÜÊNÂˆBˆ[ÙBˆÂˆ[Û™\›×ØY™\ÜÈHŠ›ÝÙ]ˆŠNÂˆBˆÝŽœÝš[™È˜[œÜÜØY™\ÜÈHÚYÛ™\‹˜[œÜÜØY™\ÜË™[\J
+HÈŠ›ÝÙ]ˆŠHˆÚYÛ™\‹˜[œÜÜØY™\ÜÎÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+‰LœÈ	KLŒÈ	K\ÈŠH	H
+H
+ÈJH	HX™[	H˜[œÜÜØY™\ÜÎÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+‰LœÈ	KLŒÈ	K\ÈŠH	Hˆˆ	HÚYÛ™\‹˜]]×ØÛÛ™šY×ÝÚÙ[ˆ	H[Û™\›×ØY™\ÜÎÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž˜YÜÚYÛ™\—ØÛÛ™šY×ÛY\ÜØYÙ\Ê
+BžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÝŽœÝš[™ÈÚYÛ™\—ØÛÛ™šYÎÂˆ\Ë™Ù]ÜÚYÛ™\—ØÛÛ™šYÊÚYÛ™\—ØÛÛ™šYÊNÂ‚ˆÛÛœÝÝŽ™XÝÜ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆÚYÛ™\œÈH\Ë™Ù]Ø[ÜÚYÛ™\œÊ
+NÂˆ[\ÎŽ›][\ÚY×ÝØ[]ÜÝ]HÝ]HHÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+NÂˆZ[Ì—Ý[WØ]]Üš^™YÜÚYÛ™\œÈH\Ë™Ù]Û[WØ]]Üš^™YÜÚYÛ™\œÊ
+NÂˆ›Üˆ
+Z[Ì—ÝHHHÊˆÚ]Ý]YH
+‹ÎÈH[WØ]]Üš^™YÜÚYÛ™\œÎÈ
+ÊÚJBˆÂˆ\Ë˜YÛY\ÜØYÙJÝ]KK[\ÎŽ›Y\ÜØYÙWÝ\NŽœÚYÛ™\—ØÛÛ™šYË[\ÎŽ›Y\ÜØYÙWÙ\™XÝ[ÛŽŽ›Ý]ÚYÛ™\—ØÛÛ™šYÊNÂˆBŸB‚›ÚYÚ[\WÝØ[]ŽœÚÝ×ÛY\ÜØYÙJÛÛœÝ[\ÎŽ›Y\ÜØYÙH	›JBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÛÛœÝ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆ	œÚYÛ™\ˆH\Ë™Ù]ÜÚYÛ™\ŠKœÚYÛ™\—Ú[™^
+NÂˆ›ÛÛ\Ü^WØÛÛ[ÂˆÝŽœÝš[™ÈØ[š]^™YÝ^ÂˆÝÚ]Ú
+K\JBˆÂˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÝ\NŽšÙ^WÜÙ]‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÝ\NŽ˜Y][Û˜[ÚÙ^WÜÙ]‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÝ\NŽ››ÝN‚ˆ\Ü^WØÛÛ[HYNÂˆØ[š]^™YÝ^H[\ÎŽ›Y\ÜØYÙWÜÝÜ™NŽ™Ù]ÜØ[š]^™YÝ^
+K˜ÛÛ[L
+NÂˆœ™XZÎÂˆY˜][‚ˆ\Ü^WØÛÛ[H˜[ÙNÂˆBˆZ[Ý›ÝÈH
+Z[Ý
+][YJ•S
+NÂˆY\ÜØYÙWÝÜš]\Š
+HˆŽÂˆY\ÜØYÙWÝÜš]\Š
+HŠ“Y\ÜØYÙHŠHKšYÂˆY\ÜØYÙWÝÜš]\Š
+HŠ’[‹ÛÝ]ˆŠH\Ë›Y\ÜØYÙWÙ\™XÝ[Û—Ý×ÜÝš[™ÊK™\™XÝ[ÛŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•\NˆŠH\Ë›Y\ÜØYÙWÝ\WÝ×ÜÝš[™ÊK\JNÂˆY\ÜØYÙWÝÜš]\Š
+HŠ”Ý]NˆŠH›ÛÜÝŽ™›Ü›X]
+Š‰\ÈÚ[˜ÙH	\Ë	\ÈYÛÈŠJH	Bˆ\Ë›Y\ÜØYÙWÜÝ]WÝ×ÜÝš[™ÊKœÝ]JH	HÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+K›[ÙYšYY
+H	HÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ü[ŠÝŽ˜Ú›Û›ÎŽœÙXÛÛ™Ê›ÝÈHK›[ÙYšYY
+JNÂˆYˆ
+KœÙ[OH
+BˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ”Ù[ˆ™]™\ˆŠNÂˆBˆ[ÙBˆÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+Š”Ù[ˆ	\Ë	\ÈYÛÈŠJH	BˆÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ý[\
+KœÙ[
+H	HÛÛÎŽ™Ù]Ú[X[—Ü™XYX›WÝ[Y\Ü[ŠÝŽ˜Ú›Û›ÎŽœÙXÛÛ™Ê›ÝÈHKœÙ[
+JNÂˆBˆY\ÜØYÙWÝÜš]\Š
+HŠ]]Üš^™YÚYÛ™\ŽˆŠH\ËœÚYÛ™\—Ý×ÜÝš[™ÊÚYÛ™\‹L
+NÂˆY\ÜØYÙWÝÜš]\Š
+HŠÛÛ[Ú^™NˆŠHK˜ÛÛ[›[™Ý
+
+HŠˆž]\ÈŠNÂˆY\ÜØYÙWÝÜš]\Š
+HŠÛÛ[ˆŠH
+\Ü^WØÛÛ[ÈØ[š]^™YÝ^ˆŠŠš[˜\žH]JHŠJNÂ‚ˆYˆ
+K\HOH[\ÎŽ›Y\ÜØYÙWÝ\NŽ››ÝJBˆÂˆËÈÚÝÚ[™ÈH›ÝH[™™XY]È^\Èœ›ØÙ\ÜÚ[™Èˆ]ˆÙ]HÝ]HXØÛÜ™[™ÛBˆËÈÚXÚÚ[[ÛÈ[]H]œ›ÛHš]Y\ÜØYÙH\ÈHÚYHY™™XÝˆËÈ
+Ú]Ý]\È]HÚ\Ýˆ]ÛÝ[™]™\ˆÚ[™ÙHHÝ]K[™™]™\ˆÙ][]Y
+Bˆ\ËœÙ]ÛY\ÜØYÙWÜ›ØÙ\ÜÙYÛÜ—ÜÙ[
+KšY
+NÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž˜\Ú×ÜÙ[™Ø[Ü™XYWÛY\ÜØYÙ\Ê
+BžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ™XYWÛY\ÜØYÙ\ÎÂˆÛÛœÝÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ	›Y\ÜØYÙ\ÈH\Ë™Ù]Ø[ÛY\ÜØYÙ\Ê
+NÂˆ›Üˆ
+Ú^™WÝHHÈHY\ÜØYÙ\ËœÚ^™J
+NÈ
+ÊÚJBˆÂˆÛÛœÝ[\ÎŽ›Y\ÜØYÙH	›HHY\ÜØYÙ\ÖÚWNÂˆYˆ
+KœÝ]HOH[\ÎŽ›Y\ÜØYÙWÜÝ]NŽœ™XYWÝ×ÜÙ[™
+BˆÂˆ™XYWÛY\ÜØYÙ\Ëœ\ÚØ˜XÚÊJNÂˆBˆBˆYˆ
+™XYWÛY\ÜØYÙ\ËœÚ^™J
+HOH
+BˆÂˆ\ÝÛ[\×ÛY\ÜØYÙ\Ê™XYWÛY\ÜØYÙ\ÊNÂˆ›ÛÛÙ[™H\Ë™Ù]Ø]]×ÜÙ[™
+
+NÂˆYˆ
+\Ù[™
+BˆÂˆÙ[™H\Ù\—ØÛÛ™š\›\ÊŠ”Ù[™\ÙHY\ÜØYÙ\È›ÝÏÈŠJNÂˆBˆYˆ
+Ù[™
+BˆÂˆ[\ÎŽ›][\ÚY×ÝØ[]ÜÝ]HÝ]HHÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+NÂˆ›Üˆ
+Ú^™WÝHHÈH™XYWÛY\ÜØYÙ\ËœÚ^™J
+NÈ
+ÊÚJBˆÂˆ\ËœÙ[™ÛY\ÜØYÙJÝ]K™XYWÛY\ÜØYÙ\ÖÚWKšY
+NÂˆ\ËœÙ]ÛY\ÜØYÙWÜ›ØÙ\ÜÙYÛÜ—ÜÙ[
+™XYWÛY\ÜØYÙ\ÖÚWKšY
+NÂˆBˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ”]Y]YY›ÜˆÙ[™[™ËˆŠNÂˆBˆBŸB‚˜›ÛÛÚ[\WÝØ[]Ž™Ù]ÛY\ÜØYÙWÙœ›ÛWØ\™ÊÛÛœÝÝŽœÝš[™È	˜\™Ë[\ÎŽ›Y\ÜØYÙH	›JBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆ›ÛÛ˜[YÚYH˜[ÙNÂˆZ[Ì—ÝYÂˆžBˆÂˆYH
+Z[Ì—Ý
+X›ÛÜÝŽ›^XØ[ØØ\ÝZ[Ì—ÝŠ\™ÊNÂˆ˜[YÚYH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+YJNÂˆBˆØ]Ú
+ÛÛœÝ›ÛÜÝŽ˜˜YÛ^XØ[ØØ\Ý	ŠBˆÂˆBˆYˆ
+]˜[YÚY
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YY\ÜØYÙHYŠNÂˆBˆ™]\›ˆ˜[YÚYÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ú[š]
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOHÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ\ØYÙNˆ[\È[š]™\]Z\™YÜÚYÛ™\œÏ‹Ï]]Üš^™YÜÚYÛ™\œÏˆÝÛ—ÛX™[ˆÝÛ—Ý˜[œÜÜØY™\ÜÏˆŠNÂˆ™]\›ŽÂˆBˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+\Ë™Ù]ØXÝ]™J
+JBˆÂˆYˆ
+]\Ù\—ØÛÛ™š\›\ÊŠ•HSTÈ\È[™XYH[š]X[^™Yˆ™KZ[š]X[^™HžH[][™È[ÚYÛ™\ˆ[™›È[™Y\ÜØYÙ\ÏÈŠJJBˆÂˆ™]\›ŽÂˆBˆBˆZ[Ì—Ý[WÜ™\]Z\™YÜÚYÛ™\œÎÂˆZ[Ì—Ý[WØ]]Üš^™YÜÚYÛ™\œÎÂˆÛÛœÝÝŽœÝš[™È	›[ˆH\™ÜÖÌNÂˆÝŽ™XÝÜÝŽœÝš[™Ïˆ[X™\œÎÂˆ›ÛÜÝŽœÜ]
+[X™\œË[‹›ÛÜÝŽš\×Ø[žWÛÙŠ‹ÈŠJNÂˆ›ÛÛ[—ÛÚÈH
+[X™\œËœÚ^™J
+HOHŠBˆ	‰ˆÙ]Û[X™\—Ùœ›ÛWØ\™Ê[X™\œÖÌWK[WØ]]Üš^™YÜÚYÛ™\œË‹ÛÛ™šYÎŽ“USTÒQ×ÓPVÔÒQÓ‘T”ÊBˆ	‰ˆÙ]Û[X™\—Ùœ›ÛWØ\™Ê[X™\œÖÌK[WÜ™\]Z\™YÜÚYÛ™\œËK[WØ]]Üš^™YÜÚYÛ™\œÊNÂˆYˆ
+[[—ÛÚÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›Üˆ[ˆH[X™\ˆÙˆ™\]Z\™YÚYÛ™\œÈ[™ÛÜˆ]]Üš^™YÚYÛ™\œÈŠNÂˆ™]\›ŽÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ\Ëš[š]
+Ù]Û][\ÚY×ÝØ[]ÜÝ]J
+K\™ÜÖÌWK\™ÜÖÌ—K[WØ]]Üš^™YÜÚYÛ™\œË[WÜ™\]Z\™YÜÚYÛ™\œÊNÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ú[™›ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+\Ë™Ù]ØXÝ]™J
+JBˆÂˆY\ÜØYÙWÝÜš]\Š
+H›ÛÜÝŽ™›Ü›X]
+•HSTÈ\ÈXÝ]™H›Üˆ	\ËÉ\È][\ÚYËˆŠBˆ	H\Ë™Ù]Û[WÜ™\]Z\™YÜÚYÛ™\œÊ
+H	H\Ë™Ù]Û[WØ]]Üš^™YÜÚYÛ™\œÊ
+NÂˆBˆ[ÙBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ•HSTÈ\È›ÝXÝ]™KˆŠNÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÚYÛ™\ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÛÛœÝÝŽ™XÝÜ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆ	œÚYÛ™\œÈH\Ë™Ù]Ø[ÜÚYÛ™\œÊ
+NÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆËÈÚ]Ý]\\ˆ\˜[Y]\œÈ\Ý[Yš[™YÚYÛ™\œÂˆ\ÝÜÚYÛ™\œÊÚYÛ™\œÊNÂˆ™]\›ŽÂˆB‚ˆZ[Ì—Ý[™^Âˆ›ÛÛ[™^Ý˜[YHÙ]Û[X™\—Ùœ›ÛWØ\™Ê\™ÜÖÌK[™^K\Ë™Ù]Û[WØ]]Üš^™YÜÚYÛ™\œÊ
+JNÂˆYˆ
+[™^Ý˜[Y
+BˆÂˆ[™^KNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YÚYÛ™\ˆ[X™\ˆŠH
+È\™ÜÖÌNÂˆ™]\›ŽÂˆBˆYˆ
+
+\™ÜËœÚ^™J
+HŠH
+\™ÜËœÚ^™J
+Hˆ
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ›[\ÈÚYÛ™\ˆÏ[X™\ˆX™[ˆÏ˜[œÜÜØY™\ÜÏˆÏÝØY™\ÜÏ—WWHŠNÂˆ™]\›ŽÂˆB‚ˆ›ÛÜÝŽ›Ü[Û˜[Ýš[™ÏˆX™[H\™ÜÖÌWNÂˆ›ÛÜÝŽ›Ü[Û˜[Ýš[™Ïˆ˜[œÜÜØY™\ÜÎÂˆYˆ
+\™ÜËœÚ^™J
+HHÊBˆÂˆ˜[œÜÜØY™\ÜÈH\™ÜÖÌ—NÂˆBˆ›ÛÜÝŽ›Ü[Û˜[Üž\Û›ÝNŽ˜XØÛÝ[ÜX›X×ØY™\ÜÏˆ[Û™\›×ØY™\ÜÎÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›][\ÚY×ÝØ[]ÜÝ]HÝ]HHÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+NÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆÜž\Û›ÝNŽ˜Y™\Ü×Ü\œÙWÚ[™›È[™›ÎÂˆ›ÛÛÚÈHÜž\Û›ÝNŽ™Ù]ØXØÛÝ[ØY™\Ü×Ùœ›ÛWÜÝ—ÛÜ—Ý\›
+[™›ËWÝØ[]O›™]\J
+K\™ÜÖÌ×KWÝØ[]Oš\×Ùœ×Ù[˜X›Y
+
+KØWÜ›Û\\ŠNÂˆYˆ
+[ÚÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YÕY™\ÜÈŠNÂˆ™]\›ŽÂˆBˆ[Û™\›×ØY™\ÜÈH[™›Ë˜Y™\ÜÎÂˆÛÛœÝÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ	›Y\ÜØYÙ\ÈH\Ë™Ù]Ø[ÛY\ÜØYÙ\Ê
+NÂˆYˆ
+
+Y\ÜØYÙ\ËœÚ^™J
+Hˆ
+HÝ]K›][\ÚYÊBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•Ø[]Ý]HÙ\È›Ý[ÝÈÚ[™Ú[™ÈÕY™\ÜÙ\È[ž[[Ü™HŠNÂˆ™]\›ŽÂˆBˆBˆ\ËœÙ]ÜÚYÛ™\ŠÝ]K[™^X™[˜[œÜÜØY™\ÜË[Û™\›×ØY™\ÜÊNÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Û\Ý
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\È\ÝŠNÂˆ™]\›ŽÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆÛÛœÝÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ	›Y\ÜØYÙ\ÈH\Ë™Ù]Ø[ÛY\ÜØYÙ\Ê
+NÂˆ\ÝÛ[\×ÛY\ÜØYÙ\ÊY\ÜØYÙ\ÊNÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Û™^
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+
+\™ÜËœÚ^™J
+HˆJH
+
+\™ÜËœÚ^™J
+HOHJH	‰ˆ
+\™ÜÖÌHOHœÞ[˜ÈŠJJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\È™^ÜÞ[˜×HŠNÂˆ™]\›ŽÂˆBˆ›ÛÛ]˜Z[H˜[ÙNÂˆÝŽ™XÝÜ[\ÎŽœ›ØÙ\ÜÚ[™×Ù]Oˆ]WÛ\ÝÂˆ›ÛÛ›Ü˜ÙWÜÞ[˜ÈH˜[ÙNÂˆZ[Ì—ÝÚÚXÙHHÂˆÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆYˆ
+
+\™ÜËœÚ^™J
+HOHJH	‰ˆ
+\™ÜÖÌHOHœÞ[˜ÈŠJBˆÂˆËÈ›Ü˜ÙHHSTÈÈ›ØÙ\ÜÈ[žHØZ][™ÈÞ[˜È[™›È[ÝYÚÛˆ]ÈÝÛˆ]ÛÝ[\ÝYÛ›Ü™BˆËÈÜÙHY\ÜØYÙ\È™XØ]\ÙH›È™YYÈ›ØÙ\ÜÈ[HØ[ˆ™HÙY[‚ˆ›Ü˜ÙWÜÞ[˜ÈHYNÂˆBˆÝš[™ÈØZ]Ü™X\ÛÛŽÂˆÂˆ]˜Z[H\Ë™Ù]Ü›ØÙ\ÜØX›WÛY\ÜØYÙ\ÊÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K›Ü˜ÙWÜÞ[˜Ë]WÛ\ÝØZ]Ü™X\ÛÛŠNÂˆBˆYˆ
+]˜Z[
+BˆÂˆ]˜Z[HÚÛÜÙWÛ[\×Ü›ØÙ\ÜÚ[™Ê]WÛ\ÝÚÚXÙJNÂˆBˆ[ÙHYˆ
+]ØZ]Ü™X\ÛÛ‹™[\J
+JBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ“›È™^Ý\ˆŠHØZ]Ü™X\ÛÛŽÂˆBˆBˆYˆ
+]˜Z[
+BˆÂˆ[\ÎŽœ›ØÙ\ÜÚ[™×Ù]H]HH]WÛ\ÝØÚÚXÙWNÂˆ›ÛÛÛÛ[X[™ÜÝXØÙ\ÜÙ[H˜[ÙNÂˆÝÚ]Ú
+]Kœ›ØÙ\ÜÚ[™ÊBˆÂˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœ™\\™WÛ][\ÚYÎ‚ˆY\ÜØYÙWÝÜš]\Š
+HŠœ™\\™WÛ][\ÚYÈŠNÂˆÛÛ[X[™ÜÝXØÙ\ÜÙ[H™\\™WÛ][\ÚY×ÛXZ[ŠÝŽ™XÝÜÝŽœÝš[™ÏŠ
+KYJNÂˆœ™XZÎÂ‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽ›XZÙWÛ][\ÚYÎ‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ›XZÙWÛ][\ÚYÈŠNÂˆÚ^™WÝ[X™\—ÛÙ—ÚÙ^WÜÙ]ÈH]K›Y\ÜØYÙWÚYËœÚ^™J
+NÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆÚY×Ø\™ÜÊ[X™\—ÛÙ—ÚÙ^WÜÙ]È
+ÈJNÂˆÚY×Ø\™ÜÖÌHHÝŽ×ÜÝš[™Ê\Ë™Ù]Û[WÜ™\]Z\™YÜÚYÛ™\œÊ
+JNÂˆ›Üˆ
+Ú^™WÝHHÈH[X™\—ÛÙ—ÚÙ^WÜÙ]ÎÈ
+ÊÚJBˆÂˆ[\ÎŽ›Y\ÜØYÙHHH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÚWJNÂˆÚY×Ø\™ÜÖÚJÌWHHK˜ÛÛ[ÂˆBˆÛÛ[X[™ÜÝXØÙ\ÜÙ[HXZÙWÛ][\ÚY×ÛXZ[ŠÚY×Ø\™ÜËYJNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽ™^Ú[™ÙWÛ][\ÚY×ÚÙ^\Î‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ™^Ú[™ÙWÛ][\ÚY×ÚÙ^\ÈŠNÂˆÚ^™WÝ[X™\—ÛÙ—ÚÙ^WÜÙ]ÈH]K›Y\ÜØYÙWÚYËœÚ^™J
+NÂˆËÈÝ\ˆ[ˆ›XZÙWÛ][\ÚYÈˆÛ›HHÙ^HÙ]È\È\˜[Y]\œË›È[WÜ™\]Z\™YÜÚYÛ™\œÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆÚY×Ø\™ÜÊ[X™\—ÛÙ—ÚÙ^WÜÙ]ÊNÂˆ›Üˆ
+Ú^™WÝHHÈH[X™\—ÛÙ—ÚÙ^WÜÙ]ÎÈ
+ÊÚJBˆÂˆ[\ÎŽ›Y\ÜØYÙHHH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÚWJNÂˆÚY×Ø\™ÜÖÚWHHK˜ÛÛ[ÂˆBˆËÈÙÎˆ\]H[\ÈÈ[˜X›H	ÚÙ^H^Ú[™ÙH›Ü˜ÙH\][™ÉÂˆÛÛ[X[™ÜÝXØÙ\ÜÙ[H^Ú[™ÙWÛ][\ÚY×ÚÙ^\×ÛXZ[ŠÚY×Ø\™ÜË˜[ÙKYJNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽ˜Ü™X]WÜÞ[˜×Ù]N‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ™^ÜÛ][\ÚY×Ú[™›ÈŠNÂˆÝŽ™XÝÜÝŽœÝš[™Ïˆ^ÜØ\™ÜÎÂˆ^ÜØ\™ÜËœ\ÚØ˜XÚÊ“STÈŠNÈËÈ[[^Hš[[˜[YBˆÛÛ[X[™ÜÝXØÙ\ÜÙ[H^ÜÛ][\ÚY×ÛXZ[Š^ÜØ\™ÜËYJNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœ›ØÙ\Ü×ÜÞ[˜×Ù]N‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠš[\ÜÛ][\ÚY×Ú[™›ÈŠNÂˆÝŽ™XÝÜÝŽœÝš[™Ïˆ[\ÜØ\™ÜÎÂˆ›Üˆ
+Ú^™WÝHHÈH]K›Y\ÜØYÙWÚYËœÚ^™J
+NÈ
+ÊÚJBˆÂˆ[\ÎŽ›Y\ÜØYÙHHH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÚWJNÂˆ[\ÜØ\™ÜËœ\ÚØ˜XÚÊK˜ÛÛ[
+NÂˆBˆÛÛ[X[™ÜÝXØÙ\ÜÙ[H[\ÜÛ][\ÚY×ÛXZ[Š[\ÜØ\™ÜËYJNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœÚYÛ—Ý‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠœÚYÛ—Û][\ÚYÈŠNÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆÚYÛ—Ø\™ÜÎÂˆ[\ÎŽ›Y\ÜØYÙHHH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÌJNÂˆÚYÛ—Ø\™ÜËœ\ÚØ˜XÚÊK˜ÛÛ[
+NÂˆÛÛ[X[™ÜÝXØÙ\ÜÙ[HÚYÛ—Û][\ÚY×ÛXZ[ŠÚYÛ—Ø\™ÜËYJNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœÝX›Z]Ý‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠœÝX›Z]Û][\ÚYÈŠNÂˆÝŽ™XÝÜÝŽœÝš[™ÏˆÝX›Z]Ø\™ÜÎÂˆ[\ÎŽ›Y\ÜØYÙHHH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÌJNÂˆÝX›Z]Ø\™ÜËœ\ÚØ˜XÚÊK˜ÛÛ[
+NÂˆÛÛ[X[™ÜÝXØÙ\ÜÙ[HÝX›Z]Û][\ÚY×ÛXZ[ŠÝX›Z]Ø\™ÜËYJNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœÙ[™Ý‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ”Ù[™ŠNÂˆ[\ÎŽ›Y\ÜØYÙHHH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÌJNÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ\Ë˜YÛY\ÜØYÙJÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K]Kœ™XÙZ]š[™×ÜÚYÛ™\—Ú[™^K\K[\ÎŽ›Y\ÜØYÙWÙ\™XÝ[ÛŽŽ›Ý]ˆK˜ÛÛ[
+NÂˆÛÛ[X[™ÜÝXØÙ\ÜÙ[HYNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœ›ØÙ\Ü×ÜÚYÛ™\—ØÛÛ™šYÎ‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ”›ØÙ\ÜÈÚYÛ™\ˆÛÛ™šYÈŠNÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›Y\ÜØYÙHHH\Ë™Ù]ÛY\ÜØYÙWØžWÚY
+]K›Y\ÜØYÙWÚYÖÌJNÂˆ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆYHH\Ë™Ù]ÜÚYÛ™\Š
+NÂˆ[\ÎŽ›][\ÚY×ÝØ[]ÜÝ]HÝ]HHÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+NÂˆYˆ
+[YK˜]]×ØÛÛ™šY×Ü[›š[™ÊBˆÂˆËÈYˆ›È]]ËXÛÛ™šYÈ\È[›š[™ËHÛÛ™šYÈÙ[X^H™H[œÛÛXÚ]YÜˆ›Ø›[X]XÂˆËÈÛÈÚÝÈÚ]\œš]™Y[™\ÚÈ›ÜˆÛÛ™š\›X][Ûˆ™Y›Ü™HZÚ[™È][‚ˆÝŽ™XÝÜ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆÚYÛ™\œÎÂˆ\Ë[œXÚ×ÜÚYÛ™\—ØÛÛ™šYÊÝ]KK˜ÛÛ[ÚYÛ™\œÊNÂˆ\ÝÜÚYÛ™\œÊÚYÛ™\œÊNÂˆYˆ
+]\Ù\—ØÛÛ™š\›\ÊŠ”™\XÙHÝ\œ™[ÚYÛ™\ˆÛÛ™šYÈÚ]HÛ™H\Ü^YYX›Ý™OÈŠJJBˆÂˆœ™XZÎÂˆBˆYˆ
+]\Ù\—ØÛÛ™š\›\×Ø]]×ØÛÛ™šYÊ
+JBˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ–[ÝHØ[ˆ\ÙHH›[\È[]WˆÛÛ[X[™È[]H[žH[Ø[YY\ÜØYÙHŠNÂˆœ™XZÎÂˆBˆBˆ\Ëœ›ØÙ\Ü×ÜÚYÛ™\—ØÛÛ™šYÊÝ]KK˜ÛÛ[
+NÂˆ\ËœÝÜØ]]×ØÛÛ™šYÊ
+NÂˆ\ÝÜÚYÛ™\œÊ\Ë™Ù]Ø[ÜÚYÛ™\œÊ
+JNÂˆÛÛ[X[™ÜÝXØÙ\ÜÙ[HYNÂˆœ™XZÎÂˆB‚ˆØ\ÙH[\ÎŽ›Y\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽœ›ØÙ\Ü×Ø]]×ØÛÛ™šY×Ù]N‚ˆÂˆY\ÜØYÙWÝÜš]\Š
+HŠ”›ØÙ\ÜÈ]]ÈÛÛ™šYÈ]HŠNÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ›Üˆ
+Ú^™WÝHHÈH]K›Y\ÜØYÙWÚYËœÚ^™J
+NÈ
+ÊÚJBˆÂˆ\Ëœ›ØÙ\Ü×Ø]]×ØÛÛ™šY×Ù]WÛY\ÜØYÙJ]K›Y\ÜØYÙWÚYÖÚWJNÂˆBˆ\ËœÝÜØ]]×ØÛÛ™šYÊ
+NÂˆ\ÝÜÚYÛ™\œÊ\Ë™Ù]Ø[ÜÚYÛ™\œÊ
+JNÂˆYÜÚYÛ™\—ØÛÛ™šY×ÛY\ÜØYÙ\Ê
+NÂˆÛÛ[X[™ÜÝXØÙ\ÜÙ[HYNÂˆœ™XZÎÂˆB‚ˆY˜][‚ˆY\ÜØYÙWÝÜš]\Š
+HŠ“›Ý[™È™XYHÈ›ØÙ\ÜÈŠNÂˆœ™XZÎÂˆB‚ˆYˆ
+ÛÛ[X[™ÜÝXØÙ\ÜÙ[
+BˆÂˆÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ\ËœÙ]ÛY\ÜØYÙ\×Ü›ØÙ\ÜÙY
+]JNÂˆ\Ú×ÜÙ[™Ø[Ü™XYWÛY\ÜØYÙ\Ê
+NÂˆBˆBˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÞ[˜ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÞ[˜ÈŠNÂˆ™]\›ŽÂˆBˆËÈ›Ü˜ÙHHÝ\ÙˆH™]ÈÞ[˜È›Ý[™›Üˆ^Ù\[Û˜[Ø\Ù\ÈÚ\™HÛÛY][™ÈÙ[Ü›Û™ÂˆËÈØ[ˆK™ËˆÛÛ™HH›Ø›[H•\ÈÚYÛ˜]\™HØ\ÈXYHÚ]Ý[H]HˆY\ˆžZ[™ÈÂˆËÈÜ™X]Hˆ˜[œØXÝ[ÛœÈ[ˆH›ÝÈÛÛYZÝÂˆËÈÛÙH\ÈY[XØ[ÈHÛÙH›Üˆ	ÛY\ÜØYÙWÜ›ØÙ\ÜÚ[™ÎŽ˜Ü™X]WÜÞ[˜×Ù]IÂˆY\ÜØYÙWÝÜš]\Š
+HŠ™^ÜÛ][\ÚY×Ú[™›ÈŠNÂˆÝŽ™XÝÜÝŽœÝš[™Ïˆ^ÜØ\™ÜÎÂˆ^ÜØ\™ÜËœ\ÚØ˜XÚÊ“STÈŠNÈËÈ[[^Hš[[˜[YBˆ^ÜÛ][\ÚY×ÛXZ[Š^ÜØ\™ÜËYJNÂˆ\Ú×ÜÙ[™Ø[Ü™XYWÛY\ÜØYÙ\Ê
+NÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ý˜[œÙ™\ŠÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆËÈ]	ÜÈÛÈÛÛ\XØ]YÈÚXÚÈ[žH\™Ý[Y[È\™K\Ý]	Ý˜[œÙ™\—ÛXZ[‰ÈÈHÚÛH›Ø‚ˆ˜[œÙ™\—ÛXZ[Š\™ÜËYJNÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ù[]JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\È[]H
+Y\ÜØYÙWÚYˆ[
+HŠNÂˆ™]\›ŽÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+\™ÜÖÌHOH˜[ŠBˆÂˆYˆ
+\Ù\—ØÛÛ™š\›\ÊŠ‘[]H[Y\ÜØYÙ\ÏÈŠJJBˆÂˆ\Ë™[]WØ[ÛY\ÜØYÙ\Ê
+NÂˆBˆBˆ[ÙBˆÂˆ[\ÎŽ›Y\ÜØYÙHNÂˆ›ÛÛ˜[YÚYHÙ]ÛY\ÜØYÙWÙœ›ÛWØ\™Ê\™ÜÖÌKJNÂˆYˆ
+˜[YÚY
+BˆÂˆËÈYˆÛ›HHÚ[™ÛHY\ÜØYÙH[™›Ý[[]H]™[ˆYˆ[œÙ[È[œ›ØÙ\ÜÙYˆ\Ë™[]WÛY\ÜØYÙJKšY
+NÂˆBˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÙ[™
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ\Ú×ÜÙ[™Ø[Ü™XYWÛY\ÜØYÙ\Ê
+NÂˆ™]\›ŽÂˆBˆ[ÙHYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÙ[™ÏY\ÜØYÙWÚY—HŠNÂˆ™]\›ŽÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆ[\ÎŽ›Y\ÜØYÙHNÂˆ›ÛÛ˜[YÚYHÙ]ÛY\ÜØYÙWÙœ›ÛWØ\™Ê\™ÜÖÌKJNÂˆYˆ
+˜[YÚY
+BˆÂˆ\ËœÙ[™ÛY\ÜØYÙJÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+KKšY
+NÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ü™XÙZ]™JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\È™XÙZ]™HŠNÂˆ™]\›ŽÂˆBˆÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ™]×ÛY\ÜØYÙ\ÎÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆ›ÛÛ]˜Z[H\Ë˜ÚXÚ×Ù›Ü—ÛY\ÜØYÙ\ÊÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+K™]×ÛY\ÜØYÙ\ÊNÂˆYˆ
+]˜Z[
+BˆÂˆ\ÝÛ[\×ÛY\ÜØYÙ\Ê™]×ÛY\ÜØYÙ\ÊNÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ù^Ü
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\È^ÜY\ÜØYÙWÚYˆŠNÂˆ™]\›ŽÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›Y\ÜØYÙHNÂˆ›ÛÛ˜[YÚYHÙ]ÛY\ÜØYÙWÙœ›ÛWØ\™Ê\™ÜÖÌKJNÂˆYˆ
+˜[YÚY
+BˆÂˆÛÛœÝÝŽœÝš[™Èš[[˜[YHH›[\×ÛY\ÜØYÙWØÛÛ[ŽÂˆYˆ
+WÝØ[]OœØ]™WÝ×Ùš[Jš[[˜[YKK˜ÛÛ[
+JBˆÂˆÝXØÙ\Ü×Û\Ù×ÝÜš]\Š
+HŠ“Y\ÜØYÙHÛÛ[Ø]™YÎˆŠHš[[˜[YNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘˜Z[YÈØ]™HY\ÜØYÙHÛÛ[ŠNÂˆBˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Û›ÝJÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆÛÛœÝÝŽ™XÝÜ[\ÎŽ›Y\ÜØYÙOˆ	›Y\ÜØYÙ\ÈH\Ë™Ù]Ø[ÛY\ÜØYÙ\Ê
+NÂˆ›Üˆ
+Ú^™WÝHHÈHY\ÜØYÙ\ËœÚ^™J
+NÈ
+ÊÚJBˆÂˆÛÛœÝ[\ÎŽ›Y\ÜØYÙH	›HHY\ÜØYÙ\ÖÚWNÂˆYˆ
+
+K\HOH[\ÎŽ›Y\ÜØYÙWÝ\NŽ››ÝJH	‰ˆ
+KœÝ]HOH[\ÎŽ›Y\ÜØYÙWÜÝ]NŽØZ][™ÊJBˆÂˆÚÝ×ÛY\ÜØYÙJJNÂˆBˆBˆ™]\›ŽÂˆBˆYˆ
+\™ÜËœÚ^™J
+HŠBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\È›ÝHÏX™[ˆ^—HŠNÂˆ™]\›ŽÂˆBˆZ[Ì—ÝÚYÛ™\—Ú[™^Âˆ›ÛÛ›Ý[™H\Ë™Ù]ÜÚYÛ™\—Ú[™^ØžWÛX™[
+\™ÜÖÌKÚYÛ™\—Ú[™^
+NÂˆYˆ
+Y›Ý[™
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“›ÈÚYÛ™\ˆ›Ý[™Ú]X™[ŠH\™ÜÖÌNÂˆ™]\›ŽÂˆBˆÝŽœÝš[™È›ÝHHˆŽÂˆ›Üˆ
+Ú^™WÝˆHNÈˆ\™ÜËœÚ^™J
+NÈ
+ÊÛŠBˆÂˆYˆ
+ˆˆJBˆÂˆ›ÝH
+ÏHˆŽÂˆBˆ›ÝH
+ÏH\™ÜÖÛ—NÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ\Ë˜YÛY\ÜØYÙJÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+KÚYÛ™\—Ú[™^[\ÎŽ›Y\ÜØYÙWÝ\NŽ››ÝKˆ[\ÎŽ›Y\ÜØYÙWÙ\™XÝ[ÛŽŽ›Ý]›ÝJNÂˆ\Ú×ÜÙ[™Ø[Ü™XYWÛY\ÜØYÙ\Ê
+NÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÚÝÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÚÝÈY\ÜØYÙWÚYˆŠNÂˆ™]\›ŽÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›Y\ÜØYÙHNÂˆ›ÛÛ˜[YÚYHÙ]ÛY\ÜØYÙWÙœ›ÛWØ\™Ê\™ÜÖÌKJNÂˆYˆ
+˜[YÚY
+BˆÂˆÚÝ×ÛY\ÜØYÙJJNÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÙ]
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ›ÛÛÙ]H\™ÜËœÚ^™J
+HOHŽÂˆ›ÛÛ]Y\žHH\™ÜËœÚ^™J
+HOHNÂˆYˆ
+\Ù]	‰ˆ\]Y\žJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÙ]Ü[Û—Û˜[YOˆÏÜ[Û—Ý˜[YO—HŠNÂˆ™]\›ŽÂˆBˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆYˆ
+\™ÜÖÌHOH˜]]Ë\Ù[™ŠBˆÂˆYˆ
+Ù]
+BˆÂˆ›ÛÛ™\Ý[Âˆ›ÛÛÚÈH\œÙWØ›ÛÛ
+\™ÜÖÌWK™\Ý[
+NÂˆYˆ
+ÚÊBˆÂˆ\ËœÙ]Ø]]×ÜÙ[™
+™\Ý[
+NÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•Ü›Û™ÈÜ[Ûˆ˜[YHŠNÂˆBˆBˆ[ÙBˆÂˆY\ÜØYÙWÝÜš]\Š
+H
+\Ë™Ù]Ø]]×ÜÙ[™
+
+HÈŠ]]Ë\Ù[™\ÈÛˆŠHˆŠ]]Ë\Ù[™\ÈÙ™ˆŠJNÂˆBˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•[šÛ›ÝÛˆÜ[ÛˆŠNÂˆBŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ú[
+ÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HˆJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[[\ÈÏÝX˜ÛÛ[X[™—HŠNÂˆ™]\›ŽÂˆBˆÝŽ™XÝÜÝŽœÝš[™Ïˆ[Ø\™ÜÎÂˆ[Ø\™ÜËœ\ÚØ˜XÚÊ›[\ÈŠNÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ[Ø\™ÜËœ\ÚØ˜XÚÊ\™ÜÖÌJNÂˆBˆ[
+[Ø\™ÜÊNÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÙ[™ÜÚYÛ™\—ØÛÛ™šYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÙ[™ÜÚYÛ™\—ØÛÛ™šYÈŠNÂˆ™]\›ŽÂˆBˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+[\ËœÚYÛ™\—ØÛÛ™šY×ØÛÛ\]J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ”ÚYÛ™\ˆÛÛ™šYÈ›ÝY]ÛÛ\]HŠNÂˆ™]\›ŽÂˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆYÜÚYÛ™\—ØÛÛ™šY×ÛY\ÜØYÙ\Ê
+NÂˆ\Ú×ÜÙ[™Ø[Ü™XYWÛY\ÜØYÙ\Ê
+NÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÝ\Ø]]×ØÛÛ™šYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆZ[Ì—ÝÝ\—ÜÚYÛ™\œÈH\Ë™Ù]Û[WØ]]Üš^™YÜÚYÛ™\œÊ
+HHNÂˆÚ^™WÝ\™Ü×ÜÚ^™HH\™ÜËœÚ^™J
+NÂˆYˆ
+
+\™Ü×ÜÚ^™HOH
+H	‰ˆ
+\™Ü×ÜÚ^™HOHÝ\—ÜÚYÛ™\œÊJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÝ\Ø]]×ØÛÛ™šYÈÏX™[ˆX™[ˆ‹‹—HŠNÂˆ™]\›ŽÂˆBˆYˆ
+
+\™Ü×ÜÚ^™HOH
+H	‰ˆ[\ËœÚYÛ™\—ÛX™[×ØÛÛ\]J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\™H\™HÚYÛ™\œÈÚ]Ý]HX™[Ù]ˆÛÛ\]HX™[È™Y›Ü™H]]ËXÛÛ™šYÈÜˆÜXÚYžH[H\È\˜[Y]\œÈ\™KˆŠNÂˆ™]\›ŽÂˆBˆ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆYHH\Ë™Ù]ÜÚYÛ™\Š
+NÂˆYˆ
+YK˜]]×ØÛÛ™šY×Ü[›š[™ÊBˆÂˆYˆ
+]\Ù\—ØÛÛ™š\›\ÊŠ]]ËXÛÛ™šYÈ\È[™XYH[›š[™ËˆØ[˜Ù[[™™\Ý\ÈŠJJBˆÂˆ™]\›ŽÂˆBˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ[\ÎŽ›][\ÚY×ÝØ[]ÜÝ]HÝ]HHÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+NÂˆYˆ
+\™Ü×ÜÚ^™HOH
+BˆÂˆËÈÙ]
+ÜˆÝ™\Üš]JH[HX™[È^Ù\›YHˆœ›ÛHH\™Ý[Y[Âˆ›Üˆ
+Z[Ì—ÝHHNÈH
+Ý\—ÜÚYÛ™\œÈ
+ÈJNÈ
+ÊÚJBˆÂˆ\ËœÙ]ÜÚYÛ™\ŠÝ]KK\™ÜÖÚHHWK›ÛÜÝŽ››Û™K›ÛÜÝŽ››Û™JNÂˆBˆBˆ\ËœÝ\Ø]]×ØÛÛ™šYÊÝ]JNÂˆËÈ\ÝHÚYÛ™\œÈÈÚÝÈHÙ[™\˜]Y]]ËXÛÛ™šYÈÚÙ[œÂˆ\ÝÜÚYÛ™\œÊ\Ë™Ù]Ø[ÜÚYÛ™\œÊ
+JNÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ØÛÛ™šY×ØÚXÚÜÝ[JÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÛÛ™šY×ØÚXÚÜÝ[HŠNÂˆ™]\›ŽÂˆBˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆY\ÜØYÙWÝÜš]\Š
+H\Ë™Ù]ØÛÛ™šY×ØÚXÚÜÝ[J
+NÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×ÜÝÜØ]]×ØÛÛ™šYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\ÈÝÜØ]]×ØÛÛ™šYÈŠNÂˆ™]\›ŽÂˆBˆYˆ
+]\Ù\—ØÛÛ™š\›\ÊŠ‘[]H[žH]]ËXÛÛ™šYÈÚÙ[œÈ[™ÝÜ]]ËXÛÛ™šYÏÈŠJJBˆÂˆ™]\›ŽÂˆBˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ\ËœÝÜØ]]×ØÛÛ™šYÊ
+NÂŸB‚›ÚYÚ[\WÝØ[]Ž›[\×Ø]]×ØÛÛ™šYÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆYˆ
+\™ÜËœÚ^™J
+HOHJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•\ØYÙNˆ[\È]]×ØÛÛ™šYÈ]]×ØÛÛ™šY×ÝÚÙ[ˆŠNÂˆ™]\›ŽÂˆBˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆÝŽœÝš[™ÈY\ÝYÝÚÙ[ŽÂˆYˆ
+[\Ë˜ÚXÚ×Ø]]×ØÛÛ™šY×ÝÚÙ[Š\™ÜÖÌKY\ÝYÝÚÙ[ŠJBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[Y]]ËXÛÛ™šYÈÚÙ[ˆŠNÂˆ™]\›ŽÂˆBˆYˆ
+]\Ù\—ØÛÛ™š\›\×Ø]]×ØÛÛ™šYÊ
+JBˆÂˆ™]\›ŽÂˆBˆ[\ÎŽ˜]]Üš^™YÜÚYÛ™\ˆYHH\Ë™Ù]ÜÚYÛ™\Š
+NÂˆYˆ
+YK˜]]×ØÛÛ™šY×Ü[›š[™ÊBˆÂˆYˆ
+]\Ù\—ØÛÛ™š\›\ÊŠ]]ËXÛÛ™šYÈ[™XYH[›š[™ËˆØ[˜Ù[[™™\Ý\ÈŠJJBˆÂˆ™]\›ŽÂˆBˆBˆÐÒ×ÒQWÔÐÓÔJ
+NÂˆ\Ë˜YØ]]×ØÛÛ™šY×Ù]WÛY\ÜØYÙJÙ]Û][\ÚY×ÝØ[]ÜÝ]J
+KY\ÝYÝÚÙ[ŠNÂˆ\Ú×ÜÙ[™Ø[Ü™XYWÛY\ÜØYÙ\Ê
+NÂŸB‚˜›ÛÛÚ[\WÝØ[]Ž›[\ÊÛÛœÝÝŽ™XÝÜÝŽœÝš[™Ïˆ	˜\™ÜÊBžÂˆÒPÒ×ÓUSTÒQ×ÑSP“Q
+
+NÂˆžBˆÂˆWÝØ[]O™Ù]Û][\ÚY×ÝØ[]ÜÝ]J
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ“STÈ›Ý]˜Z[X›H[ˆ\ÈØ[]ŠNÂˆ™]\›ˆYNÂˆB‚ˆžBˆÂˆ[\ÎŽ›Y\ÜØYÙWÜÝÜ™Iˆ\ÈHWÝØ[]O™Ù]ÛY\ÜØYÙWÜÝÜ™J
+NÂˆYˆ
+\™ÜËœÚ^™J
+HOH
+BˆÂˆ[\×Ú[™›Ê\™ÜÊNÂˆ™]\›ˆYNÂˆB‚ˆÛÛœÝÝŽœÝš[™È	œÝX—ØÛÛ[X[™H\™ÜÖÌNÂˆÝŽ™XÝÜÝŽœÝš[™Ïˆ[\×Ø\™ÜÈH\™ÜÎÂˆ[\×Ø\™ÜË™\˜\ÙJ[\×Ø\™ÜË˜™YÚ[Š
+JNÂ‚ˆYˆ
+ÝX—ØÛÛ[X[™OHš[š]ŠBˆÂˆ[\×Ú[š]
+[\×Ø\™ÜÊNÂˆ™]\›ˆYNÂˆBˆYˆ
+[\Ë™Ù]ØXÝ]™J
+JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ•HSTÈ\È›ÝXÝ]™KˆXÝ]˜]H\Ú[™ÈH›[\È[š]ˆÛÛ[X[™ŠNÂˆ™]\›ˆYNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHš[™›ÈŠBˆÂˆ[\×Ú[™›Ê[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÚYÛ™\ˆŠBˆÂˆ[\×ÜÚYÛ™\Š[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH›\ÝŠBˆÂˆ[\×Û\Ý
+[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH›™^ŠBˆÂˆ[\×Û™^
+[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÞ[˜ÈŠBˆÂˆ[\×ÜÞ[˜Ê[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH˜[œÙ™\ˆŠBˆÂˆ[\×Ý˜[œÙ™\Š[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH™[]HŠBˆÂˆ[\×Ù[]J[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÙ[™ŠBˆÂˆ[\×ÜÙ[™
+[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœ™XÙZ]™HŠBˆÂˆ[\×Ü™XÙZ]™J[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH™^ÜŠBˆÂˆ[\×Ù^Ü
+[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH››ÝHŠBˆÂˆ[\×Û›ÝJ[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÚÝÈŠBˆÂˆ[\×ÜÚÝÊ[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÙ]ŠBˆÂˆ[\×ÜÙ]
+[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHš[ŠBˆÂˆ[\×Ú[
+[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÙ[™ÜÚYÛ™\—ØÛÛ™šYÈŠBˆÂˆ[\×ÜÙ[™ÜÚYÛ™\—ØÛÛ™šYÊ[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÝ\Ø]]×ØÛÛ™šYÈŠBˆÂˆ[\×ÜÝ\Ø]]×ØÛÛ™šYÊ[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH˜ÛÛ™šY×ØÚXÚÜÝ[HŠBˆÂˆ[\×ØÛÛ™šY×ØÚXÚÜÝ[J[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OHœÝÜØ]]×ØÛÛ™šYÈŠBˆÂˆ[\×ÜÝÜØ]]×ØÛÛ™šYÊ[\×Ø\™ÜÊNÂˆBˆ[ÙHYˆ
+ÝX—ØÛÛ[X[™OH˜]]×ØÛÛ™šYÈŠBˆÂˆ[\×Ø]]×ØÛÛ™šYÊ[\×Ø\™ÜÊNÂˆBˆ[ÙBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ’[˜[YSTÈÝX˜ÛÛ[X[™ŠNÂˆBˆBˆØ]Ú
+ÛÛœÝÛÛÎŽ™\œ›ÜŽŽ››×ØÛÛ›™XÝ[Û—Ý×ÙY[[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›Üˆ[ˆSTÈÛÛ[X[™ˆŠHKÚ]
+
+HˆˆKœ™\]Y\Ý
+
+NÂˆBˆØ]Ú
+ÛÛœÝÝŽ™^Ù\[Ûˆ	™JBˆÂˆ˜Z[Û\Ù×ÝÜš]\Š
+HŠ‘\œ›Üˆ[ˆSTÈÛÛ[X[™ˆŠHKÚ]
+
+NÂˆ’S•ÕTÐQÑJTÐQÑWÓSTÊNÂˆ™]\›ˆYNÂˆBˆ™]\›ˆYNÂŸB‹ËÈ[™STÈKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKKB

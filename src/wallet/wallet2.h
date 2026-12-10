@@ -252,6 +252,14 @@ private:
     bool can_sign_transparent_pq() const noexcept;
     std::string create_transparent_pq_address();
     std::string get_transparent_pq_address() const;
+    struct transparent_pq_balance
+    {
+      uint64_t legacy = 0;
+      uint64_t protected_amount = 0;
+      uint64_t unclassified = 0;
+    };
+    transparent_pq_balance get_transparent_pq_balance(uint32_t account_index,
+                                                      bool strict = false) const;
 
     using multisig_info = wallet2_basic::multisig_info;
 
