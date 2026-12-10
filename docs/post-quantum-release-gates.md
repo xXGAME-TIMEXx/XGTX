@@ -11,6 +11,7 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | Wallet construction and protected-decoy filtering | Full Ubuntu compile; source review required | PARTIAL |
 | Daemon-backed lifecycle and reorg/prune | Dedicated integration fixture | BLOCKED |
 | Backup/restore/interruption/offline signing | Dedicated wallet fixture | BLOCKED |
+| Pinned OpenSSL 3.5 ML-DSA round trip/tamper test | CI source checksum + provider-required test | AUTOMATED |
 | Official NIST ML-DSA KATs | Pinned-provider vector report | BLOCKED |
 | Resource/fee limits | Multi-platform benchmark report and review | BLOCKED |
 | Independent audit | Published reports and resolved findings | BLOCKED |

@@ -62,6 +62,8 @@ public:
 void real_provider_round_trip() {
   openssl_signer signer;
   if (!signer.supports(scheme::ml_dsa_65)) {
+    check(std::getenv("XGTX_REQUIRE_PQ_PROVIDER") == nullptr,
+          "required OpenSSL ML-DSA-65 provider unavailable");
     std::cout << "OpenSSL ML-DSA-65 unavailable; provider integration test skipped\n";
     return;
   }
