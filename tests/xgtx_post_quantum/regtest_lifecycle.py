@@ -66,6 +66,7 @@ def stop(process):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("daemon")
+    parser.add_argument("--wallet-lifecycle")
     parser.add_argument("--port", type=int, default=49180)
     args = parser.parse_args()
     root = tempfile.mkdtemp(prefix="xgtx-pq-regtest-")
@@ -94,6 +95,10 @@ def main():
         final_info = rpc(args.port, "hard_fork_info")
         if final_info.get("version") != 17:
             raise RuntimeError("HF17 lost after rollback/prune")
+        if args.wallet_lifecycle:
+            wallet_path = os.path.join(root, "pq-wallet")
+            subprocess.run([args.wallet_lifecycle, wallet_path,
+                "127.0.0.1:{}".format(args.port)], check=True, timeout=180)
         print("PASS: isolated HF17 mine, restart, rollback, remine and prune lifecycle")
     finally:
         if process is not None:

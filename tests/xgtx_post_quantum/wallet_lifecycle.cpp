@@ -1,0 +1,99 @@
+#include <chrono>
+#include <cstdlib>
+#include <iostream>
+#include <set>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "cryptonote_basic/cryptonote_format_utils.h"
+#include "cryptonote_config.h"
+#include "rpc/core_rpc_server_commands_defs.h"
+#include "wallet/wallet2.h"
+
+namespace
+{
+bool mine(const std::string& daemon, const std::string& address, std::uint64_t blocks)
+{
+  epee::net_utils::http::http_simple_client client;
+  cryptonote::COMMAND_RPC_GENERATEBLOCKS::request request{};
+  cryptonote::COMMAND_RPC_GENERATEBLOCKS::response response{};
+  request.amount_of_blocks = blocks;
+  request.wallet_address = address;
+  return client.set_server(daemon, boost::none) &&
+      epee::net_utils::invoke_http_json_rpc("/json_rpc", "generateblocks", request,
+          response, client, std::chrono::seconds(30)) &&
+      response.status == CORE_RPC_STATUS_OK;
+}
+
+void refresh(tools::wallet2& wallet)
+{
+  std::uint64_t fetched = 0;
+  bool received = false;
+  bool ok = false;
+  if (!wallet.refresh(true, fetched, received, ok) || !ok)
+    throw std::runtime_error("wallet refresh failed");
+}
+}
+
+int main(int argc, char** argv)
+try
+{
+  if (argc != 3)
+    throw std::runtime_error("usage: xgtx_pq_wallet_lifecycle <wallet-path> <daemon-host:port>");
+
+  const std::string wallet_path = argv[1];
+  const std::string daemon = argv[2];
+  tools::wallet2 wallet(cryptonote::MAINNET);
+  wallet.generate(wallet_path, "");
+  wallet.init(daemon);
+  wallet.set_trusted_daemon(true);
+  const std::string classic_address =
+      wallet.get_account().get_public_address_str(cryptonote::MAINNET);
+  wallet.create_transparent_pq_address();
+
+  if (!mine(daemon, classic_address, 80))
+    throw std::runtime_error("initial mining failed");
+  refresh(wallet);
+  const std::uint64_t unlocked = wallet.unlocked_balance(0, true);
+  if (unlocked == 0)
+    throw std::runtime_error("mined balance did not unlock");
+
+  cryptonote::tx_destination_entry destination{};
+  destination.addr = wallet.get_account().get_keys().m_account_address;
+  destination.amount = unlocked;
+  std::vector<cryptonote::tx_destination_entry> destinations{destination};
+  tools::wallet2::unique_index_container subtract_fee{0};
+  auto migration = wallet.create_transactions_2(destinations, 15,
+      tools::fee_priority::Default, {}, 0, {}, subtract_fee, nullptr, true);
+  if (migration.empty() || migration.front().tx.version < XGTX_PQ_TRANSACTION_VERSION ||
+      !migration.front().tx.pq_proofs.empty())
+    throw std::runtime_error("migration transaction shape invalid");
+  wallet.commit_tx(migration);
+  if (!mine(daemon, classic_address, 12))
+    throw std::runtime_error("migration confirmation mining failed");
+  refresh(wallet);
+  const auto after_migration = wallet.get_transparent_pq_balance(0);
+  if (after_migration.protected_amount == 0)
+    throw std::runtime_error("wallet did not classify migrated output as protected");
+
+  destination.amount = after_migration.protected_amount;
+  destinations.assign(1, destination);
+  auto protected_spend = wallet.create_transactions_2(destinations, 15,
+      tools::fee_priority::Default, {}, 0, {}, subtract_fee);
+  if (protected_spend.empty() || protected_spend.front().tx.version < XGTX_PQ_TRANSACTION_VERSION ||
+      protected_spend.front().tx.pq_proofs.empty())
+    throw std::runtime_error("protected spend did not carry ML-DSA proofs");
+  wallet.commit_tx(protected_spend);
+  if (!mine(daemon, classic_address, 2))
+    throw std::runtime_error("protected spend confirmation mining failed");
+  refresh(wallet);
+
+  std::cout << "PASS: funded wallet, transparent migration, protected ML-DSA spend and confirmation\n";
+  return EXIT_SUCCESS;
+}
+catch (const std::exception& error)
+{
+  std::cerr << "FAIL: " << error.what() << '\n';
+  return EXIT_FAILURE;
+}

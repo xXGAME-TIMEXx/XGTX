@@ -28,3 +28,8 @@ target_compile_features(xgtx_pq_benchmark PRIVATE cxx_std_17)
 target_compile_options(xgtx_pq_benchmark PRIVATE -Wall -Wextra -Werror)
 target_include_directories(xgtx_pq_benchmark PRIVATE ../../src/xgtx_post_quantum)
 target_link_libraries(xgtx_pq_benchmark PRIVATE OpenSSL::Crypto)
+
+add_executable(xgtx_pq_wallet_lifecycle wallet_lifecycle.cpp)
+target_compile_features(xgtx_pq_wallet_lifecycle PRIVATE cxx_std_17)
+target_compile_options(xgtx_pq_wallet_lifecycle PRIVATE -Wall -Wextra -Werror)
+target_link_libraries(xgtx_pq_wallet_lifecycle PRIVATE wallet cryptonote_core common cncrypto epee ${Boost_PROGRAM_OPTIONS_LIBRARY} ${CMAKE_THREAD_LIBS_INIT} ${EXTRA_LIBRARIES})
