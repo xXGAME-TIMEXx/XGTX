@@ -10,12 +10,14 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | Activation and malformed transaction rejection | `tx_verification_utils.ver_input_proofs_rings` | AUTOMATED |
 | Wallet construction and protected-decoy filtering | Full Ubuntu compile; source review required | PARTIAL |
 | Daemon-backed lifecycle and reorg/prune | Dedicated integration fixture | BLOCKED |
-| Backup/restore/interruption/offline signing | Dedicated wallet fixture | BLOCKED |
+| Encrypted backup/restore and watch-only refusal | wallet_storage.transparent_pq_* | AUTOMATED |
+| Interrupted broadcast/restart/offline signing | Dedicated wallet fixture | BLOCKED |
 | Pinned OpenSSL 3.5 ML-DSA round trip/tamper test | CI source checksum + provider-required test | AUTOMATED |
 | Official NIST ML-DSA validation vectors | Pinned NIST ACVP decisions in CI | AUTOMATED |
 | Resource/fee limits | CI benchmark exists; multi-platform report and reviewed limits required | PARTIAL |
 | Independent audit | Published reports and resolved findings | BLOCKED |
-| Reproducible release builds | Signed build manifests | BLOCKED |
+| Focused PQ build reproducibility | Two-build byte comparison on Ubuntu matrix | AUTOMATED |
+| Reproducible release builds | Signed manifests for every release binary/platform | BLOCKED |
 | Activation height | Separate reviewed release | BLOCKED |
 
 ## Current operational state

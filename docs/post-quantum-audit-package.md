@@ -46,6 +46,10 @@ The `Post-quantum v3 build` workflow must build and run:
 - `cn_format_utils.pq_v3_*` for wire-format, hash and pruning behavior;
 - `tx_verification_utils.ver_input_proofs_rings` for activation boundaries,
   proofless migration, malformed commitments and incomplete proof sets.
+- `wallet_storage.transparent_pq_*` for encrypted full-wallet recovery and
+  omission of the signing key from watch-only wallets;
+- `xgtx_pq_benchmark` on Ubuntu 22.04 and 24.04, including two-build byte
+  comparison of the focused PQ benchmark binary.
 
 Timing output is diagnostic only. Hardware-dependent timing is never a
 consensus pass/fail rule.
@@ -66,10 +70,9 @@ consensus pass/fail rule.
 The feature must remain disabled until all of these are closed with recorded
 evidence:
 
-- official NIST ML-DSA-65 known-answer vectors against the pinned release provider;
 - independent cryptographic, consensus and privacy audit;
 - daemon-backed mine/migrate/restart/spend/reorg/prune test;
-- wallet backup, restore and interrupted-migration test;
+- interrupted-migration/restart test;
 - offline-signing and dishonest-daemon integration test;
 - reviewed transaction/block resource limits and fee policy;
 - reproducible builds for every supported release platform;
