@@ -13,6 +13,11 @@
 
 namespace
 {
+void stage(const char* value)
+{
+  std::cerr << "STAGE: " << value << std::endl;
+}
+
 bool mine(const std::string& daemon, const std::string& address, std::uint64_t blocks)
 {
   epee::net_utils::http::http_simple_client client;
@@ -55,6 +60,7 @@ try
       wallet.get_account().get_public_address_str(cryptonote::MAINNET);
   wallet.create_transparent_pq_address();
 
+  stage("mine initial rewards");
   if (!mine(daemon, classic_address, 80))
     throw std::runtime_error("initial mining failed");
   refresh(wallet);
@@ -69,6 +75,7 @@ try
   if (unlocked == 0)
     throw std::runtime_error("mined balance did not unlock");
 
+  stage("construct migration");
   cryptonote::tx_destination_entry destination{};
   destination.addr = wallet.get_account().get_keys().m_account_address;
   destination.amount = unlocked;
@@ -79,7 +86,9 @@ try
   if (migration.empty() || migration.front().tx.version < XGTX_PQ_TRANSACTION_VERSION ||
       !migration.front().tx.pq_proofs.empty())
     throw std::runtime_error("migration transaction shape invalid");
+  stage("commit migration");
   wallet.commit_tx(migration);
+  stage("confirm migration");
   if (!mine(daemon, classic_address, 12))
     throw std::runtime_error("migration confirmation mining failed");
   refresh(wallet);
@@ -87,6 +96,7 @@ try
   if (after_migration.protected_amount == 0)
     throw std::runtime_error("wallet did not classify migrated output as protected");
 
+  stage("construct protected spend");
   destination.amount = after_migration.protected_amount;
   destinations.assign(1, destination);
   auto protected_spend = wallet.create_transactions_2(destinations, 15,
@@ -94,7 +104,9 @@ try
   if (protected_spend.empty() || protected_spend.front().tx.version < XGTX_PQ_TRANSACTION_VERSION ||
       protected_spend.front().tx.pq_proofs.empty())
     throw std::runtime_error("protected spend did not carry ML-DSA proofs");
+  stage("commit protected spend");
   wallet.commit_tx(protected_spend);
+  stage("confirm protected spend");
   if (!mine(daemon, classic_address, 2))
     throw std::runtime_error("protected spend confirmation mining failed");
   refresh(wallet);
