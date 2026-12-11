@@ -14,7 +14,7 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | Interrupted broadcast/restart/offline signing | Dedicated wallet fixture | BLOCKED |
 | Pinned OpenSSL 3.5 ML-DSA round trip/tamper test | CI source checksum + provider-required test | AUTOMATED |
 | Official NIST ML-DSA validation vectors | Pinned NIST ACVP decisions in CI | AUTOMATED |
-| Resource/fee limits | CI benchmark exists; multi-platform report and reviewed limits required | PARTIAL |
+| Resource/fee limits | `docs/post-quantum-resource-policy.md`; testnet stress review required | PARTIAL |
 | Independent audit | Published reports and resolved findings | BLOCKED |
 | Focused PQ build reproducibility | Two-build byte comparison on Ubuntu matrix | AUTOMATED |
 | Reproducible release builds | Signed manifests for every release binary/platform | BLOCKED |

@@ -54,6 +54,10 @@ The `Post-quantum v3 build` workflow must build and run:
 Timing output is diagnostic only. Hardware-dependent timing is never a
 consensus pass/fail rule.
 
+The proposed testnet resource ceilings and fee treatment are in
+`docs/post-quantum-resource-policy.md`. Reviewers must treat them as proposals,
+not deployed consensus values.
+
 ## Independent review requests
 
 - Cryptography: domain separation, transcript construction, OpenSSL provider
