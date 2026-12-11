@@ -49,7 +49,7 @@ try
 
   const std::string wallet_path = argv[1];
   const std::string daemon = argv[2];
-  tools::wallet2 wallet(cryptonote::MAINNET);
+  tools::wallet2 wallet(cryptonote::MAINNET, 1, true);
   wallet.generate(wallet_path, "");
   wallet.set_refresh_from_block_height(0);
   wallet.explicit_refresh_from_block_height(true);
