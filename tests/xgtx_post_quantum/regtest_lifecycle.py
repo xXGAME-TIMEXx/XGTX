@@ -97,8 +97,12 @@ def main():
             raise RuntimeError("HF17 lost after rollback/prune")
         if args.wallet_lifecycle:
             wallet_path = os.path.join(root, "pq-wallet")
-            subprocess.run([args.wallet_lifecycle, wallet_path,
-                "127.0.0.1:{}".format(args.port)], check=True, timeout=180)
+            command = [args.wallet_lifecycle, wallet_path,
+                "127.0.0.1:{}".format(args.port)]
+            if os.environ.get("XGTX_PQ_GDB") == "1":
+                command = ["gdb", "--batch", "-ex", "run", "-ex",
+                    "thread apply all bt full", "--args"] + command
+            subprocess.run(command, check=True, timeout=180)
         print("PASS: isolated HF17 mine, restart, rollback, remine and prune lifecycle")
     finally:
         if process is not None:

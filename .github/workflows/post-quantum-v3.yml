@@ -23,7 +23,7 @@ jobs:
           sudo apt-get install --no-install-recommends build-essential cmake pkg-config \
             libboost-all-dev libssl-dev libunbound-dev libsodium-dev libzmq3-dev \
             libhidapi-dev libusb-1.0-0-dev libprotobuf-dev protobuf-compiler \
-            libreadline-dev libunwind-dev liblzma-dev libexpat1-dev
+          libreadline-dev libunwind-dev liblzma-dev libexpat1-dev gdb
       - name: Build pinned OpenSSL PQ provider
         env:
           OPENSSL_VERSION: 3.5.10
@@ -59,7 +59,7 @@ jobs:
           build-pq/tests/unit_tests/unit_tests \
             --gtest_filter='cn_format_utils.pq_v3_*:tx_verification_utils.ver_input_proofs_rings:wallet_storage.transparent_pq_*'
           build-pq/tests/xgtx_post_quantum/xgtx_pq_benchmark | tee "$RUNNER_TEMP/pq-benchmark.json"
-          python3 tests/xgtx_post_quantum/regtest_lifecycle.py build-pq/bin/xgtxd --wallet-lifecycle build-pq/tests/xgtx_post_quantum/xgtx_pq_wallet_lifecycle
+          XGTX_PQ_GDB=1 python3 tests/xgtx_post_quantum/regtest_lifecycle.py build-pq/bin/xgtxd --wallet-lifecycle build-pq/tests/xgtx_post_quantum/xgtx_pq_wallet_lifecycle
       - name: Run pinned NIST ACVP ML-DSA-65 verification vectors
         env:
           NIST_ACVP_COMMIT: a7f283cdc87d2d6dd93c1bac59e5622c5f9f8324
