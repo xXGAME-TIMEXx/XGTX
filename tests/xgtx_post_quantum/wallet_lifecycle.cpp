@@ -46,6 +46,8 @@ try
   const std::string daemon = argv[2];
   tools::wallet2 wallet(cryptonote::MAINNET);
   wallet.generate(wallet_path, "");
+  wallet.set_refresh_from_block_height(0);
+  wallet.explicit_refresh_from_block_height(true);
   wallet.init(daemon);
   wallet.set_trusted_daemon(true);
   wallet.allow_mismatched_daemon_version(true);
@@ -56,6 +58,13 @@ try
   if (!mine(daemon, classic_address, 80))
     throw std::runtime_error("initial mining failed");
   refresh(wallet);
+  for (unsigned int attempt = 0;
+       wallet.unlocked_balance(0, true) == 0 && attempt < 6; ++attempt)
+  {
+    if (!mine(daemon, classic_address, 40))
+      throw std::runtime_error("unlock-window mining failed");
+    refresh(wallet);
+  }
   const std::uint64_t unlocked = wallet.unlocked_balance(0, true);
   if (unlocked == 0)
     throw std::runtime_error("mined balance did not unlock");
