@@ -28,6 +28,11 @@ public:
               const std::vector<std::uint8_t>& public_key,
               const std::vector<std::uint8_t>& message,
               const std::vector<std::uint8_t>& signature) const override;
+  bool verify_with_context(scheme algorithm,
+                           const std::vector<std::uint8_t>& public_key,
+                           const std::vector<std::uint8_t>& message,
+                           const std::vector<std::uint8_t>& signature,
+                           const std::vector<std::uint8_t>& context_string) const;
 };
 
 class openssl_signer {

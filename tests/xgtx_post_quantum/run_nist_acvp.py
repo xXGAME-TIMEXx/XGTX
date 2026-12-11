@@ -27,16 +27,17 @@ def main():
     for group in prompt["testGroups"]:
         if (group.get("parameterSet") != "ML-DSA-65"):
             continue
-        if group.get("signatureInterface") != "internal" or group.get("externalMu", False):
+        if group.get("signatureInterface") != "external" or group.get("preHash") != "pure":
             continue
         group_pk = group.get("pk")
         for test in group["tests"]:
             pk = test.get("pk", group_pk)
             message = test.get("message")
             signature = test.get("signature")
+            context = test.get("context", "")
             if not pk or message is None or not signature or test["tcId"] not in decisions:
                 continue
-            result = subprocess.run([verifier, pk, message, signature],
+            result = subprocess.run([verifier, pk, message, signature, context],
                                     stdout=subprocess.DEVNULL).returncode == 0
             expected_result = decisions[test["tcId"]]
             if result != expected_result:

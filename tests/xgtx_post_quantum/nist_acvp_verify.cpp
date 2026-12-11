@@ -26,13 +26,13 @@ std::vector<std::uint8_t> decode_hex(const std::string& text) {
 int main(int argc, char** argv) {
   try {
   {
-    if (argc != 4) throw std::invalid_argument("usage: verifier PK MESSAGE SIGNATURE");
+    if (argc != 5) throw std::invalid_argument("usage: verifier PK MESSAGE SIGNATURE CONTEXT");
     xgtx_post_quantum::openssl_verifier verifier;
     if (!verifier.supports(xgtx_post_quantum::scheme::ml_dsa_65))
       throw std::runtime_error("OpenSSL ML-DSA-65 provider unavailable");
-    const bool valid = verifier.verify(xgtx_post_quantum::scheme::ml_dsa_65,
-                                       decode_hex(argv[1]), decode_hex(argv[2]),
-                                       decode_hex(argv[3]));
+    const bool valid = verifier.verify_with_context(
+        xgtx_post_quantum::scheme::ml_dsa_65, decode_hex(argv[1]),
+        decode_hex(argv[2]), decode_hex(argv[3]), decode_hex(argv[4]));
     std::cout << (valid ? "valid\n" : "invalid\n");
     return valid ? 0 : 1;
   }

@@ -50,10 +50,12 @@ const char* algorithm_name(scheme algorithm) noexcept {
 struct pkey_ctx_deleter { void operator()(EVP_PKEY_CTX* value) const { EVP_PKEY_CTX_free(value); } };
 struct pkey_deleter { void operator()(EVP_PKEY* value) const { EVP_PKEY_free(value); } };
 struct md_ctx_deleter { void operator()(EVP_MD_CTX* value) const { EVP_MD_CTX_free(value); } };
+struct signature_deleter { void operator()(EVP_SIGNATURE* value) const { EVP_SIGNATURE_free(value); } };
 
 using pkey_ctx_ptr = std::unique_ptr<EVP_PKEY_CTX, pkey_ctx_deleter>;
 using pkey_ptr = std::unique_ptr<EVP_PKEY, pkey_deleter>;
 using md_ctx_ptr = std::unique_ptr<EVP_MD_CTX, md_ctx_deleter>;
+using signature_ptr = std::unique_ptr<EVP_SIGNATURE, signature_deleter>;
 
 pkey_ptr import_public_key(scheme algorithm, const std::vector<std::uint8_t>& bytes) {
   const char* name = algorithm_name(algorithm);
@@ -106,6 +108,14 @@ bool openssl_verifier::verify(scheme algorithm,
                               const std::vector<std::uint8_t>& public_key,
                               const std::vector<std::uint8_t>& message,
                               const std::vector<std::uint8_t>& signature) const {
+  return verify_with_context(algorithm, public_key, message, signature, {});
+}
+
+bool openssl_verifier::verify_with_context(
+    scheme algorithm, const std::vector<std::uint8_t>& public_key,
+    const std::vector<std::uint8_t>& message,
+    const std::vector<std::uint8_t>& signature,
+    const std::vector<std::uint8_t>& context_string) const {
 #if OPENSSL_VERSION_NUMBER >= 0x30500000L
   try {
     const auto expected = parameters(algorithm);
@@ -115,16 +125,27 @@ bool openssl_verifier::verify(scheme algorithm,
   } catch (const std::invalid_argument&) {
     return false;
   }
+  if (context_string.size() > 255) return false;
   auto key = import_public_key(algorithm, public_key);
-  md_ctx_ptr context{EVP_MD_CTX_new()};
-  if (!key || !context) return false;
-  if (EVP_DigestVerifyInit_ex(context.get(), nullptr, nullptr, nullptr, nullptr,
-                              key.get(), nullptr) <= 0)
+  const char* name = algorithm_name(algorithm);
+  pkey_ctx_ptr context{key ? EVP_PKEY_CTX_new_from_pkey(nullptr, key.get(), nullptr) : nullptr};
+  signature_ptr implementation{name ? EVP_SIGNATURE_fetch(nullptr, name, nullptr) : nullptr};
+  auto* context_bytes = const_cast<std::uint8_t*>(context_string.data());
+  OSSL_PARAM params[2];
+  if (context_string.empty()) {
+    params[0] = OSSL_PARAM_construct_end();
+  } else {
+    params[0] = OSSL_PARAM_construct_octet_string(
+        OSSL_SIGNATURE_PARAM_CONTEXT_STRING, context_bytes, context_string.size());
+    params[1] = OSSL_PARAM_construct_end();
+  }
+  if (!key || !context || !implementation ||
+      EVP_PKEY_verify_message_init(context.get(), implementation.get(), params) <= 0)
     return false;
-  return EVP_DigestVerify(context.get(), signature.data(), signature.size(),
-                          message.data(), message.size()) == 1;
+  return EVP_PKEY_verify(context.get(), signature.data(), signature.size(),
+                         message.data(), message.size()) == 1;
 #else
-  (void)algorithm; (void)public_key; (void)message; (void)signature;
+  (void)algorithm; (void)public_key; (void)message; (void)signature; (void)context_string;
   return false;
 #endif
 }
