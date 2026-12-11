@@ -12,8 +12,8 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | Daemon-backed lifecycle and reorg/prune | Dedicated integration fixture | BLOCKED |
 | Backup/restore/interruption/offline signing | Dedicated wallet fixture | BLOCKED |
 | Pinned OpenSSL 3.5 ML-DSA round trip/tamper test | CI source checksum + provider-required test | AUTOMATED |
-| Official NIST ML-DSA KATs | Pinned-provider vector report | BLOCKED |
-| Resource/fee limits | Multi-platform benchmark report and review | BLOCKED |
+| Official NIST ML-DSA validation vectors | Pinned NIST ACVP decisions in CI | AUTOMATED |
+| Resource/fee limits | CI benchmark exists; multi-platform report and reviewed limits required | PARTIAL |
 | Independent audit | Published reports and resolved findings | BLOCKED |
 | Reproducible release builds | Signed build manifests | BLOCKED |
 | Activation height | Separate reviewed release | BLOCKED |
@@ -22,6 +22,7 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 
 - HF17 activation height: **not configured**
 - User migration command: **not exposed**
+- Recovery runbook: `docs/post-quantum-wallet-recovery.md`
 - Existing v2 consensus: **unchanged**
 - Marketing claim allowed: **“preparing for post-quantum migration”**
 - Claims forbidden: **“quantum-proof,” “post-quantum secure,” or equivalent**

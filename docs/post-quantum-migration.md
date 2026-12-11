@@ -94,7 +94,8 @@ as consensus code and covered by end-to-end tests.
    described above, with consensus and wallet tests.
 2. Add explicit wallet backup/recovery and confirmed protected-spend tests.
 3. Add block, mempool, reorg, pruning, RPC, and offline-signing tests.
-4. Pin the release provider and add official NIST ML-DSA-65 known-answer vectors.
+4. Keep the release provider and NIST ACVP vector source pinned and review any
+   provider or vector revision before updating either pin.
 5. Benchmark verification and finalize reviewed transaction and block limits.
 6. Obtain independent cryptographic, privacy, and consensus review.
 7. Publish an activation height only in a later reviewed release.
@@ -104,3 +105,5 @@ quantum-proof or post-quantum secure.
 
 The live release-gate matrix and external-review scope are maintained in
 `docs/post-quantum-release-gates.md` and `docs/post-quantum-audit-package.md`.
+Backup, restore, interruption, and rollback procedures are documented in
+`docs/post-quantum-wallet-recovery.md`.

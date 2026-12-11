@@ -52,12 +52,13 @@ jobs:
             -DXGTX_BUILD_POST_QUANTUM_TESTS=ON -DUSE_DEVICE_TREZOR=OFF \
             -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
       - name: Build post-quantum and unit tests
-        run: cmake --build build-pq --target xgtx_post_quantum_tests xgtx_pq_nist_acvp_verify unit_tests simplewallet --parallel 2
+        run: cmake --build build-pq --target xgtx_post_quantum_tests xgtx_pq_nist_acvp_verify xgtx_pq_benchmark unit_tests simplewallet --parallel 2
       - name: Run focused tests
         run: |
           ctest --test-dir build-pq --output-on-failure -R '^xgtx_post_quantum$'
           build-pq/tests/unit_tests/unit_tests \
             --gtest_filter='cn_format_utils.pq_v3_*:tx_verification_utils.ver_input_proofs_rings'
+          build-pq/tests/xgtx_post_quantum/xgtx_pq_benchmark | tee "$RUNNER_TEMP/pq-benchmark.json"
       - name: Run pinned NIST ACVP ML-DSA-65 verification vectors
         env:
           NIST_ACVP_COMMIT: a7f283cdc87d2d6dd93c1bac59e5622c5f9f8324

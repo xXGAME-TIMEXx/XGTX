@@ -18,3 +18,13 @@ target_compile_features(xgtx_pq_nist_acvp_verify PRIVATE cxx_std_17)
 target_compile_options(xgtx_pq_nist_acvp_verify PRIVATE -Wall -Wextra -Werror)
 target_include_directories(xgtx_pq_nist_acvp_verify PRIVATE ../../src/xgtx_post_quantum)
 target_link_libraries(xgtx_pq_nist_acvp_verify PRIVATE OpenSSL::Crypto)
+
+add_executable(xgtx_pq_benchmark
+  benchmark.cpp
+  ../../src/xgtx_post_quantum/consensus.cpp
+  ../../src/xgtx_post_quantum/hybrid.cpp
+  ../../src/xgtx_post_quantum/openssl_provider.cpp)
+target_compile_features(xgtx_pq_benchmark PRIVATE cxx_std_17)
+target_compile_options(xgtx_pq_benchmark PRIVATE -Wall -Wextra -Werror)
+target_include_directories(xgtx_pq_benchmark PRIVATE ../../src/xgtx_post_quantum)
+target_link_libraries(xgtx_pq_benchmark PRIVATE OpenSSL::Crypto)
