@@ -48,6 +48,7 @@ try
   wallet.generate(wallet_path, "");
   wallet.init(daemon);
   wallet.set_trusted_daemon(true);
+  wallet.allow_mismatched_daemon_version(true);
   const std::string classic_address =
       wallet.get_account().get_public_address_str(cryptonote::MAINNET);
   wallet.create_transparent_pq_address();
