@@ -9,7 +9,8 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | v3 wire format, pruning and hashing | `cn_format_utils.pq_v3_*` | AUTOMATED |
 | Activation and malformed transaction rejection | `tx_verification_utils.ver_input_proofs_rings` | AUTOMATED |
 | Wallet construction and protected-decoy filtering | Full Ubuntu compile; source review required | PARTIAL |
-| Daemon-backed lifecycle and reorg/prune | Dedicated integration fixture | BLOCKED |
+| Isolated HF17 daemon mine/restart/rollback/remine/prune | `regtest_lifecycle.py` | AUTOMATED |
+| Daemon-backed migrate/protected-spend lifecycle | Dedicated integration fixture | BLOCKED |
 | Encrypted backup/restore and watch-only refusal | wallet_storage.transparent_pq_* | AUTOMATED |
 | Interrupted broadcast/restart/offline signing | Dedicated wallet fixture | BLOCKED |
 | Pinned OpenSSL 3.5 ML-DSA round trip/tamper test | CI source checksum + provider-required test | AUTOMATED |

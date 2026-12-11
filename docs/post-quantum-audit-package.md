@@ -50,6 +50,10 @@ The `Post-quantum v3 build` workflow must build and run:
   omission of the signing key from watch-only wallets;
 - `xgtx_pq_benchmark` on Ubuntu 22.04 and 24.04, including two-build byte
   comparison of the focused PQ benchmark binary.
+- `regtest_lifecycle.py` for explicitly isolated HF17 activation, mining,
+  persistent restart, rollback, replacement mining and pruning. It does not
+  claim migration or protected-spend coverage while those wallet operations
+  remain user-disabled.
 
 Timing output is diagnostic only. Hardware-dependent timing is never a
 consensus pass/fail rule.
@@ -75,7 +79,7 @@ The feature must remain disabled until all of these are closed with recorded
 evidence:
 
 - independent cryptographic, consensus and privacy audit;
-- daemon-backed mine/migrate/restart/spend/reorg/prune test;
+- daemon-backed migrate/protected-spend lifecycle test;
 - interrupted-migration/restart test;
 - offline-signing and dishonest-daemon integration test;
 - reviewed transaction/block resource limits and fee policy;
