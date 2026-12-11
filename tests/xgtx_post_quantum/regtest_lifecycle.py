@@ -10,7 +10,7 @@ import tempfile
 import time
 import urllib.request
 
-ADDRESS = "42ey1afDFnn4886T7196doS9GPMzexD9gXpsZJDwVjeRVdFCSoHnv7KPbBeGpzJBzHRCAs9UxqeoyFQMYbqSWYTfJJQAWDm"
+ADDRESS = "CiYkAECwnPx1Y2g5no47CW8ucLaUzMFE2UAhz5Ja38y9FRQXLPraNJLSvLugzun3N2PiyMtR7EhkC6za1V6zVsCw6ZvsjQw"
 
 
 def rpc(port, method, params=None, path="/json_rpc"):
