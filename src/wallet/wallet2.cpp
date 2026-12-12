@@ -10176,6 +10176,13 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
             m_transparent_pq_key->algorithm, m_transparent_pq_key->public_key));
     for (auto& destination : dsts)
       destination.transparent_pq_commitment = migration_commitment;
+
+    // A protected transparent-PQ input deliberately reveals the committed
+    // source output: the ML-DSA authorization replaces decoy ambiguity for
+    // this migration path.  Rebuild the output set with the real member only
+    // even when a caller pre-populated ordinary RingCT decoys.
+    fake_outputs_count = 0;
+    outs.clear();
   }
   if (transparent_pq_migration)
   {
