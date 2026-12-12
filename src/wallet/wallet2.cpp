@@ -10157,6 +10157,26 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
   THROW_WALLET_EXCEPTION_IF(dsts.empty(), error::zero_destination);
 
   std::vector<std::uint8_t> migration_commitment;
+  const bool transparent_pq_spend = !transparent_pq_migration &&
+      std::any_of(selected_transfers.begin(), selected_transfers.end(),
+          [&](const std::size_t index) {
+            return m_transfers[index].m_tx.version >= XGTX_PQ_TRANSACTION_VERSION;
+          });
+  if (transparent_pq_spend)
+  {
+    THROW_WALLET_EXCEPTION_IF(!can_sign_transparent_pq(), error::wallet_internal_error,
+        "Transparent PQ protected spend requires this wallet's ML-DSA private key");
+    THROW_WALLET_EXCEPTION_IF(std::any_of(selected_transfers.begin(), selected_transfers.end(),
+        [&](const std::size_t index) {
+          return m_transfers[index].m_tx.version < XGTX_PQ_TRANSACTION_VERSION;
+        }), error::wallet_internal_error,
+        "Transparent PQ protected and legacy inputs cannot be mixed");
+    migration_commitment = xgtx_post_quantum::serialize(
+        xgtx_post_quantum::commit_public_key(
+            m_transparent_pq_key->algorithm, m_transparent_pq_key->public_key));
+    for (auto& destination : dsts)
+      destination.transparent_pq_commitment = migration_commitment;
+  }
   if (transparent_pq_migration)
   {
     THROW_WALLET_EXCEPTION_IF(exchange || m_watch_only || m_multisig || key_on_device(),
@@ -10275,7 +10295,7 @@ void wallet2::transfer_selected_rct(std::vector<cryptonote::tx_destination_entry
   std::vector<cryptonote::tx_destination_entry> splitted_dsts = dsts;
   cryptonote::tx_destination_entry change_dts = AUTO_VAL_INIT(change_dts);
   change_dts.amount = found_money - needed_money;
-  if (transparent_pq_migration)
+  if (transparent_pq_migration || transparent_pq_spend)
     change_dts.transparent_pq_commitment = migration_commitment;
   if (change_dts.amount == 0)
   {
