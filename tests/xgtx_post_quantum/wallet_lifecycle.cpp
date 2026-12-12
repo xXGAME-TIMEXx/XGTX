@@ -96,6 +96,12 @@ try
   if (after_migration.protected_amount == 0)
     throw std::runtime_error("wallet did not classify migrated output as protected");
 
+  tools::wallet2::transfer_container transfers;
+  wallet.get_transfers(transfers);
+  for (std::size_t index = 0; index < transfers.size(); ++index)
+    if (transfers[index].m_tx.version < XGTX_PQ_TRANSACTION_VERSION)
+      wallet.freeze(index);
+
   stage("construct protected spend");
   destination.amount = after_migration.protected_amount;
   destinations.assign(1, destination);
