@@ -73,6 +73,12 @@ void real_provider_round_trip() {
   std::array<std::uint8_t, 32> genesis{}; genesis.fill(3);
   std::array<std::uint8_t, 32> prefix{}; prefix.fill(7);
   const auto message = signing_transcript(genesis, prefix, value);
+  auto unsigned_value = value;
+  unsigned_value.signature.clear();
+  check(signing_transcript(genesis, prefix, unsigned_value) == message,
+        "signing transcript is available before signature creation");
+  rejects([&] { (void)serialize(unsigned_value); },
+          "incomplete authorization cannot be serialized");
 
   value.signature = signer.sign(key, message);
 

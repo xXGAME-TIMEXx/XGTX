@@ -35,10 +35,15 @@ std::uint32_t read_u32(const std::vector<std::uint8_t>& in, std::size_t& at) {
   return value;
 }
 
-void validate_shape(const authorization& value) {
+void validate_public_shape(const authorization& value) {
   const auto expected = parameters(value.algorithm);
   if (value.public_key.size() != expected.public_key_bytes)
     throw std::invalid_argument("wrong PQ public-key length");
+}
+
+void validate_shape(const authorization& value) {
+  validate_public_shape(value);
+  const auto expected = parameters(value.algorithm);
   if (value.signature.size() != expected.signature_bytes)
     throw std::invalid_argument("wrong PQ signature length");
 }
@@ -117,7 +122,7 @@ std::vector<std::uint8_t> signing_transcript(
     const std::array<std::uint8_t, 32>& genesis_hash,
     const std::array<std::uint8_t, 32>& transaction_prefix_hash,
     const authorization& value) {
-  validate_shape(value);
+  validate_public_shape(value);
   static const std::string domain{"XGTX-HYBRID-AUTH-V1\0", 20};
   std::vector<std::uint8_t> out(domain.begin(), domain.end());
   out.reserve(out.size() + 97 + value.public_key.size());
