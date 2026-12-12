@@ -3254,7 +3254,8 @@ std::vector<bool> Blockchain::have_tx_keyimges_as_spent(const epee::span<const c
 bool Blockchain::expand_transaction_2(transaction &tx, const crypto::hash &tx_prefix_hash, const std::vector<std::vector<rct::ctkey>> &pubkeys)
 {
   PERF_TIMER(expand_transaction_2);
-  CHECK_AND_ASSERT_MES(tx.version == 2, false, "Transaction version is not 2");
+  CHECK_AND_ASSERT_MES(tx.version == 2 || tx.version == XGTX_PQ_TRANSACTION_VERSION,
+      false, "Transaction version does not support RingCT expansion");
 
   rct::rctSig &rv = tx.rct_signatures;
 
