@@ -269,6 +269,12 @@ void toJsonValue(rapidjson::Writer<epee::byte_stream>& dest, const cryptonote::t
   INSERT_INTO_JSON_OBJECT(dest, inputs, tx.vin);
   INSERT_INTO_JSON_OBJECT(dest, outputs, tx.vout);
   INSERT_INTO_JSON_OBJECT(dest, extra, tx.extra);
+  if (tx.version >= XGTX_PQ_TRANSACTION_VERSION)
+  {
+    INSERT_INTO_JSON_OBJECT(dest, pq_output_commitments, tx.pq_output_commitments);
+    if (!tx.pruned)
+      INSERT_INTO_JSON_OBJECT(dest, pq_proofs, tx.pq_proofs);
+  }
   if (!tx.pruned)
   {
     INSERT_INTO_JSON_OBJECT(dest, signatures, tx.signatures);
@@ -294,6 +300,13 @@ void fromJsonValue(const rapidjson::Value& val, cryptonote::transaction& tx)
   GET_FROM_JSON_OBJECT(val, tx.vin, inputs);
   GET_FROM_JSON_OBJECT(val, tx.vout, outputs);
   GET_FROM_JSON_OBJECT(val, tx.extra, extra);
+  if (tx.version >= XGTX_PQ_TRANSACTION_VERSION)
+  {
+    GET_FROM_JSON_OBJECT(val, tx.pq_output_commitments, pq_output_commitments);
+    const auto& pq = val.FindMember("pq_proofs");
+    if (pq != val.MemberEnd())
+      fromJsonValue(pq->value, tx.pq_proofs);
+  }
   GET_FROM_JSON_OBJECT(val, tx.rct_signatures, ringct);
 
   const auto& sigs = val.FindMember("signatures");

@@ -181,6 +181,9 @@ namespace cryptonote
     std::vector<tx_out> vout;
     //extra
     std::vector<uint8_t> extra;
+    // v3: one canonical 38-byte XGPK commitment per output, concatenated.
+    // This is part of the prefix hash and remains available after pruning.
+    std::vector<uint8_t> pq_output_commitments;
 
     BEGIN_SERIALIZE()
       VARINT_FIELD(version)
@@ -207,6 +210,10 @@ namespace cryptonote
         CONTAINER_FIELD_CAPPED(vout, MAX_VOUT_COUNT)
       }
       FIELD(extra)
+      if (version >= XGTX_PQ_TRANSACTION_VERSION)
+      {
+        CONTAINER_FIELD_CAPPED(pq_output_commitments, CRYPTONOTE_MAX_TX_SIZE)
+      }
     END_SERIALIZE()
 
     //-----------------------------------------------------------------------
@@ -291,6 +298,7 @@ namespace cryptonote
       vin.clear();
       vout.clear();
       extra.clear();
+      pq_output_commitments.clear();
     }
   };
 
@@ -305,6 +313,9 @@ namespace cryptonote
   public:
     std::vector<std::vector<crypto::signature> > signatures; //count signatures  always the same as inputs count
     rct::rctSig rct_signatures;
+    // v3: canonical XGPT indexed proof set. It is intentionally prunable and
+    // serialized after RingCT proofs so existing prefix hashing remains clear.
+    std::vector<uint8_t> pq_proofs;
 
     // hash cash
     mutable crypto::hash hash;
@@ -405,6 +416,11 @@ namespace cryptonote
             if (!r || !ar.good()) return false;
             ar.end_object();
           }
+          if (version >= XGTX_PQ_TRANSACTION_VERSION && !pruned)
+          {
+            ar.tag("pq_proofs");
+            CONTAINER_FIELD_CAPPED(pq_proofs, CRYPTONOTE_MAX_TX_SIZE)
+          }
         }
       }
       if (!typename Archive<W>::is_saving())
@@ -446,6 +462,7 @@ namespace cryptonote
     blob_size_valid(t.is_blob_size_valid()),
     signatures(t.signatures),
     rct_signatures(t.rct_signatures),
+    pq_proofs(t.pq_proofs),
     hash(t.hash),
     prunable_hash(t.prunable_hash),
     blob_size(t.blob_size),
@@ -461,6 +478,7 @@ namespace cryptonote
     blob_size_valid(t.is_blob_size_valid()),
     signatures(std::move(t.signatures)),
     rct_signatures(std::move(t.rct_signatures)),
+    pq_proofs(std::move(t.pq_proofs)),
     hash(std::move(t.hash)),
     prunable_hash(std::move(t.prunable_hash)),
     blob_size(std::move(t.blob_size)),
@@ -483,6 +501,7 @@ namespace cryptonote
     set_blob_size_valid(t.is_blob_size_valid());
     signatures = t.signatures;
     rct_signatures = t.rct_signatures;
+    pq_proofs = t.pq_proofs;
     hash = t.hash;
     prunable_hash = t.prunable_hash;
     blob_size = t.blob_size;
@@ -504,6 +523,7 @@ namespace cryptonote
     set_blob_size_valid(t.is_blob_size_valid());
     signatures = std::move(t.signatures);
     rct_signatures = std::move(t.rct_signatures);
+    pq_proofs = std::move(t.pq_proofs);
     hash = std::move(t.hash);
     prunable_hash = std::move(t.prunable_hash);
     blob_size = std::move(t.blob_size);
@@ -523,6 +543,7 @@ namespace cryptonote
     blob_size_valid(false),
     signatures(),
     rct_signatures{},
+    pq_proofs(),
     hash{},
     prunable_hash{},
     blob_size(0),
@@ -539,6 +560,7 @@ namespace cryptonote
     transaction_prefix::set_null();
     signatures.clear();
     rct_signatures = rct::rctSig{};
+    pq_proofs.clear();
     set_hash_valid(false);
     set_prunable_hash_valid(false);
     set_blob_size_valid(false);

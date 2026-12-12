@@ -92,6 +92,9 @@ namespace cryptonote
   const command_line::arg_descriptor<bool> arg_xgtx_loopback_regtest = {
     "xgtx-loopback-regtest", "Experimental backed regtest peers on loopback only, with a separate network ID", false
   };
+  const command_line::arg_descriptor<bool> arg_xgtx_pq_regtest = {
+    "xgtx-pq-regtest", "Activate HF17 only in isolated offline regtest", false
+  };
   const command_line::arg_descriptor<bool> arg_xgtx_exchange_regtest = {
     "xgtx-exchange-regtest"
   , "Enable experimental exchange projection in isolated offline regtest only"
@@ -333,6 +336,7 @@ namespace cryptonote
     command_line::add_arg(desc, arg_xgtx_exchange_regtest);
     command_line::add_arg(desc, arg_xgtx_backing_regtest);
     command_line::add_arg(desc, arg_xgtx_loopback_regtest);
+    command_line::add_arg(desc, arg_xgtx_pq_regtest);
     command_line::add_arg(desc, arg_fixed_difficulty);
     command_line::add_arg(desc, arg_dns_checkpoints);
     command_line::add_arg(desc, arg_prep_blocks_threads);
@@ -463,6 +467,14 @@ namespace cryptonote
     const bool exchange_regtest = command_line::get_arg(vm, arg_xgtx_exchange_regtest);
     const bool backing_regtest = command_line::get_arg(vm, arg_xgtx_backing_regtest);
     const bool loopback_regtest = command_line::get_arg(vm, arg_xgtx_loopback_regtest);
+    const bool pq_regtest = command_line::get_arg(vm, arg_xgtx_pq_regtest);
+    if (pq_regtest && (!regtest || command_line::get_arg(vm, arg_testnet_on) ||
+        command_line::get_arg(vm, arg_stagenet_on) || !command_line::get_arg(vm, arg_offline) ||
+        !command_line::get_arg(vm, arg_keep_fakechain) || command_line::is_arg_defaulted(vm, arg_data_dir)))
+    {
+      MERROR("--xgtx-pq-regtest requires --regtest --offline --keep-fakechain and an explicit --data-dir");
+      return false;
+    }
     if(loopback_regtest && (!exchange_regtest || !backing_regtest || !regtest)){
       MERROR("--xgtx-loopback-regtest requires backed exchange regtest");return false;
     }
@@ -717,7 +729,10 @@ namespace cryptonote
       MERROR("Failed to parse block rate notify spec: " << e.what());
     }
 
-    const std::pair<uint8_t, uint64_t> regtest_hard_forks[3] = {std::make_pair(exchange_regtest ? XGTX_INITIAL_PROTOCOL_VERSION : 1, 0), std::make_pair(XGTX_INITIAL_PROTOCOL_VERSION, 1), std::make_pair(0, 0)};
+    const std::pair<uint8_t, uint64_t> regtest_hard_forks[4] = {
+      std::make_pair((exchange_regtest || pq_regtest) ? XGTX_INITIAL_PROTOCOL_VERSION : 1, 0),
+      std::make_pair(pq_regtest ? HF_VERSION_XGTX_POST_QUANTUM : XGTX_INITIAL_PROTOCOL_VERSION, 1),
+      std::make_pair(0, 0), std::make_pair(0, 0)};
     const cryptonote::test_options regtest_test_options = {
       regtest_hard_forks,
       0

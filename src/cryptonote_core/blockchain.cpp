@@ -29,7 +29,9 @@
 // Parts of this file are originally copyright (c) 2012-2013 The Cryptonote developers
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
+#include <cstring>
 #include <boost/asio/dispatch.hpp>
 #include <boost/filesystem.hpp>
 #include <boost/range/adaptor/reversed.hpp>
@@ -58,6 +60,8 @@
 #include "common/pruning.h"
 #include "scope_guard.h"
 #include "time_helper.h"
+#include "xgtx_post_quantum/consensus.h"
+#include "xgtx_post_quantum/openssl_provider.h"
 
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "blockchain"
@@ -2365,14 +2369,35 @@ bool Blockchain::get_outs(const COMMAND_RPC_GET_OUTPUTS_BIN::request& req, COMMA
     }
     const uint8_t hf_version = m_hardfork->get_current_version();
     for (const auto &t: data)
-      res.outs.push_back({t.pubkey, t.commitment, is_tx_spendtime_unlocked(t.unlock_time, hf_version), t.height, crypto::null_hash});
+      res.outs.push_back({t.pubkey, t.commitment,
+          is_tx_spendtime_unlocked(t.unlock_time, hf_version), t.height,
+          crypto::null_hash, false});
 
-    if (req.get_txid)
+    if (req.get_txid || req.get_pq_commitment_status)
     {
       for (size_t i = 0; i < req.outputs.size(); ++i)
       {
         tx_out_index toi = m_db->get_output_tx_and_index(req.outputs[i].amount, req.outputs[i].index);
-        res.outs[i].txid = toi.first;
+        if (req.get_txid)
+          res.outs[i].txid = toi.first;
+        if (req.get_pq_commitment_status)
+        {
+          constexpr std::size_t commitment_size = 38;
+          const transaction source = m_db->get_pruned_tx(toi.first);
+          CHECK_AND_ASSERT_MES(toi.second < source.vout.size(), false,
+              "Output status query references an invalid source index");
+          if (source.version >= XGTX_PQ_TRANSACTION_VERSION)
+          {
+            CHECK_AND_ASSERT_MES(source.pq_output_commitments.size() ==
+                    source.vout.size() * commitment_size,
+                false, "Source v3 transaction has malformed PQ commitments");
+            const auto begin = source.pq_output_commitments.begin() +
+                toi.second * commitment_size;
+            (void)xgtx_post_quantum::parse_output_commitment(
+                std::vector<std::uint8_t>(begin, begin + commitment_size));
+            res.outs[i].has_pq_commitment = true;
+          }
+        }
       }
     }
   }
@@ -3229,7 +3254,8 @@ std::vector<bool> Blockchain::have_tx_keyimges_as_spent(const epee::span<const c
 bool Blockchain::expand_transaction_2(transaction &tx, const crypto::hash &tx_prefix_hash, const std::vector<std::vector<rct::ctkey>> &pubkeys)
 {
   PERF_TIMER(expand_transaction_2);
-  CHECK_AND_ASSERT_MES(tx.version == 2, false, "Transaction version is not 2");
+  CHECK_AND_ASSERT_MES(tx.version == 2 || tx.version == XGTX_PQ_TRANSACTION_VERSION,
+      false, "Transaction version does not support RingCT expansion");
 
   rct::rctSig &rv = tx.rct_signatures;
 
@@ -3420,7 +3446,9 @@ bool Blockchain::check_tx_inputs(transaction& tx,
     // allowed is when spending unmixable non-RCT outputs in the chain.
     // Caveat: at HF_VERSION_MIN_MIXIN_15, temporarily allow ring sizes
     // of 11 to allow a grace period in the transition to larger ring size.
-    if (min_actual_mixin < min_mixin && !(hf_version == HF_VERSION_MIN_MIXIN_15 && min_actual_mixin == 10))
+    if (tx.version < XGTX_PQ_TRANSACTION_VERSION &&
+        min_actual_mixin < min_mixin &&
+        !(hf_version == HF_VERSION_MIN_MIXIN_15 && min_actual_mixin == 10))
     {
       if (n_unmixable == 0)
       {
@@ -3434,11 +3462,12 @@ bool Blockchain::check_tx_inputs(transaction& tx,
         tvc.m_low_mixin = true;
         return false;
       }
-    } else if ((hf_version > HF_VERSION_MIN_MIXIN_15 && min_actual_mixin > 15)
+    } else if (tx.version < XGTX_PQ_TRANSACTION_VERSION &&
+      ((hf_version > HF_VERSION_MIN_MIXIN_15 && min_actual_mixin > 15)
       || (hf_version == HF_VERSION_MIN_MIXIN_15 && min_actual_mixin != 15 && min_actual_mixin != 10) // grace period to allow either 15 or 10
       || (hf_version < HF_VERSION_MIN_MIXIN_15 && hf_version >= HF_VERSION_MIN_MIXIN_10+2 && min_actual_mixin > 10)
       || ((hf_version == HF_VERSION_MIN_MIXIN_10 || hf_version == HF_VERSION_MIN_MIXIN_10+1) && min_actual_mixin != 10)
-    )
+    ))
     {
       MERROR_VER("Tx " << get_transaction_hash(tx) << " has invalid ring size (" << (min_actual_mixin + 1) << "), it should be " << (min_mixin + 1));
       tvc.m_low_mixin = true;
@@ -3446,7 +3475,9 @@ bool Blockchain::check_tx_inputs(transaction& tx,
     }
 
     // min/max tx version based on HF, and we accept v1 txes if having a non mixable
-    const size_t max_tx_version = (hf_version <= 3) ? 1 : 2;
+    const size_t max_tx_version = hf_version >= HF_VERSION_XGTX_POST_QUANTUM
+      ? XGTX_PQ_TRANSACTION_VERSION
+      : ((hf_version <= 3) ? 1 : 2);
     if (tx.version > max_tx_version)
     {
       MERROR_VER("transaction version " << (unsigned)tx.version << " is higher than max accepted version " << max_tx_version);
@@ -3524,6 +3555,124 @@ bool Blockchain::check_tx_inputs(transaction& tx,
     }
 
     sig_index++;
+  }
+
+  // A v3 transaction has exactly one of two modes. A migration spends only
+  // legacy outputs through normal 16-member rings and carries no PQ proofs. A
+  // protected spend uses only committed outputs, one ring member per input,
+  // and one bound ML-DSA proof per input. Mixing the modes is forbidden.
+  if (tx.version >= XGTX_PQ_TRANSACTION_VERSION)
+  {
+    try
+    {
+      const auto proofs = tx.pq_proofs.empty()
+          ? std::vector<xgtx_post_quantum::indexed_authorization>{}
+          : xgtx_post_quantum::parse_proof_set(tx.pq_proofs);
+      std::vector<const xgtx_post_quantum::authorization*> proof_by_input(
+          tx.vin.size(), nullptr);
+      for (const auto& indexed_proof : proofs)
+      {
+        CHECK_AND_ASSERT_MES(indexed_proof.input_index < proof_by_input.size(), false,
+            "Transparent PQ proof input index is out of range");
+        CHECK_AND_ASSERT_MES(proof_by_input[indexed_proof.input_index] == nullptr, false,
+            "Duplicate transparent PQ proof input index");
+        proof_by_input[indexed_proof.input_index] = &indexed_proof.proof;
+      }
+
+      transaction classic_tx{tx};
+      classic_tx.pq_proofs.clear();
+      classic_tx.invalidate_hashes();
+      const crypto::hash classic_hash = get_transaction_prunable_hash(classic_tx);
+      const crypto::hash genesis_hash = m_db->get_block_hash_from_height(0);
+      std::array<std::uint8_t, 32> classic_bytes{};
+      std::array<std::uint8_t, 32> genesis_bytes{};
+      std::array<std::uint8_t, 32> prefix_bytes{};
+      std::memcpy(classic_bytes.data(), classic_hash.data, classic_bytes.size());
+      std::memcpy(genesis_bytes.data(), genesis_hash.data, genesis_bytes.size());
+      std::memcpy(prefix_bytes.data(), tx_prefix_hash.data, prefix_bytes.size());
+
+      xgtx_post_quantum::verification_budget budget{
+          xgtx_post_quantum::verification_limits{}};
+      if (!proofs.empty())
+      {
+        std::vector<std::size_t> proof_sizes;
+        proof_sizes.reserve(proofs.size());
+        for (const auto& indexed_proof : proofs)
+          proof_sizes.push_back(xgtx_post_quantum::serialize(indexed_proof.proof).size());
+        CHECK_AND_ASSERT_MES(budget.admit_transaction(proof_sizes), false,
+            "Transparent PQ verification budget exceeded");
+      }
+      xgtx_post_quantum::openssl_verifier provider;
+      if (!proofs.empty())
+        CHECK_AND_ASSERT_MES(provider.supports(xgtx_post_quantum::scheme::ml_dsa_65),
+            false, "Transparent PQ verification provider unavailable");
+
+      bool has_migration_input = false;
+      bool has_protected_input = false;
+      constexpr std::size_t encoded_commitment_size = 38;
+      for (std::size_t input_index = 0; input_index < tx.vin.size(); ++input_index)
+      {
+        CHECK_AND_ASSERT_MES(tx.vin[input_index].type() == typeid(txin_to_key), false,
+            "Transparent PQ transaction contains unsupported input type");
+        const auto& input = boost::get<txin_to_key>(tx.vin[input_index]);
+        const auto offsets = relative_output_offsets_to_absolute(input.key_offsets);
+        boost::optional<xgtx_post_quantum::output_commitment> protected_commitment;
+        std::size_t protected_members = 0;
+        for (const auto offset : offsets)
+        {
+          const tx_out_index origin = m_db->get_output_tx_and_index(input.amount, offset);
+          const transaction source = m_db->get_pruned_tx(origin.first);
+          CHECK_AND_ASSERT_MES(origin.second < source.vout.size(), false,
+              "Transparent PQ ring references an invalid output index");
+          if (source.version < XGTX_PQ_TRANSACTION_VERSION)
+            continue;
+          CHECK_AND_ASSERT_MES(source.pq_output_commitments.size() ==
+                  source.vout.size() * encoded_commitment_size,
+              false, "Source v3 transaction has malformed PQ commitments");
+          const auto begin = source.pq_output_commitments.begin() +
+              origin.second * encoded_commitment_size;
+          const auto committed = xgtx_post_quantum::parse_output_commitment(
+              std::vector<std::uint8_t>(begin, begin + encoded_commitment_size));
+          ++protected_members;
+          if (!protected_commitment)
+            protected_commitment = committed;
+        }
+
+        const auto* proof = proof_by_input[input_index];
+        const auto input_mode = xgtx_post_quantum::classify_transparent_input(
+            offsets.size(), protected_members, proof != nullptr);
+        CHECK_AND_ASSERT_MES(input_mode !=
+                xgtx_post_quantum::transparent_input_mode::invalid,
+            false, "Invalid or ambiguous transparent PQ input ring");
+        if (input_mode == xgtx_post_quantum::transparent_input_mode::legacy_migration)
+        {
+          has_migration_input = true;
+          continue;
+        }
+
+        has_protected_input = true;
+        CHECK_AND_ASSERT_MES(protected_commitment && proof, false,
+            "Transparent PQ protected input is incomplete");
+        CHECK_AND_ASSERT_MES(proof->classic_authorization_hash == classic_bytes, false,
+            "Transparent PQ proof is not bound to the RingCT authorization");
+        CHECK_AND_ASSERT_MES(protected_commitment->algorithm == proof->algorithm &&
+                xgtx_post_quantum::matches(*protected_commitment, proof->public_key),
+            false, "Transparent PQ public key does not match the spent output");
+        CHECK_AND_ASSERT_MES(xgtx_post_quantum::verify_hybrid(
+            *proof, genesis_bytes, prefix_bytes, provider), false,
+            "Transparent PQ signature verification failed");
+      }
+      CHECK_AND_ASSERT_MES(!(has_migration_input && has_protected_input), false,
+          "A v3 transaction cannot mix legacy migration and protected inputs");
+      CHECK_AND_ASSERT_MES(has_migration_input || has_protected_input, false,
+          "A v3 transaction has no spendable inputs");
+    }
+    catch (const std::exception& error)
+    {
+      MERROR_VER("Transparent PQ input rejected: " << error.what());
+      tvc.m_invalid_input = true;
+      return false;
+    }
   }
 
   // enforce min output age

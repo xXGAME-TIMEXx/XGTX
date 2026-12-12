@@ -1,0 +1,32 @@
+# Post-quantum release gates
+
+This checklist is intentionally fail-closed. A blank or `BLOCKED` item means
+hard fork 17 stays unscheduled and user-facing migration stays disabled.
+
+| Gate | Evidence | Status |
+|---|---|---|
+| Canonical formats and parser attacks | `xgtx_post_quantum_tests` | AUTOMATED |
+| v3 wire format, pruning and hashing | `cn_format_utils.pq_v3_*` | AUTOMATED |
+| Activation and malformed transaction rejection | `tx_verification_utils.ver_input_proofs_rings` | AUTOMATED |
+| Wallet construction and protected-decoy filtering | Full Ubuntu compile; source review required | PARTIAL |
+| Isolated HF17 daemon mine/restart/rollback/remine/prune | `regtest_lifecycle.py` | AUTOMATED |
+| Daemon-backed migrate/protected-spend lifecycle | Dedicated integration fixture | BLOCKED |
+| Encrypted backup/restore and watch-only refusal | wallet_storage.transparent_pq_* | AUTOMATED |
+| Interrupted broadcast/restart/offline signing | Dedicated wallet fixture | BLOCKED |
+| Pinned OpenSSL 3.5 ML-DSA round trip/tamper test | CI source checksum + provider-required test | AUTOMATED |
+| Official NIST ML-DSA validation vectors | Pinned NIST ACVP decisions in CI | AUTOMATED |
+| Resource/fee limits | `docs/post-quantum-resource-policy.md`; testnet stress review required | PARTIAL |
+| Independent audit | Published reports and resolved findings | BLOCKED |
+| Focused PQ build reproducibility | Two-build byte comparison on Ubuntu matrix | AUTOMATED |
+| Reproducible release builds | Signed manifests for every release binary/platform | BLOCKED |
+| Activation height | Separate reviewed release | BLOCKED |
+
+## Current operational state
+
+- HF17 activation height: **not configured**
+- User migration command: **not exposed**
+- Recovery runbook: `docs/post-quantum-wallet-recovery.md`
+- Existing v2 consensus: **unchanged**
+- Marketing claim allowed: **“preparing for post-quantum migration”**
+- Claims forbidden: **“quantum-proof,” “post-quantum secure,” or equivalent**
+

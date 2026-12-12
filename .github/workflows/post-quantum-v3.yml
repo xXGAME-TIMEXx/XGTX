@@ -1,0 +1,111 @@
+name: Post-quantum v3 build
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/post-quantum-v3.yml'
+      - 'src/**'
+      - 'tests/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-24-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends build-essential cmake pkg-config \
+            libboost-all-dev libssl-dev libunbound-dev libsodium-dev libzmq3-dev \
+            libhidapi-dev libusb-1.0-0-dev libprotobuf-dev protobuf-compiler \
+          libreadline-dev libunwind-dev liblzma-dev libexpat1-dev
+      - name: Build pinned OpenSSL PQ provider
+        env:
+          OPENSSL_VERSION: 3.5.10
+          OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+        run: |
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+            --output "$RUNNER_TEMP/openssl.tar.gz"
+          echo "${OPENSSL_SHA256}  $RUNNER_TEMP/openssl.tar.gz" | sha256sum --check --strict
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/openssl.tar.gz"
+          cd "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}"
+          ./Configure --prefix="$RUNNER_TEMP/openssl-pq" --libdir=lib no-docs no-tests
+          make --jobs 2
+          make install_sw
+          echo "OPENSSL_ROOT_DIR=$RUNNER_TEMP/openssl-pq" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/openssl-pq/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/openssl-pq/lib" >> "$GITHUB_ENV"
+          echo "XGTX_REQUIRE_PQ_PROVIDER=1" >> "$GITHUB_ENV"
+      - name: Configure focused tests
+        run: |
+          # The verified source archive intentionally omits historical binary
+          # fixtures, but CMake requires the directory to exist at configure time.
+          mkdir -p tests/data
+          cmake -S . -B build-pq -DCMAKE_BUILD_TYPE=Release -DSTATIC=OFF \
+            -DARCH=default -DMANUAL_SUBMODULES=ON -DBUILD_TESTS=ON \
+            -DXGTX_BUILD_POST_QUANTUM_TESTS=ON -DUSE_DEVICE_TREZOR=OFF \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
+      - name: Build post-quantum and unit tests
+        run: cmake --build build-pq --target xgtx_post_quantum_tests xgtx_pq_nist_acvp_verify xgtx_pq_benchmark xgtx_pq_wallet_lifecycle unit_tests simplewallet daemon --parallel 2
+      - name: Run focused tests
+        run: |
+          ctest --test-dir build-pq --output-on-failure -R '^xgtx_post_quantum$'
+          build-pq/tests/unit_tests/unit_tests \
+            --gtest_filter='cn_format_utils.pq_v3_*:tx_verification_utils.ver_input_proofs_rings:wallet_storage.transparent_pq_*'
+          build-pq/tests/xgtx_post_quantum/xgtx_pq_benchmark | tee "$RUNNER_TEMP/pq-benchmark.json"
+          python3 tests/xgtx_post_quantum/regtest_lifecycle.py build-pq/bin/xgtxd --wallet-lifecycle build-pq/tests/xgtx_post_quantum/xgtx_pq_wallet_lifecycle
+      - name: Run pinned NIST ACVP ML-DSA-65 verification vectors
+        env:
+          NIST_ACVP_COMMIT: a7f283cdc87d2d6dd93c1bac59e5622c5f9f8324
+        run: |
+          base="https://raw.githubusercontent.com/usnistgov/ACVP-Server/${NIST_ACVP_COMMIT}/gen-val/json-files/ML-DSA-sigVer-FIPS204"
+          curl --fail --location --proto '=https' --tlsv1.2 "$base/prompt.json" --output "$RUNNER_TEMP/mldsa-prompt.json"
+          curl --fail --location --proto '=https' --tlsv1.2 "$base/expectedResults.json" --output "$RUNNER_TEMP/mldsa-expected.json"
+          python3 tests/xgtx_post_quantum/run_nist_acvp.py \
+            build-pq/tests/xgtx_post_quantum/xgtx_pq_nist_acvp_verify \
+            "$RUNNER_TEMP/mldsa-prompt.json" "$RUNNER_TEMP/mldsa-expected.json"
+
+  benchmark-matrix:
+    name: benchmark-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - name: Install compiler dependencies
+        run: sudo apt-get update && sudo apt-get install --no-install-recommends build-essential pkg-config
+      - name: Build pinned OpenSSL PQ provider
+        env:
+          OPENSSL_VERSION: 3.5.10
+          OPENSSL_SHA256: 809c73022dfbda5dc7c6c6908cb838d59cbbace61c02f4e6b5cbf0b3c456ca03
+        run: |
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+            --output "$RUNNER_TEMP/openssl.tar.gz"
+          echo "${OPENSSL_SHA256}  $RUNNER_TEMP/openssl.tar.gz" | sha256sum --check --strict
+          tar -C "$RUNNER_TEMP" -xzf "$RUNNER_TEMP/openssl.tar.gz"
+          cd "$RUNNER_TEMP/openssl-${OPENSSL_VERSION}"
+          ./Configure --prefix="$RUNNER_TEMP/openssl-pq" --libdir=lib no-docs no-tests
+          make --jobs 2
+          make install_sw
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/openssl-pq/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/openssl-pq/lib" >> "$GITHUB_ENV"
+      - name: Build benchmark twice reproducibly
+        run: |
+          sources=(tests/xgtx_post_quantum/benchmark.cpp src/xgtx_post_quantum/consensus.cpp src/xgtx_post_quantum/hybrid.cpp src/xgtx_post_quantum/openssl_provider.cpp)
+          flags=(-std=c++17 -O2 -Wall -Wextra -Werror -Isrc/xgtx_post_quantum)
+          g++ "${flags[@]}" "${sources[@]}" $(pkg-config --cflags --libs openssl) -o "$RUNNER_TEMP/pq-benchmark-a"
+          g++ "${flags[@]}" "${sources[@]}" $(pkg-config --cflags --libs openssl) -o "$RUNNER_TEMP/pq-benchmark-b"
+          sha256sum "$RUNNER_TEMP/pq-benchmark-a" "$RUNNER_TEMP/pq-benchmark-b"
+          cmp "$RUNNER_TEMP/pq-benchmark-a" "$RUNNER_TEMP/pq-benchmark-b"
+      - name: Run benchmark
+        run: "$RUNNER_TEMP/pq-benchmark-a"
