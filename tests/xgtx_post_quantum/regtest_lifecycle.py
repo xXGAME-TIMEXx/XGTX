@@ -97,8 +97,17 @@ def main():
             raise RuntimeError("HF17 lost after rollback/prune")
         if args.wallet_lifecycle:
             wallet_path = os.path.join(root, "pq-wallet")
-            subprocess.run([args.wallet_lifecycle, wallet_path,
-                "127.0.0.1:{}".format(args.port)], check=True, timeout=180)
+            try:
+                subprocess.run([args.wallet_lifecycle, wallet_path,
+                    "127.0.0.1:{}".format(args.port)], check=True, timeout=180)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                print("--- daemon log tail ---", flush=True)
+                try:
+                    with open(log_path, "r", errors="replace") as daemon_log:
+                        print("".join(daemon_log.readlines()[-250:]), flush=True)
+                except OSError as error:
+                    print("unable to read daemon log: {}".format(error), flush=True)
+                raise
         print("PASS: isolated HF17 mine, restart, rollback, remine and prune lifecycle")
     finally:
         if process is not None:
