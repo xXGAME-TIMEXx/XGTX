@@ -22,7 +22,7 @@ class Handler(BaseHTTPRequestHandler):
             body = b"x" * (1024 * 1024 + 1)
             self.send_response(200)
         else:
-            body = b"<html>XGTX</html>"
+            body = b"<html><title>Network Status | XGTX Chain</title>XGTX</html>"
             self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -54,6 +54,15 @@ class PublicHealthTests(unittest.TestCase):
         self.assertEqual(check_site(f"{self.base}/", 2, allow_http=True)["ok"], True)
         self.assertEqual(
             check_site(f"{self.base}/", 2, allow_http=True, required_text="XGTX")["ok"],
+            True,
+        )
+        self.assertEqual(
+            check_site(
+                f"{self.base}/",
+                2,
+                allow_http=True,
+                required_text="Network Status | XGTX Chain",
+            )["ok"],
             True,
         )
 

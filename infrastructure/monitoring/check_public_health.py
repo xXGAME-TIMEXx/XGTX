@@ -94,7 +94,10 @@ def main() -> None:
         "indexer": check_indexer(args.indexer_url, args.timeout),
         "site": check_site(args.site_url, args.timeout),
         "status_page": check_site(
-            args.status_url, args.timeout, required_text="TRADING SAFETY GATES"
+            # Floot serves the application shell first and renders the safety
+            # gate copy client-side.  Check the stable document identity here;
+            # the dynamic gate values are separately derived from indexer data.
+            args.status_url, args.timeout, required_text="Network Status | XGTX Chain"
         ),
         "explorer": check_site(
             args.explorer_url, args.timeout, required_text="PUBLIC READ-ONLY INDEX"
