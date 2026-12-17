@@ -1,7 +1,8 @@
 # Proposed transparent-PQ resource and fee policy
 
-This is a review proposal, not an activated consensus rule. HF17 remains
-unscheduled and wallet migration remains disabled.
+This is a review proposal, not a mainnet activation rule. HF17 remains
+unscheduled on mainnet; the height-1 testnet beta is experimental and wallet
+migration remains disabled in the public CLI.
 
 ## Measured fixed costs
 

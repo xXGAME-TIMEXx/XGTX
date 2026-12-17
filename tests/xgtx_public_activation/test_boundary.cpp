@@ -16,7 +16,10 @@ void opaque(block& b){auto fields=xgtx_exchange::carrier_fields(b.miner_tx.extra
 int main(){auto path=boost::filesystem::temp_directory_path()/boost::filesystem::unique_path("xgtx-public-boundary-%%%%-%%%%");try{
  check(xgtx_exchange::public_candidate_compiled,"candidate build explicitly enabled");
  check(mainnet_hard_forks[num_mainnet_hard_forks-1].version==16 && mainnet_hard_forks[num_mainnet_hard_forks-1].height==700,"mainnet fixed fork schedule");
- check(testnet_hard_forks[num_testnet_hard_forks-1].version==15 && stagenet_hard_forks[num_stagenet_hard_forks-1].version==15,"other public networks unchanged");
+ check(testnet_hard_forks[num_testnet_hard_forks-1].version==HF_VERSION_XGTX_POST_QUANTUM &&
+       testnet_hard_forks[num_testnet_hard_forks-1].height==XGTX_PQ_TESTNET_BETA_ACTIVATION_HEIGHT,
+       "PQ beta activates on testnet only");
+ check(stagenet_hard_forks[num_stagenet_hard_forks-1].version==15,"stagenet unchanged");
  crypto::public_key pub{};crypto::secret_key secret{};crypto::generate_keys(pub,secret);
  auto genesis=make(crypto::null_hash,0,pub,15),one=make(get_block_hash(genesis),1,pub,15);opaque(one);auto two=make(get_block_hash(one),2,pub,15);
  auto cfg=xgtx_exchange::config{xgtx_exchange::native_id(get_block_hash(genesis)),xgtx_exchange::native_id(get_block_hash(two)),4,1024,true};

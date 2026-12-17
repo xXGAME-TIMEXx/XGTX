@@ -87,8 +87,9 @@ protected inputs must not be mixed in one transaction.
    benchmarks, provider pinning, official KATs, and independent review may a
    later release consider requiring protected outputs.
 
-No activation height should be published until every rule above is implemented
-as consensus code and covered by end-to-end tests.
+No **mainnet** activation height should be published until every rule above is
+implemented as consensus code and covered by end-to-end tests. The public
+testnet beta schedule is documented separately and carries no mainnet promise.
 
 ## Required before activation
 
@@ -100,7 +101,8 @@ as consensus code and covered by end-to-end tests.
    provider or vector revision before updating either pin.
 5. Benchmark verification and finalize reviewed transaction and block limits.
 6. Obtain independent cryptographic, privacy, and consensus review.
-7. Publish an activation height only in a later reviewed release.
+7. Publish a mainnet activation height only in a later reviewed release. The
+   height-1 public testnet beta is not a mainnet activation commitment.
 
 Until then, describe XGTX as preparing for post-quantum migration—not
 quantum-proof or post-quantum secure.

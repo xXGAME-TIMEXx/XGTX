@@ -94,6 +94,7 @@ to the PQ component and its direct parser/consensus helpers.
 
 ## Release rule
 
-PR #49 and HF17 remain unactivated. Allowed language remains **“preparing for
-post-quantum migration.”** Do not describe current XGTX mainnet as
+PR #49 remains draft and HF17 remains unactivated on mainnet. A valueless,
+prominently warned public testnet beta may exercise HF17. Allowed mainnet
+language remains **“preparing for post-quantum migration.”** Do not describe current XGTX mainnet as
 post-quantum secure, quantum-proof or quantum-resistant.

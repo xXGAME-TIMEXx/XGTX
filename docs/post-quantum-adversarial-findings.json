@@ -15,5 +15,7 @@
     "independent_audit": "not_completed"
   },
   "security_claim": "preparing for post-quantum migration",
-  "activation_allowed": false
+  "activation_allowed": false,
+  "public_testnet_beta_allowed": true,
+  "public_testnet_beta_conditions": "valueless test assets, prominent unaudited/transparent warning, mainnet unchanged"
 }

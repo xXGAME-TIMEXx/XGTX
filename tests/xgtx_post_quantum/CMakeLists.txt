@@ -21,6 +21,14 @@ target_include_directories(xgtx_pq_parser_stress PRIVATE ../../src/xgtx_post_qua
 target_link_libraries(xgtx_pq_parser_stress PRIVATE OpenSSL::Crypto)
 add_test(NAME xgtx_pq_parser_stress COMMAND xgtx_pq_parser_stress)
 
+add_executable(xgtx_pq_testnet_activation
+  testnet_activation.cpp
+  ../../src/hardforks/hardforks.cpp)
+target_compile_features(xgtx_pq_testnet_activation PRIVATE cxx_std_17)
+target_compile_options(xgtx_pq_testnet_activation PRIVATE -Wall -Wextra -Werror)
+target_include_directories(xgtx_pq_testnet_activation PRIVATE ../../src)
+add_test(NAME xgtx_pq_testnet_activation COMMAND xgtx_pq_testnet_activation)
+
 add_executable(xgtx_pq_nist_acvp_verify
   nist_acvp_verify.cpp
   ../../src/xgtx_post_quantum/hybrid.cpp

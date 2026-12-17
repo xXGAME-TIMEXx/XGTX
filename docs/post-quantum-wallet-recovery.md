@@ -1,6 +1,6 @@
 # Transparent-PQ wallet recovery and rollback runbook
 
-This runbook is preparatory. HF17 is unscheduled, migration is disabled, and
+This runbook is preparatory. HF17 is unscheduled on mainnet, migration is disabled in the public CLI, and
 operators must not use these steps to activate the feature on mainnet.
 
 ## Before any future migration
