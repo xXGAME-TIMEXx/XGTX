@@ -21,9 +21,11 @@ and pre-activation rejection have v3 paths.
 The software wallet can generate an unmistakably transparent `XGTX-TPQ1-`
 address. Its ML-DSA private key is kept in the encrypted keys file, omitted from
 watch-only/background files, validated when reloaded, and scrubbed when its
-storage is replaced or destroyed. The v3 builder can attach a commitment to
-every output, including change, and wallet finalization can sign completed
-RingCT authorization data. User-facing sending remains disabled.
+storage is replaced or destroyed. The v3 builder attaches a commitment to every
+output, including change, and wallet finalization signs completed RingCT
+authorization data. The isolated integration fixture confirms both a migration
+and a subsequent protected ML-DSA-65 spend on chain. User-facing sending remains
+disabled.
 
 ML-DSA-65 public keys and signatures are 1,952 and 3,309 bytes. They are stored
 in dedicated weight-accounted v3 fields, never in `tx_extra`. SLH-DSA-SHA2-128s
@@ -90,10 +92,10 @@ as consensus code and covered by end-to-end tests.
 
 ## Required before activation
 
-1. Implement the legacy-only ring classification and migration transaction mode
-   described above, with consensus and wallet tests.
-2. Add explicit wallet backup/recovery and confirmed protected-spend tests.
-3. Add block, mempool, reorg, pruning, RPC, and offline-signing tests.
+1. Add interrupted-broadcast/restart coverage for migration and protected
+   spends.
+2. Add dishonest-daemon and offline-signing integration tests.
+3. Complete testnet stress testing and review the proposed resource/fee limits.
 4. Keep the release provider and NIST ACVP vector source pinned and review any
    provider or vector revision before updating either pin.
 5. Benchmark verification and finalize reviewed transaction and block limits.

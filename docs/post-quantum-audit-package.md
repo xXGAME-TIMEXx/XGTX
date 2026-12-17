@@ -51,9 +51,15 @@ The `Post-quantum v3 build` workflow must build and run:
 - `xgtx_pq_benchmark` on Ubuntu 22.04 and 24.04, including two-build byte
   comparison of the focused PQ benchmark binary.
 - `regtest_lifecycle.py` for explicitly isolated HF17 activation, mining,
-  persistent restart, rollback, replacement mining and pruning. It does not
-  claim migration or protected-spend coverage while those wallet operations
-  remain user-disabled.
+  persistent restart, rollback, replacement mining and pruning. With
+  `xgtx_pq_wallet_lifecycle`, it also funds a software wallet, confirms a
+  legacy-to-v3 migration, constructs a singleton-ring protected spend, relays
+  its bound ML-DSA-65 authorization, mines it, and confirms it in the wallet.
+
+The latest recorded passing evidence is workflow run 37 at commit
+`7e4d44e68038b41b0fb0bb3333ca26ff045bb16f`. Both benchmark/reproducibility
+matrix jobs passed. The pinned NIST ACVP verifier matched all 15 expected
+ML-DSA-65 decisions (3 valid and 12 invalid).
 
 Timing output is diagnostic only. Hardware-dependent timing is never a
 consensus pass/fail rule.
@@ -79,7 +85,6 @@ The feature must remain disabled until all of these are closed with recorded
 evidence:
 
 - independent cryptographic, consensus and privacy audit;
-- daemon-backed migrate/protected-spend lifecycle test;
 - interrupted-migration/restart test;
 - offline-signing and dishonest-daemon integration test;
 - reviewed transaction/block resource limits and fee policy;

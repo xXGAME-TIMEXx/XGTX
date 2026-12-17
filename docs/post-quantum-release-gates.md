@@ -8,9 +8,9 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | Canonical formats and parser attacks | `xgtx_post_quantum_tests` | AUTOMATED |
 | v3 wire format, pruning and hashing | `cn_format_utils.pq_v3_*` | AUTOMATED |
 | Activation and malformed transaction rejection | `tx_verification_utils.ver_input_proofs_rings` | AUTOMATED |
-| Wallet construction and protected-decoy filtering | Full Ubuntu compile; source review required | PARTIAL |
+| Wallet construction and protected-decoy filtering | `xgtx_pq_wallet_lifecycle`; full Ubuntu compile | AUTOMATED |
 | Isolated HF17 daemon mine/restart/rollback/remine/prune | `regtest_lifecycle.py` | AUTOMATED |
-| Daemon-backed migrate/protected-spend lifecycle | Dedicated integration fixture | BLOCKED |
+| Daemon-backed migrate/protected-spend lifecycle | `xgtx_pq_wallet_lifecycle` under `regtest_lifecycle.py` | AUTOMATED |
 | Encrypted backup/restore and watch-only refusal | wallet_storage.transparent_pq_* | AUTOMATED |
 | Interrupted broadcast/restart/offline signing | Dedicated wallet fixture | BLOCKED |
 | Pinned OpenSSL 3.5 ML-DSA round trip/tamper test | CI source checksum + provider-required test | AUTOMATED |
@@ -22,6 +22,13 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | Activation height | Separate reviewed release | BLOCKED |
 
 ## Current operational state
+
+Last recorded automated evidence: `Post-quantum v3 build` run 37 at commit
+`7e4d44e68038b41b0fb0bb3333ca26ff045bb16f`. The Ubuntu 24.04 lifecycle
+confirmed funding, transparent migration, a protected ML-DSA-65 spend, and
+on-chain confirmation. The isolated daemon lifecycle also passed restart,
+rollback, replacement mining, and pruning. Ubuntu 22.04/24.04 reproducibility
+jobs passed, as did all 15 pinned NIST ACVP ML-DSA-65 validation decisions.
 
 - HF17 activation height: **not configured**
 - User migration command: **not exposed**
