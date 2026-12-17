@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "date": "2026-12-17",
+  "scope": "focused transparent hybrid post-quantum component",
+  "verdict": "conditional",
+  "confirmed_findings": [],
+  "tests": {
+    "provider_backed_pq_suite": "pass",
+    "address_undefined_sanitizers": "pass",
+    "malformed_parser_attempts": 200001,
+    "verification_budget_size_max_regression": "pass",
+    "gcc_static_analyzer": "pass",
+    "leak_sanitizer": "not_run_traced_container",
+    "full_repository_cmake_suite": "pending_ci",
+    "independent_audit": "not_completed"
+  },
+  "security_claim": "preparing for post-quantum migration",
+  "activation_allowed": false
+}

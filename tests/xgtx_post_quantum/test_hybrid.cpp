@@ -10,6 +10,7 @@
 #include <chrono>
 #include <functional>
 #include <iostream>
+#include <limits>
 
 using namespace xgtx_post_quantum;
 
@@ -164,6 +165,20 @@ int main() {
   check(!budget.admit_transaction({1}), "block count limit enforced");
   check(budget.used_authorizations() == 3 && budget.used_bytes() == 15,
         "rejected transactions do not consume budget");
+
+  verification_limits overflow_limits;
+  overflow_limits.max_authorizations_per_transaction = 2;
+  overflow_limits.max_authorizations_per_block = 2;
+  overflow_limits.max_authorization_bytes_per_transaction =
+      std::numeric_limits<std::size_t>::max();
+  overflow_limits.max_authorization_bytes_per_block =
+      std::numeric_limits<std::size_t>::max();
+  verification_budget overflow_budget{overflow_limits};
+  check(!overflow_budget.admit_transaction(
+            {std::numeric_limits<std::size_t>::max(), 1}),
+        "authorization-size addition overflow rejected");
+  check(overflow_budget.used_authorizations() == 0 && overflow_budget.used_bytes() == 0,
+        "overflow rejection does not consume budget");
 
   check(classify_transparent_input(16, 0, false) ==
             transparent_input_mode::legacy_migration,

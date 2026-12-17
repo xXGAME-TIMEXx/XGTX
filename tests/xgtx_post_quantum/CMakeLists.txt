@@ -10,6 +10,17 @@ target_include_directories(xgtx_post_quantum_tests PRIVATE ../../src/xgtx_post_q
 target_link_libraries(xgtx_post_quantum_tests PRIVATE OpenSSL::Crypto)
 add_test(NAME xgtx_post_quantum COMMAND xgtx_post_quantum_tests)
 
+add_executable(xgtx_pq_parser_stress
+  parser_stress.cpp
+  ../../src/xgtx_post_quantum/consensus.cpp
+  ../../src/xgtx_post_quantum/hybrid.cpp
+  ../../src/xgtx_post_quantum/transparent.cpp)
+target_compile_features(xgtx_pq_parser_stress PRIVATE cxx_std_17)
+target_compile_options(xgtx_pq_parser_stress PRIVATE -Wall -Wextra -Werror)
+target_include_directories(xgtx_pq_parser_stress PRIVATE ../../src/xgtx_post_quantum)
+target_link_libraries(xgtx_pq_parser_stress PRIVATE OpenSSL::Crypto)
+add_test(NAME xgtx_pq_parser_stress COMMAND xgtx_pq_parser_stress)
+
 add_executable(xgtx_pq_nist_acvp_verify
   nist_acvp_verify.cpp
   ../../src/xgtx_post_quantum/hybrid.cpp
