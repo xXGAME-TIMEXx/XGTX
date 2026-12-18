@@ -35,6 +35,13 @@ def endpoint(port, path, params=None):
     return request(port, path, params or {})
 
 
+def require_ok(result, operation):
+    status = result.get("status")
+    if status != "OK":
+        raise RuntimeError("{} failed: {}".format(operation, result))
+    return result
+
+
 def wait_for(predicate, description, timeout=120):
     deadline = time.time() + timeout
     last = None
@@ -100,12 +107,17 @@ def main():
         node_b = start(args.daemon, root, "node-b", rpc_b, p2p_b, p2p_a)
         wait_for(lambda: rpc(rpc_a, "get_info").get("outgoing_connections_count", 0) > 0,
                  "node-a peer connection")
+        wait_for(lambda: rpc(rpc_a, "get_info").get("synchronized") is True,
+                 "node-a synchronization")
+        wait_for(lambda: rpc(rpc_b, "get_info").get("synchronized") is True,
+                 "node-b synchronization")
 
-        endpoint(rpc_a, "/start_mining", {
+        require_ok(endpoint(rpc_a, "/start_mining", {
             "miner_address": TESTNET_ADDRESS, "threads_count": 1,
-            "do_background_mining": False, "ignore_battery": True})
+            "do_background_mining": False, "ignore_battery": True}),
+            "initial testnet mining")
         wait_for(lambda: height(rpc_a) >= 5, "five testnet blocks", timeout=180)
-        endpoint(rpc_a, "/stop_mining")
+        require_ok(endpoint(rpc_a, "/stop_mining"), "stop initial testnet mining")
 
         info_a = rpc(rpc_a, "hard_fork_info")
         if info_a.get("version") != 17:
@@ -116,16 +128,18 @@ def main():
             raise RuntimeError("node-b did not activate HF17")
 
         stop(node_b); node_b = None
-        endpoint(rpc_a, "/start_mining", {
+        require_ok(endpoint(rpc_a, "/start_mining", {
             "miner_address": TESTNET_ADDRESS, "threads_count": 1,
-            "do_background_mining": False, "ignore_battery": True})
+            "do_background_mining": False, "ignore_battery": True}),
+            "catch-up testnet mining")
         wait_for(lambda: height(rpc_a) >= target + 3, "offline-node catch-up blocks", timeout=180)
-        endpoint(rpc_a, "/stop_mining")
+        require_ok(endpoint(rpc_a, "/stop_mining"), "stop catch-up testnet mining")
         target = height(rpc_a)
         node_b = start(args.daemon, root, "node-b", rpc_b, p2p_b, p2p_a)
         wait_for(lambda: height(rpc_b) == target, "node-b restart catch-up")
 
-        endpoint(rpc_b, "/pop_blocks", {"nblocks": 2})
+        require_ok(endpoint(rpc_b, "/pop_blocks", {"nblocks": 2}),
+                   "two-block rollback")
         if height(rpc_b) != target - 2:
             raise RuntimeError("node-b rollback height mismatch")
         stop(node_b); node_b = None
