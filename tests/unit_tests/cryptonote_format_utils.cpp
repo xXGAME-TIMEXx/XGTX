@@ -195,6 +195,47 @@ TEST(cn_format_utils, pruned_transaction_hash_caches_prunable_hash)
     EXPECT_EQ(prunable_hash, cryptonote::get_transaction_prunable_hash(pruned_tx, &pruned_tx_blob_ref));
 }
 
+TEST(cn_format_utils, pq_v3_fields_roundtrip_and_prune)
+{
+    cryptonote::transaction tx;
+    tx.version = XGTX_PQ_TRANSACTION_VERSION;
+    tx.vin.emplace_back(cryptonote::txin_gen{42});
+    tx.vout.push_back({0, cryptonote::txout_to_key{crypto::public_key{}}});
+    tx.pq_output_commitments.assign(38, 0x5a);
+    tx.pq_proofs = {0x58, 0x47, 0x50, 0x54};
+
+    cryptonote::blobdata blob = cryptonote::tx_to_blob(tx);
+    cryptonote::transaction decoded;
+    ASSERT_TRUE(cryptonote::parse_and_validate_tx_from_blob(blob, decoded));
+    EXPECT_EQ(tx.version, decoded.version);
+    EXPECT_EQ(tx.pq_output_commitments, decoded.pq_output_commitments);
+    EXPECT_EQ(tx.pq_proofs, decoded.pq_proofs);
+
+    ASSERT_TRUE(cryptonote::prune_transaction_blob(blob));
+    cryptonote::transaction pruned;
+    ASSERT_TRUE(cryptonote::parse_and_validate_tx_base_from_blob(blob, pruned));
+    EXPECT_EQ(tx.pq_output_commitments, pruned.pq_output_commitments);
+    EXPECT_TRUE(pruned.pq_proofs.empty());
+    EXPECT_TRUE(pruned.pruned);
+}
+
+TEST(cn_format_utils, pq_v3_proofs_change_prunable_hash_not_prefix)
+{
+    cryptonote::transaction tx;
+    tx.version = XGTX_PQ_TRANSACTION_VERSION;
+    tx.vin.emplace_back(cryptonote::txin_gen{42});
+    tx.vout.push_back({0, cryptonote::txout_to_key{crypto::public_key{}}});
+    tx.pq_output_commitments.assign(38, 0x5a);
+
+    const crypto::hash prefix_before = cryptonote::get_transaction_prefix_hash(tx);
+    const crypto::hash prunable_before = cryptonote::get_transaction_prunable_hash(tx);
+    tx.pq_proofs = {0x58, 0x47, 0x50, 0x54};
+    tx.invalidate_hashes();
+
+    EXPECT_EQ(prefix_before, cryptonote::get_transaction_prefix_hash(tx));
+    EXPECT_NE(prunable_before, cryptonote::get_transaction_prunable_hash(tx));
+}
+
 TEST(cn_format_utils, block_longhash_202612_arbitrary_blob)
 {
     const cryptonote::blobdata blob = "not the historical block 202612 hashing blob";

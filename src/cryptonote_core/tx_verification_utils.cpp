@@ -34,6 +34,7 @@
 #include "cryptonote_core/tx_verification_utils.h"
 #include "hardforks/hardforks.h"
 #include "ringct/rctSigs.h"
+#include "xgtx_post_quantum/consensus.h"
 
 #undef MONERO_DEFAULT_LOG_CATEGORY
 #define MONERO_DEFAULT_LOG_CATEGORY "verify"
@@ -254,7 +255,9 @@ static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt 
     std::vector<const rct::rctSig*> rvv;
     rvv.reserve(static_cast<size_t>(std::distance(tx_begin, tx_end)));
 
-    const size_t max_tx_version = hf_version < HF_VERSION_DYNAMIC_FEE ? 1 : 2;
+    const size_t max_tx_version = hf_version >= HF_VERSION_XGTX_POST_QUANTUM
+        ? XGTX_PQ_TRANSACTION_VERSION
+        : (hf_version < HF_VERSION_DYNAMIC_FEE ? 1 : 2);
 
     const size_t tx_weight_limit = get_transaction_weight_limit(hf_version);
 
@@ -273,6 +276,58 @@ static bool ver_non_input_consensus_templated(TxForwardIt tx_begin, TxForwardIt 
 
         // Rule 2 & 3
         if (tx.version == 0 || tx.version > max_tx_version)
+        {
+            tvc.m_verifivation_failed = true;
+            return false;
+        }
+
+        if (tx.version >= XGTX_PQ_TRANSACTION_VERSION)
+        {
+            constexpr std::size_t commitment_size = 38;
+            if (tx.vout.size() > CRYPTONOTE_MAX_TX_SIZE / commitment_size ||
+                tx.pq_output_commitments.size() != tx.vout.size() * commitment_size)
+            {
+                tvc.m_verifivation_failed = true;
+                tvc.m_invalid_output = true;
+                return false;
+            }
+            try
+            {
+                for (std::size_t offset = 0; offset < tx.pq_output_commitments.size();
+                     offset += commitment_size)
+                {
+                    const std::vector<std::uint8_t> encoded(
+                        tx.pq_output_commitments.begin() + offset,
+                        tx.pq_output_commitments.begin() + offset + commitment_size);
+                    (void)xgtx_post_quantum::parse_output_commitment(encoded);
+                }
+                if (tx.is_coinbase())
+                {
+                    if (!tx.pq_proofs.empty())
+                        throw std::invalid_argument("coinbase has PQ spend proofs");
+                }
+                else
+                {
+                    // Empty means legacy-only migration. A protected spend
+                    // must provide a complete proof set; input validation then
+                    // resolves every ring member and enforces the mode.
+                    if (!tx.pq_proofs.empty())
+                    {
+                        const auto proofs = xgtx_post_quantum::parse_proof_set(tx.pq_proofs);
+                        if (proofs.size() != tx.vin.size() ||
+                            proofs.back().input_index >= tx.vin.size())
+                            throw std::invalid_argument("PQ proof/input mismatch");
+                    }
+                }
+            }
+            catch (const std::exception&)
+            {
+                tvc.m_verifivation_failed = true;
+                tvc.m_invalid_input = true;
+                return false;
+            }
+        }
+        else if (!tx.pq_output_commitments.empty() || !tx.pq_proofs.empty())
         {
             tvc.m_verifivation_failed = true;
             return false;
@@ -338,14 +393,14 @@ bool ver_input_proofs_rings(transaction& tx, const rct::ctkeyM &dereferenced_mix
     // mix_ring. Future versions of the protocol may differ in this regard, but if this assumptions
     // holds true in the future, enable the verification hash by modifying the `untested_tx`
     // condition below.
-    const bool untested_tx = tx.version > 2 || tx.rct_signatures.type > rct::RCTTypeBulletproofPlus;
+    const bool untested_tx = tx.version > XGTX_PQ_TRANSACTION_VERSION || tx.rct_signatures.type > rct::RCTTypeBulletproofPlus;
     VER_ASSERT(!untested_tx, "Unknown TX type. Make sure RCT cache works correctly with this type and then enable it in the code here.");
 
     if (tx.version == 1)
     {
         return tx_ver_legacy_ring_sigs(tx, dereferenced_mix_ring);
     }
-    else if (tx.version == 2)
+    else if (tx.version == 2 || tx.version == XGTX_PQ_TRANSACTION_VERSION)
     {
         switch (tx.rct_signatures.type)
         {

@@ -52,6 +52,7 @@ target_link_libraries(cryptonote_core
     cncrypto
     blockchain_db
     ringct
+    xgtx_post_quantum
     device
     hardforks
     wire

@@ -144,6 +144,11 @@ if(XGTX_BUILD_EXCHANGE_NATIVE_TESTS)
   add_subdirectory(xgtx_exchange_native)
 endif()
 
+option(XGTX_BUILD_POST_QUANTUM_TESTS "Build consensus-neutral hybrid PQ format tests" OFF)
+if(XGTX_BUILD_POST_QUANTUM_TESTS)
+  add_subdirectory(xgtx_post_quantum)
+endif()
+
 # XGTX_PHASE9_FEE_RECIPIENT
 option(XGTX_BUILD_FEE_RECIPIENT_TESTS "Validate designated public fee recipient" OFF)
 if(XGTX_BUILD_FEE_RECIPIENT_TESTS)

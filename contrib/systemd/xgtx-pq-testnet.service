@@ -1,0 +1,21 @@
+[Unit]
+Description=XGTX experimental PQ public testnet node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=xgtx
+Group=xgtx
+ExecStart=/opt/xgtx-pq-testnet/bin/xgtxd --testnet --data-dir /var/lib/xgtx-pq-testnet --p2p-bind-ip 0.0.0.0 --p2p-bind-port 58080 --rpc-bind-ip 127.0.0.1 --rpc-bind-port 58081 --restricted-rpc --confirm-external-bind --no-igd --disable-dns-checkpoints --check-updates disabled --rpc-ssl disabled --non-interactive --log-file /var/log/xgtx-pq-testnet/xgtxd.log --log-level 1
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/xgtx-pq-testnet /var/log/xgtx-pq-testnet
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

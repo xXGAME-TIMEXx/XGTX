@@ -261,7 +261,18 @@ namespace cryptonote
     tx.set_null();
     amount_keys.clear();
 
-    tx.version = rct ? 2 : 1;
+    const bool transparent_pq = std::any_of(destinations.begin(), destinations.end(),
+        [](const tx_destination_entry& destination) {
+          return !destination.transparent_pq_commitment.empty();
+        });
+    if (transparent_pq)
+    {
+      CHECK_AND_ASSERT_MES(rct, false, "Transparent PQ transactions require RingCT");
+      for (const auto& destination : destinations)
+        CHECK_AND_ASSERT_MES(destination.transparent_pq_commitment.size() == 38,
+            false, "Every v3 destination, including change, requires an XGPK commitment");
+    }
+    tx.version = transparent_pq ? XGTX_PQ_TRANSACTION_VERSION : (rct ? 2 : 1);
     tx.unlock_time = 0;
 
     tx.extra = extra;
@@ -476,6 +487,10 @@ namespace cryptonote
       tx_out out;
       cryptonote::set_tx_out(dst_entr.amount, out_eph_public_key, use_view_tags, view_tag, out);
       tx.vout.push_back(out);
+      if (transparent_pq)
+        tx.pq_output_commitments.insert(tx.pq_output_commitments.end(),
+            dst_entr.transparent_pq_commitment.begin(),
+            dst_entr.transparent_pq_commitment.end());
       output_index++;
       summary_outs_money += dst_entr.amount;
     }

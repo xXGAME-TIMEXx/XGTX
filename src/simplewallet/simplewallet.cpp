@@ -3103,6 +3103,14 @@ simple_wallet::simple_wallet()
                            boost::bind(&simple_wallet::on_command, this, &simple_wallet::print_address, _1),
                            tr(USAGE_ADDRESS),
                            tr("If no arguments are specified or <index> is specified, the wallet shows the default or specified address. If \"all\" is specified, the wallet shows all the existing addresses in the currently selected account. If \"new \" is specified, the wallet creates a new address with the provided label text (which can be empty). If \"mnew\" is specified, the wallet creates as many new addresses as specified by the argument; the default label is set for the new addresses. If \"label\" is specified, the wallet sets the label of the address specified by <index> to the provided label text. If \"one-off\" is specified, the address for the specified index is generated and displayed, and remembered by the wallet"));
+  m_cmd_binder.set_handler("pq_address",
+                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::transparent_pq_address, _1),
+                           tr("pq_address [create]"),
+                           tr("Show or create the opt-in TRANSPARENT post-quantum address. Spending from this address reveals the protected output and is not private."));
+  m_cmd_binder.set_handler("pq_status",
+                           boost::bind(&simple_wallet::on_command, this, &simple_wallet::transparent_pq_status, _1),
+                           tr("pq_status"),
+                           tr("Show read-only post-quantum key readiness and legacy/protected balances. Migration remains disabled."));
   m_cmd_binder.set_handler("integrated_address",
                            boost::bind(&simple_wallet::on_command, this, &simple_wallet::print_integrated_address, _1),
                            tr(USAGE_INTEGRATED_ADDRESS),
@@ -9414,6 +9422,66 @@ bool simple_wallet::print_address(const std::vector<std::string> &args/* = std::
     PRINT_USAGE(USAGE_ADDRESS);
   }
 
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::transparent_pq_address(const std::vector<std::string> &args)
+{
+  if (args.size() > 1 || (!args.empty() && args[0] != "create"))
+  {
+    fail_msg_writer() << tr("Usage: pq_address [create]");
+    return true;
+  }
+  try
+  {
+    if (!args.empty())
+    {
+      if (m_wallet->has_transparent_pq_address())
+      {
+        fail_msg_writer() << tr("This wallet already has a transparent PQ address");
+        return true;
+      }
+      const std::string address = m_wallet->create_transparent_pq_address();
+      m_wallet->store();
+      success_msg_writer() << tr("Created and encrypted the transparent PQ key in this wallet file.");
+      success_msg_writer() << address;
+    }
+    else
+    {
+      if (!m_wallet->has_transparent_pq_address())
+      {
+        fail_msg_writer() << tr("No transparent PQ address. Use: pq_address create");
+        return true;
+      }
+      success_msg_writer() << m_wallet->get_transparent_pq_address();
+    }
+    message_writer(console_color_yellow, true) <<
+        tr("PRIVACY WARNING: this is an opt-in transparent address. Its spend reveals the protected output.");
+  }
+  catch (const std::exception& error)
+  {
+    fail_msg_writer() << tr("Transparent PQ address error: ") << error.what();
+  }
+  return true;
+}
+//----------------------------------------------------------------------------------------------------
+bool simple_wallet::transparent_pq_status(const std::vector<std::string> &args)
+{
+  if (!args.empty())
+  {
+    fail_msg_writer() << tr("Usage: pq_status");
+    return true;
+  }
+  const auto amounts = m_wallet->get_transparent_pq_balance(m_current_subaddress_account);
+  success_msg_writer() << tr("Transparent PQ key: ")
+                       << (m_wallet->can_sign_transparent_pq() ? tr("ready") : tr("not created or unavailable"));
+  success_msg_writer() << tr("Legacy unspent balance: ") << print_money(amounts.legacy);
+  success_msg_writer() << tr("PQ-protected unspent balance: ") << print_money(amounts.protected_amount);
+  if (amounts.unclassified)
+    fail_msg_writer() << tr("Unclassified v3 balance (wallet data requires review): ")
+                      << print_money(amounts.unclassified);
+  message_writer(console_color_yellow, true) <<
+      tr("HF17 is unscheduled. Migration and protected spending remain disabled for users. Protected spends are transparent, not private.");
   return true;
 }
 //----------------------------------------------------------------------------------------------------

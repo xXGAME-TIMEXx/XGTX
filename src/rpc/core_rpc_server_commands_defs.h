@@ -514,11 +514,13 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
     {
       std::vector<get_outputs_out> outputs;
       bool get_txid;
+      bool get_pq_commitment_status;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE_PARENT(rpc_access_request_base)
         KV_SERIALIZE(outputs)
         KV_SERIALIZE_OPT(get_txid, true)
+        KV_SERIALIZE_OPT(get_pq_commitment_status, false)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<request_t> request;
@@ -530,6 +532,7 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
       bool unlocked;
       uint64_t height;
       crypto::hash txid;
+      bool has_pq_commitment;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE_VAL_POD_AS_BLOB(key)
@@ -537,6 +540,7 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
         KV_SERIALIZE(unlocked)
         KV_SERIALIZE(height)
         KV_SERIALIZE_VAL_POD_AS_BLOB(txid)
+        KV_SERIALIZE_OPT(has_pq_commitment, false)
       END_KV_SERIALIZE_MAP()
     };
 
@@ -558,11 +562,13 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
     {
       std::vector<get_outputs_out> outputs;
       bool get_txid;
+      bool get_pq_commitment_status;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE_PARENT(rpc_access_request_base)
         KV_SERIALIZE(outputs)
         KV_SERIALIZE(get_txid)
+        KV_SERIALIZE_OPT(get_pq_commitment_status, false)
       END_KV_SERIALIZE_MAP()
     };
     typedef epee::misc_utils::struct_init<request_t> request;
@@ -574,6 +580,7 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
       bool unlocked;
       uint64_t height;
       std::string txid;
+      bool has_pq_commitment;
 
       BEGIN_KV_SERIALIZE_MAP()
         KV_SERIALIZE(key)
@@ -581,6 +588,7 @@ inline const std::string get_rpc_status(const bool trusted_daemon, const std::st
         KV_SERIALIZE(unlocked)
         KV_SERIALIZE(height)
         KV_SERIALIZE(txid)
+        KV_SERIALIZE_OPT(has_pq_commitment, false)
       END_KV_SERIALIZE_MAP()
     };
 

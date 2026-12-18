@@ -175,6 +175,47 @@ TEST(wallet_storage, store_to_mem2file)
     EXPECT_TRUE(is_file_exist(target_wallet_file.string() + ".keys"));
 }
 
+TEST(wallet_storage, transparent_pq_backup_restore_and_watch_only)
+{
+    const path wallet_file = unit_test::data_dir / "wallet_transparent_pq_recovery";
+    const path watch_wallet_file(wallet_file.string() + "-watchonly");
+    for (const auto &candidate : {
+            wallet_file.string(), wallet_file.string() + ".keys",
+            watch_wallet_file.string(), watch_wallet_file.string() + ".keys"})
+        if (is_file_exist(candidate))
+            remove(candidate);
+    const epee::wipeable_string password("pq-recovery-test");
+    std::string diagnostic_address;
+    {
+        tools::wallet2 wallet(cryptonote::MAINNET);
+        wallet.generate("", password);
+        diagnostic_address = wallet.create_transparent_pq_address();
+        ASSERT_TRUE(wallet.can_sign_transparent_pq());
+        wallet.store_to(wallet_file.string(), password);
+        std::string watch_keys;
+        wallet.write_watch_only_wallet(wallet_file.string(), password, watch_keys);
+        ASSERT_EQ(watch_wallet_file.string() + ".keys", watch_keys);
+    }
+    {
+        tools::wallet2 restored(cryptonote::MAINNET);
+        restored.load(wallet_file.string(), password);
+        EXPECT_EQ(diagnostic_address, restored.get_transparent_pq_address());
+        EXPECT_TRUE(restored.can_sign_transparent_pq());
+    }
+    {
+        tools::wallet2 watch_only(cryptonote::MAINNET);
+        watch_only.load(watch_wallet_file.string(), password);
+        EXPECT_EQ(diagnostic_address, watch_only.get_transparent_pq_address());
+        EXPECT_TRUE(watch_only.has_transparent_pq_address());
+        EXPECT_FALSE(watch_only.can_sign_transparent_pq());
+    }
+    for (const auto &candidate : {
+            wallet_file.string(), wallet_file.string() + ".keys",
+            watch_wallet_file.string(), watch_wallet_file.string() + ".keys"})
+        if (is_file_exist(candidate))
+            remove(candidate);
+}
+
 TEST(wallet_storage, export_key_images_uses_generated_key_image)
 {
     // Build a fresh XGTX mainnet wallet entirely in memory.

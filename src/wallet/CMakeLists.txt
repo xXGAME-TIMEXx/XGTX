@@ -32,6 +32,7 @@ set(CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib)
 
 set(wallet_sources
   wallet2.cpp
+  wallet2_pq_status.cpp
   wallet_args.cpp
   pending_tx_validation.cpp
   ringdb.cpp

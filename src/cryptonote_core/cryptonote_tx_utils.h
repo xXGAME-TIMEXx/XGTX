@@ -80,6 +80,9 @@ namespace cryptonote
     account_public_address addr;        //destination address
     bool is_subaddress;
     bool is_integrated;
+    // Empty for a private v2 destination; canonical 38-byte XGPK encoding for
+    // an opt-in transparent-PQ v3 destination.
+    std::vector<std::uint8_t> transparent_pq_commitment;
 
     tx_destination_entry() : amount(0), addr(), is_subaddress(false), is_integrated(false) { }
     tx_destination_entry(uint64_t a, const account_public_address &ad, bool is_subaddress) : amount(a), addr(ad), is_subaddress(is_subaddress), is_integrated(false) { }
