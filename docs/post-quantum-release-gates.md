@@ -32,7 +32,7 @@ on-chain confirmation. The isolated daemon lifecycle also passed restart,
 rollback, replacement mining, and pruning. Ubuntu 22.04/24.04 reproducibility
 jobs passed, as did all 15 pinned NIST ACVP ML-DSA-65 validation decisions.
 
-- Public testnet HF17 activation height: **1 (experimental beta only)**
+- Public testnet HF17 activation height: **2 (experimental beta only)**
 - Mainnet HF17 activation height: **not configured**
 - User migration command: **not exposed**
 - Recovery runbook: `docs/post-quantum-wallet-recovery.md`

@@ -47,7 +47,7 @@ const uint64_t mainnet_hard_fork_version_1_till = 0;
 
 const hardfork_t testnet_hard_forks[] = {
   // xXGAME-TIMEXx initial testnet protocol version from the start.
-  // HF17 is public on testnet only for the explicitly experimental PQ beta.
+  // HF17 is public on testnet only after the version-15 genesis boundary.
   // Mainnet and stagenet schedules remain unchanged.
   { XGTX_INITIAL_PROTOCOL_VERSION, 0, 0, 0 },
   { HF_VERSION_XGTX_POST_QUANTUM, XGTX_PQ_TESTNET_BETA_ACTIVATION_HEIGHT, 0, 0 },

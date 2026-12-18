@@ -102,7 +102,7 @@ testnet beta schedule is documented separately and carries no mainnet promise.
 5. Benchmark verification and finalize reviewed transaction and block limits.
 6. Obtain independent cryptographic, privacy, and consensus review.
 7. Publish a mainnet activation height only in a later reviewed release. The
-   height-1 public testnet beta is not a mainnet activation commitment.
+   height-2 public testnet beta is not a mainnet activation commitment.
 
 Until then, describe XGTX as preparing for post-quantum migration—not
 quantum-proof or post-quantum secure.

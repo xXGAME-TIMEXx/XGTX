@@ -2,7 +2,8 @@
 
 ## Status
 
-HF17 is activated at height 1 on **XGTX testnet only**. Mainnet and stagenet
+HF17 is activated at height 2 on **XGTX testnet only**. Height 1 preserves the
+version-15 genesis boundary; mainnet and stagenet
 remain unchanged. This network exists for public interoperability, mining,
 wallet, reorganization, resource-limit and adversarial testing.
 
