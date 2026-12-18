@@ -19,6 +19,8 @@ int main()
           "testnet must advertise HF17");
   require(testnet_tip.height == XGTX_PQ_TESTNET_BETA_ACTIVATION_HEIGHT,
           "testnet HF17 activation height changed unexpectedly");
+  require(testnet_tip.time > testnet_hard_forks[num_testnet_hard_forks - 2].time,
+          "testnet HF17 timestamp must increase so HardFork loads it");
   require(mainnet_hard_forks[num_mainnet_hard_forks - 1].version !=
               HF_VERSION_XGTX_POST_QUANTUM,
           "mainnet must not activate HF17 in the testnet beta release");

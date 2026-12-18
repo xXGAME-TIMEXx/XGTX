@@ -50,7 +50,10 @@ const hardfork_t testnet_hard_forks[] = {
   // HF17 is public on testnet only after the version-15 genesis boundary.
   // Mainnet and stagenet schedules remain unchanged.
   { XGTX_INITIAL_PROTOCOL_VERSION, 0, 0, 0 },
-  { HF_VERSION_XGTX_POST_QUANTUM, XGTX_PQ_TESTNET_BETA_ACTIVATION_HEIGHT, 0, 0 },
+  // HardFork::add_fork requires each scheduled entry's timestamp to increase.
+  // Use the earliest non-genesis timestamp so this height-gated testnet fork
+  // is loaded without introducing a wall-clock activation dependency.
+  { HF_VERSION_XGTX_POST_QUANTUM, XGTX_PQ_TESTNET_BETA_ACTIVATION_HEIGHT, 0, 1 },
 };
 const size_t num_testnet_hard_forks = sizeof(testnet_hard_forks) / sizeof(testnet_hard_forks[0]);
 const uint64_t testnet_hard_fork_version_1_till = 0;
