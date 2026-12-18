@@ -336,7 +336,7 @@ bool Blockchain::init(BlockchainDB* db, const network_type nettype, bool offline
   else if (m_nettype == TESTNET)
   {
     for (size_t n = 0; n < num_testnet_hard_forks; ++n)
-      if (testnet_hard_forks[n].version > XGTX_INITIAL_PROTOCOL_VERSION)
+      if (testnet_hard_forks[n].version >= XGTX_INITIAL_PROTOCOL_VERSION)
         m_hardfork->add_fork(testnet_hard_forks[n].version, testnet_hard_forks[n].height, testnet_hard_forks[n].threshold, testnet_hard_forks[n].time);
   }
   else if (m_nettype == STAGENET)
