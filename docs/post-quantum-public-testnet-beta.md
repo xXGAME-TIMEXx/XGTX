@@ -41,6 +41,9 @@ wallet, reorganization, resource-limit and adversarial testing.
 6. Stop public endpoints for consensus divergence, repeated crashes, bypassed
    verification limits or any suspected key/signature failure.
 
+Deployment topology and the hardened service template are documented in
+`docs/post-quantum-public-testnet-deployment.md`.
+
 ## Mainnet gate
 
 Mainnet HF17 remains unscheduled. Mainnet activation still requires an

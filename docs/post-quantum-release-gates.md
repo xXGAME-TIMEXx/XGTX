@@ -10,6 +10,7 @@ hard fork 17 stays unscheduled and user-facing migration stays disabled.
 | Activation and malformed transaction rejection | `tx_verification_utils.ver_input_proofs_rings` | AUTOMATED |
 | Wallet construction and protected-decoy filtering | `xgtx_pq_wallet_lifecycle`; full Ubuntu compile | AUTOMATED |
 | Isolated HF17 daemon mine/restart/rollback/remine/prune | `regtest_lifecycle.py` | AUTOMATED |
+| Two-node public-testnet mining/sync/restart/rollback recovery | `public_testnet_rehearsal.py` | AUTOMATED |
 | Daemon-backed migrate/protected-spend lifecycle | `xgtx_pq_wallet_lifecycle` under `regtest_lifecycle.py` | AUTOMATED |
 | Encrypted backup/restore and watch-only refusal | wallet_storage.transparent_pq_* | AUTOMATED |
 | Interrupted broadcast/restart/offline signing | Dedicated wallet fixture | BLOCKED |
