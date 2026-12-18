@@ -62,7 +62,9 @@ jobs:
             --gtest_filter='cn_format_utils.pq_v3_*:tx_verification_utils.ver_input_proofs_rings:wallet_storage.transparent_pq_*'
           build-pq/tests/xgtx_post_quantum/xgtx_pq_benchmark | tee "$RUNNER_TEMP/pq-benchmark.json"
           python3 tests/xgtx_post_quantum/regtest_lifecycle.py build-pq/bin/xgtxd --wallet-lifecycle build-pq/tests/xgtx_post_quantum/xgtx_pq_wallet_lifecycle
-          python3 tests/xgtx_post_quantum/public_testnet_rehearsal.py build-pq/bin/xgtxd
+          TESTNET_MINER_ADDRESS="$(build-pq/tests/xgtx_post_quantum/xgtx_pq_wallet_lifecycle --generate-testnet-address)"
+          python3 tests/xgtx_post_quantum/public_testnet_rehearsal.py build-pq/bin/xgtxd \
+            --miner-address "$TESTNET_MINER_ADDRESS"
       - name: Run pinned NIST ACVP ML-DSA-65 verification vectors
         env:
           NIST_ACVP_COMMIT: a7f283cdc87d2d6dd93c1bac59e5622c5f9f8324

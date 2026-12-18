@@ -44,8 +44,15 @@ void refresh(tools::wallet2& wallet)
 int main(int argc, char** argv)
 try
 {
+  if (argc == 2 && std::string(argv[1]) == "--generate-testnet-address")
+  {
+    cryptonote::account_base account;
+    account.generate();
+    std::cout << account.get_public_address_str(cryptonote::TESTNET) << '\n';
+    return EXIT_SUCCESS;
+  }
   if (argc != 3)
-    throw std::runtime_error("usage: xgtx_pq_wallet_lifecycle <wallet-path> <daemon-host:port>");
+    throw std::runtime_error("usage: xgtx_pq_wallet_lifecycle <wallet-path> <daemon-host:port> | --generate-testnet-address");
 
   const std::string wallet_path = argv[1];
   const std::string daemon = argv[2];

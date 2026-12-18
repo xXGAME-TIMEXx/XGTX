@@ -10,9 +10,6 @@ import tempfile
 import time
 import urllib.request
 
-TESTNET_ADDRESS = "9ujeXrjzf7bfeK3KZdCqnYaMwZVFuXemPU8Ubw335rj2FN1CdMiWNyFV3ksEfMFvRp9L9qum5UxkP5rN9aLcPxbH1au4WAB"
-
-
 def request(port, path, payload):
     req = urllib.request.Request(
         "http://127.0.0.1:{}{}".format(port, path),
@@ -96,6 +93,7 @@ def height(port):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("daemon")
+    parser.add_argument("--miner-address", required=True)
     parser.add_argument("--base-port", type=int, default=49380)
     args = parser.parse_args()
     root = tempfile.mkdtemp(prefix="xgtx-pq-public-testnet-")
@@ -113,7 +111,7 @@ def main():
                  "node-b synchronization")
 
         require_ok(endpoint(rpc_a, "/start_mining", {
-            "miner_address": TESTNET_ADDRESS, "threads_count": 1,
+            "miner_address": args.miner_address, "threads_count": 1,
             "do_background_mining": False, "ignore_battery": True}),
             "initial testnet mining")
         wait_for(lambda: height(rpc_a) >= 5, "five testnet blocks", timeout=180)
@@ -129,7 +127,7 @@ def main():
 
         stop(node_b); node_b = None
         require_ok(endpoint(rpc_a, "/start_mining", {
-            "miner_address": TESTNET_ADDRESS, "threads_count": 1,
+            "miner_address": args.miner_address, "threads_count": 1,
             "do_background_mining": False, "ignore_battery": True}),
             "catch-up testnet mining")
         wait_for(lambda: height(rpc_a) >= target + 3, "offline-node catch-up blocks", timeout=180)
